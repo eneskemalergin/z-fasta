@@ -1821,7 +1821,7 @@ run_tests() {
     local verify_tmp="$SCRIPT_DIR/.verify_tmp"
     rm -rf "$verify_tmp"
     mkdir -p "$verify_tmp"
-    TMPDIR="$verify_tmp"
+    local TMPDIR="$verify_tmp"
     TEST_DATA_DIR="$TMPDIR/tests_data"
     mkdir -p "$TEST_DATA_DIR"
     cp -a "$PROJECT_ROOT/tests/data/." "$TEST_DATA_DIR/"
@@ -1835,8 +1835,8 @@ run_tests() {
     echo "  bedtools: $(command -v "$BEDTOOLS" 2>/dev/null || echo missing)"
 
     cd "$PROJECT_ROOT"
-    [[ -x "$ZFASTA" ]] || { echo "Error: z-fasta not found"; rm -rf "$TMPDIR"; return 1; }
-    command -v "$SAMTOOLS" &>/dev/null || { echo "Error: samtools not found"; rm -rf "$TMPDIR"; return 1; }
+    [[ -x "$ZFASTA" ]] || { echo "Error: z-fasta not found"; rm -rf "$verify_tmp"; return 1; }
+    command -v "$SAMTOOLS" &>/dev/null || { echo "Error: samtools not found"; rm -rf "$verify_tmp"; return 1; }
 
     section0_index
     section1
@@ -1850,11 +1850,11 @@ run_tests() {
     echo "Results: $PASS passed, $FAIL failed"
     if [[ "$FAIL" -gt 0 ]]; then
         echo "VERIFICATION FAILED"
-        rm -rf "$TMPDIR"
+        rm -rf "$verify_tmp"
         return 1
     fi
     echo "ALL PASSED"
-    rm -rf "$TMPDIR"
+    rm -rf "$verify_tmp"
     return 0
 }
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check stats FAI views without launching measurements."""
 
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -54,6 +55,7 @@ run_zebrac_tool() {
                     ["bash", "-c", script, "bash", str(ROOT), str(fasta), mode, directory],
                     capture_output=True,
                     text=True,
+                    preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
                 )
                 self.assertEqual(result.returncode, expected, result.stderr)
                 for path, data in files.items():

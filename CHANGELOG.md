@@ -8,6 +8,7 @@ All notable changes to z-fasta will be documented in this file.
 
 ### Changed
 
+- **Release binaries name their CPU** instead of taking the build machine's. x86-64 binaries need AVX2 (`x86_64_v3`); older CPUs need a build from source. arm64 binaries run on any 64-bit Arm CPU on Linux, where 0.4.1 used SVE instructions that Apple Silicon, Raspberry Pi, and Graviton2 lack, and on any Apple Silicon Mac.
 - **Smaller binary.** The stripped Linux x86-64 binary is about 33 KB smaller: `stats` sorts the records of an out-of-order `.fai` with the radix sort that its length percentiles use.
 
 ### Fixed

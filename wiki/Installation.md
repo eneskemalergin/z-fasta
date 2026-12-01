@@ -11,6 +11,8 @@ Open the [z-fasta Releases page](https://github.com/eneskemalergin/z-fasta/relea
 - `z-fasta_0.4.1_macos_x86_64.tar.gz`
 - `z-fasta_0.4.1_macos_arm64.tar.gz`
 
+The x86-64 builds need a CPU with AVX2, which most Intel processors since 2013 and AMD processors since 2015 have. The arm64 builds run on any 64-bit Arm CPU. On an older x86-64 CPU, or to use what a newer one adds, such as AVX-512, [build from source](#build-from-source): `zig build` targets the machine it runs on.
+
 Extract the archive and place `z-fasta` in a directory on your `PATH`.
 
 ### Linux and macOS
