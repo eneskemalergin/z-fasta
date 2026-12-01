@@ -1,13 +1,13 @@
 //! Loads and checks `.zfi` and `.fai` sidecars; owns the `.zfi` byte layout and `LoadedIndex`.
 //! A present `.zfi` wins; `.fai` is tried only when `.zfi` is absent, unless one is selected.
-//! An index older than its FASTA is rejected. `.zfi` also stores the FASTA size and mtime.
-//! `.zfi` version 2, little-endian: a 16-byte header, 24-byte records, side tables, the name
-//! blob, the name table, then the FASTA's mtime and the blob's length. Everything is read in
-//! place. A load for `get` checks the file's frame and each record a request uses, and the
-//! package's `IndexedReader` each record the first time it reads it; `stats` checks every record
-//! at load, and `validate --index` every record and the name table.
+//! An index older than its FASTA fails, and so does a `.zfi` whose stored FASTA size or mtime
+//! differs. `.zfi` version 2 is little-endian and read in place: header, 24-byte records, side
+//! tables, name blob, name table, FASTA mtime, blob length. Records are checked all at load
+//! (`catalog`, `stats_scan`) or as a request, `IndexedReader`, or a stream reaches them.
 //! `LoadedIndex.deinit` releases the FASTA descriptor, mappings, and arena; names and records
-//! borrow them until then. Loaders never reset the caller's `Failure`.
+//! borrow them until then, and a `requested` load borrows the caller's names. `ZfiOnDemand` and
+//! an open `EntryStream` must not move; a stream entry lasts until the next call, and prefetched
+//! lookups borrow the request names until `clearPrefetch`. Loaders never reset the `Failure`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -71,7 +71,6 @@ pub const IndexRecord = extern struct {
     line_bases: u32,
     line_bytes: u32,
 
-    /// Caller assumes the name range was validated against `data`.
     pub fn getName(self: IndexRecord, data: []const u8) []const u8 {
         return data[self.name_offset..][0..self.name_len];
     }
@@ -109,8 +108,6 @@ pub fn encodeZfiHeader(header: ZfiHeader) [ZFI_HEADER_BYTES]u8 {
 pub const ZfiRecord = extern struct {
     words: [3]u64,
 
-    /// Caller assumes the offsets and lengths fit their fields and a uniform line ends in at most
-    /// 127 bytes; only Debug checks it.
     pub fn encode(rec: IndexRecord) ZfiRecord {
         std.debug.assert(rec.seq_offset <= MAX_ZFI_SOURCE_OFFSET and rec.seq_len <= MAX_ZFI_SOURCE_OFFSET and rec.name_offset <= MAX_ZFI_NAME_OFFSET);
         const layout: u64 = if (rec.isUniformWidth()) blk: {
@@ -191,9 +188,6 @@ pub const NameTable = struct {
         slots: []u32,
         ordinal_bits: u6,
         allocator: std.mem.Allocator,
-        /// Skip links over filled slots: entry `i` holds `j + 1` for a slot `j` with every slot
-        /// from `i` up to it filled, or 0 for `i + 1`. They keep many records with one name from
-        /// probing past each other one slot at a time. Null when a `u32` cannot name every slot.
         next: ?[]u32 = null,
         count: u64 = 0,
         queue: [QUEUE]u64 = undefined,
@@ -203,7 +197,6 @@ pub const NameTable = struct {
 
         pub fn init(allocator: std.mem.Allocator, record_count: u64) error{OutOfMemory}!Builder {
             const slots = try allocator.alloc(u32, std.math.cast(usize, slotCount(record_count)) orelse return error.OutOfMemory);
-            // On freshly faulted pages these 64-byte stores clear the table faster than `@memset`.
             const blocks: [*]align(4) volatile @Vector(16, u32) = @ptrCast(slots.ptr);
             for (0..slots.len / 16) |i| blocks[i] = @splat(0);
             @memset(slots[slots.len / 16 * 16 ..], 0);
@@ -222,7 +215,6 @@ pub const NameTable = struct {
             allocator.free(self.slots);
         }
 
-        /// Caller assumes fewer names than the record count it was built for.
         pub fn insert(self: *Builder, name: []const u8) void {
             self.insertHash(hash(name));
         }
@@ -239,7 +231,6 @@ pub const NameTable = struct {
             }
         }
 
-        /// The caller may take the slots without `deinit`; the links are freed here.
         pub fn finish(self: *Builder) []u32 {
             for (0..self.queued) |i| self.place(self.queue[(self.head + i) % QUEUE]);
             self.head = 0;
@@ -253,10 +244,8 @@ pub const NameTable = struct {
             return std.mem.sliceAsBytes(self.finish());
         }
 
-        /// Windows scanned from the home slot before the skip links take over.
         const DIRECT_WINDOWS = 4;
 
-        /// Puts the entry in the first empty slot at or after its home slot, wrapping at the end.
         fn place(self: *Builder, name_hash: u64) void {
             std.debug.assert(self.count + 1 < self.slots.len);
             self.count += 1;
@@ -272,7 +261,6 @@ pub const NameTable = struct {
                 }
                 windows += 1;
             }
-            // The windows can run to the table's end; the walk then goes on from slot 0.
             if (slot == self.slots.len) slot = 0;
             self.slots[self.firstEmpty(slot)] = entry;
         }
@@ -284,7 +272,6 @@ pub const NameTable = struct {
             return if (slot + 1 == self.slots.len) 0 else slot + 1;
         }
 
-        /// The first empty slot at or after `start`, wrapping; links every slot walked to it.
         fn firstEmpty(self: *Builder, start: usize) usize {
             @branchHint(.unlikely);
             var slot = start;
@@ -311,7 +298,6 @@ pub const LoadMode = union(enum) {
     lookup_full_map,
     catalog,
     stats_scan,
-    /// The index borrows `names`, which must outlive it.
     requested: []const []const u8,
     stream: StreamTarget,
     on_access,
@@ -378,13 +364,11 @@ pub const LoadedIndex = struct {
         }
     }
 
-    /// The results borrow `names` until `clearPrefetch`.
     pub fn prefetchNames(self: *const LoadedIndex, names: []const []const u8, buffer: []u8) void {
         const zfi = self.on_demand orelse return;
         zfi.prefetch(names, buffer) catch zfi.clearPrefetch();
     }
 
-    /// `name` must be the slice of request `request` given to `prefetchNames`.
     pub fn findNameAt(self: *const LoadedIndex, request: usize, name: []const u8, failure: *diagnostics.Failure) diagnostics.Error!?usize {
         const zfi = self.on_demand orelse return self.findName(name, failure);
         var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi } };
@@ -468,7 +452,6 @@ pub const LoadedIndex = struct {
         self.fasta_file.close(self.io);
     }
 
-    /// Null also when a `.zfi` name table entry is damaged.
     pub fn lookupName(self: *const LoadedIndex, name: []const u8) ?usize {
         if (self.on_demand != null) {
             var failure: diagnostics.Failure = undefined;
@@ -525,7 +508,6 @@ const ZfiOnDemand = struct {
     io: std.Io,
     file: std.Io.File,
     backing_allocator: std.mem.Allocator,
-    // The struct must not move: its arena holds the side tables it hands out.
     arena: std.heap.ArenaAllocator,
     record_count: u32,
     fasta_size: u64,
@@ -543,7 +525,6 @@ const ZfiOnDemand = struct {
     prefetch_arena: std.heap.ArenaAllocator,
     name: [4096]u8 = undefined,
 
-    // Reading the bytes between two wanted entries costs about what a second read does up to here.
     const PREFETCH_GAP_BYTES = 4096;
     const PREFETCH_PROBE_SLOTS = 16;
 
@@ -639,8 +620,6 @@ const ZfiOnDemand = struct {
     fn prefetch(self: *ZfiOnDemand, names: []const []const u8, buffer: []u8) error{OutOfMemory}!void {
         self.clearPrefetch();
         const request_bits = 30;
-        // Name-blob spans are read into the buffer, and a span starts with one whole name of up
-        // to 65,535 bytes; a smaller buffer skips prefetch and leaves each lookup to `findNameAt`.
         if (names.len >= 1 << request_bits or buffer.len < std.math.maxInt(u16)) return;
         const allocator = self.prefetch_arena.allocator();
         const count: u64 = self.record_count;
@@ -749,7 +728,6 @@ const ZfiOnDemand = struct {
                     results[candidate.request].state = .unknown;
                     continue;
                 }
-                // Name offsets are below 2^40, so 24 bits remain for the candidate.
                 order[named] = rec.name_offset << 24 | (key & 0xFFFF_FFFF);
                 named += 1;
             }
@@ -795,7 +773,6 @@ const ZfiOnDemand = struct {
             if (first != request or result.state != .found) continue;
             const rec = candidates.items[result.candidate].record.decode();
             if (rec.isUniformWidth() or self.side_tables.contains(rec.sideTableOffset())) continue;
-            // Side-table offsets are below 2^39, so 24 bits remain for the candidate.
             try sides.append(allocator, rec.sideTableOffset() << 24 | result.candidate);
         }
         if (sides.items.len != 0) {
@@ -918,7 +895,6 @@ fn radixSort(keys: []u64, scratch: []u64, low_bit: u7) void {
     if (source.ptr != keys.ptr) @memcpy(keys, source);
 }
 
-/// Must not move after `open`.
 pub const EntryStream = struct {
     io: std.Io,
     file: std.Io.File,
@@ -941,7 +917,6 @@ pub const EntryStream = struct {
     row: u64 = 0,
     entry: Entry = undefined,
 
-    /// Valid until the next `next`; `name` borrows the stream.
     pub const Entry = struct { record: IndexRecord, name: []const u8, offset: u64, ordinal: u64 };
 
     pub fn open(self: *EntryStream, allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, selection: IndexSelection, failure: *diagnostics.Failure) diagnostics.Error!void {
@@ -949,7 +924,6 @@ pub const EntryStream = struct {
         shell.deinit();
     }
 
-    /// Leaves the FASTA open for the caller to close; `.zfi` entries then come without names.
     pub fn openWithFasta(self: *EntryStream, allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, selection: IndexSelection, failure: *diagnostics.Failure) diagnostics.Error!std.Io.File {
         var shell = try loadIndex(allocator, io, fasta_path, selection, .{ .stream = .{ .entries = self, .check_name_table = false } }, failure);
         shell.arena.deinit();
@@ -969,7 +943,6 @@ pub const EntryStream = struct {
         };
     }
 
-    /// Borrows the stream until the next call.
     pub fn entryName(self: *EntryStream, entry: *const Entry) diagnostics.Error![]const u8 {
         if (self.source == .fai or self.table != null) return entry.name;
         self.context.at = .{ .source = .zfi, .record = entry.ordinal, .location = .{ .offset = entry.offset } };
@@ -985,15 +958,11 @@ pub const EntryStream = struct {
         return std.mem.bytesToValue(SideTableLine, try self.sides.take(offset, @sizeOf(SideTableLine), &self.context));
     }
 
-    /// Takes ownership of `file`, the descriptor the loader already checked, so a path replaced
-    /// after those checks is never read.
     fn start(self: *EntryStream, io: std.Io, file: std.Io.File, source: LoadedIndex.IndexSource, fasta_size: u64, context: *Diagnostics) void {
         self.* = .{ .io = io, .file = file, .source = source, .context = context.*, .fasta_size = fasta_size, .reader = undefined };
         self.reader = file.reader(io, &self.buffers[0]);
     }
 
-    // Mirrors `tryLoadZfi`'s checks before its records, in its order.
-    /// The caller keeps `file` on failure and closes it.
     fn startZfi(self: *EntryStream, allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, zfi_size: u64, fasta_size: u64, fasta_mtime_ns: i96, check_name_table: bool, context: *Diagnostics) diagnostics.Error!void {
         self.start(io, file, .zfi, fasta_size, context);
         const size = std.math.cast(usize, zfi_size) orelse return context.capacity(.map_bytes, std.math.maxInt(usize), zfi_size);
@@ -1032,7 +1001,6 @@ pub const EntryStream = struct {
         self.remaining = header.record_count;
     }
 
-    // Mirrors `validateZfiRecords`'s checks for one record, in its order.
     fn nextZfi(self: *EntryStream) diagnostics.Error!?*const Entry {
         if (self.remaining == 0) {
             if (self.table) |*table| {
@@ -1093,7 +1061,6 @@ pub const EntryStream = struct {
         }
     }
 
-    // Mirrors `tryLoadFai`'s checks for one row, in its order.
     fn nextFai(self: *EntryStream) diagnostics.Error!?*const Entry {
         const context = &self.context;
         while (true) {
@@ -1161,7 +1128,6 @@ pub fn loadIndex(
         });
     }
     var context = Diagnostics{ .failure = failure, .at = .{ .source = .fasta } };
-    // Opened without blocking, so a FIFO is refused by its kind instead of waiting for a writer.
     const fasta_file = platform.openWithoutWaiting(io, fasta_path) catch |err| return context.ioFailure(.open, err);
     errdefer fasta_file.close(io);
     const fasta_stat = fasta_file.stat(io) catch |err| return context.ioFailure(.stat, err);
@@ -1180,7 +1146,6 @@ pub fn loadIndex(
         },
     }
 
-    // One buffer serves both sidecar paths: neither load keeps its path.
     var path_buf: [4096]u8 = undefined;
     context.at.source = .zfi;
     const zfi_path = std.fmt.bufPrint(&path_buf, "{s}.zfi", .{fasta_path}) catch return context.pathLimit(path_buf.len);
@@ -1298,7 +1263,6 @@ const Diagnostics = struct {
         return self.failure.fail(.{ .details = .{ .@"io.map_failed" = .{ .map_bytes = bytes } }, .stage = .map, .at = self.at, .cause = if (err) |cause| .{ .zig = cause } else null });
     }
 
-    /// A sidecar or FASTA must be a regular file; anything else fails before it is read.
     fn notRegularFile(self: *const Diagnostics, kind: std.Io.File.Kind, stage: diagnostics.Stage) diagnostics.Error {
         @branchHint(.cold);
         return self.failure.fail(.{ .details = .{ .@"io.invalid_path" = .{ .reason = if (kind == .directory) .directory else .not_regular_file } }, .stage = stage, .at = self.at });
@@ -1366,7 +1330,6 @@ fn tryLoadZfi(
     context: *Diagnostics,
 ) diagnostics.Error!?LoadedIndex {
     const zfi_file = platform.openWithoutWaiting(io, zfi_path) catch |err| switch (err) {
-        // Only an absent entry falls back to `.fai`; a dangling link is an inaccessible `.zfi`.
         error.FileNotFound => {
             _ = std.Io.Dir.cwd().statFile(io, zfi_path, .{ .follow_symlinks = false }) catch return null;
             return context.ioFailure(.open, err);
@@ -1662,7 +1625,6 @@ fn checkSideTable(source: anytype, rec: IndexRecord, side_start: usize, side_end
     return table_end;
 }
 
-// Mapped bytes for `checkSideTable`, whose `sideTableExtent` checks bound every range first.
 const MappedSideTables = struct {
     data: []const u8,
 
@@ -1934,7 +1896,6 @@ fn loadFaiStreamed(
         var long_fields: ?FaiLineFields = null;
         const available = file_reader.interface.buffered();
         var name_end: ?usize = null;
-        // Inlined: a call per line is a measured cost on large `.fai` files.
         const maybe_line = if (@call(.always_inline, faiLineBreaks, .{available})) |breaks| buffered: {
             file_reader.interface.toss(breaks.end + 1);
             name_end = breaks.tab orelse breaks.end;
@@ -1978,7 +1939,6 @@ fn loadFaiStreamed(
         const rec_index = records_list.items.len;
         switch (mode) {
             .requested => {
-                // The requested slice equals the line's name and outlives the index.
                 const name = if (matched) |entry| entry.key_ptr.* else single_name.?;
                 slices_list.append(allocator, name) catch return context.allocation(.name_slices, null);
                 if (matched) |entry| entry.value_ptr.* = @intCast(rec_index);
@@ -2057,7 +2017,6 @@ fn parseFaiAsciiU64(line: []const u8, start: usize) ?struct { value: u64, end: u
     while (end < line.len and line[end] != '\t') : (end += 1) {
         const byte = line[end];
         if (byte < '0' or byte > '9') return null;
-        // Nineteen digits always fit a u64.
         value = if (end - start < 19) value * 10 + (byte - '0') else appendFaiDigit(value, byte) orelse return null;
     }
     if (end == start) return null;
@@ -2124,7 +2083,6 @@ const NamePrefilter = struct {
     }
 };
 
-/// A row may end in CRLF, as samtools accepts: one CR before the newline is not part of `line_bytes`.
 fn parseFaiIndexLine(row: []const u8, context: *Diagnostics) diagnostics.Error!FaiLineFields {
     const line = if (row.len != 0 and row[row.len - 1] == '\r') row[0 .. row.len - 1] else row;
     const name_end = std.mem.findScalar(u8, line, '\t') orelse {
@@ -2312,7 +2270,6 @@ test "[property] - [zfi loader]: radix sort orders keys with 8-bit and 11-bit di
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x7261_6469);
     const random = prng.random();
-    // Below 4,096 keys the sort uses 8-bit digits; from 4,096 on, 11-bit digits.
     for ([_]usize{ 1, 100, 4095, 4096, 5000 }) |count| {
         for ([_]u7{ 0, 24 }) |low_bit| {
             const keys = try allocator.alloc(u64, count);
@@ -2334,8 +2291,6 @@ test "[property] - [zfi name table]: placement matches a plain first-empty-slot 
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x6e74);
     const random = prng.random();
-    // Few distinct names make long probe runs, and the names whose home lies in the last window
-    // reach the table's end; the plain walk is the frozen placement rule.
     for ([_]usize{ 1, 17, 300, 5000 }) |count| {
         for ([_]u64{ 1, 3, 1000 }) |distinct| {
             var builder = try NameTable.Builder.init(allocator, count);
@@ -2361,8 +2316,6 @@ test "[edge] - [zfi name table]: many records with one name place in near-linear
     const count = 200_000;
     var builder = try NameTable.Builder.init(allocator, count);
     defer builder.deinit(allocator);
-    // A quadratic walk takes many seconds here even in ReleaseFast; skip links take milliseconds,
-    // so a 5-second bound fails only on a return to the quadratic walk.
     const started = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
     for (0..count) |_| builder.insert("a");
     const slots = builder.finish();
@@ -2375,8 +2328,6 @@ test "[edge] - [zfi name table]: many records with one name place in near-linear
 
 test "[edge] - [zfi name table]: a probe that fills the table's last window wraps to slot 0" {
     const allocator = std.testing.allocator;
-    // 17 records give 22 slots; a name whose home is slot 6 fills 6..21 with 16 records, and the
-    // 17th must wrap to slot 0.
     const count = 17;
     var builder = try NameTable.Builder.init(allocator, count);
     defer builder.deinit(allocator);

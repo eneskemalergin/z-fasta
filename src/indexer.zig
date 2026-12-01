@@ -4,9 +4,10 @@
 //! A record is uniform when all lines share one width (a shorter last line is allowed); any other
 //! layout gets a side table, and `--emit-fai` rejects it. Dense runs of lines are checked in
 //! vector blocks; the first odd byte drops back to the line parser at that byte.
-//! Inputs over 32 MiB stream records to the output and spill names and side tables to disk after
-//! 1 MiB. Output is published only after re-checking the FASTA's size and mtime, and `.fai`
-//! reaches stdout only after the whole file is accepted.
+//! Inputs over 32 MiB stream records to the output and spill names and side tables to owner-only
+//! temporary files after 1 MiB. Output is published only after re-checking the FASTA's size and
+//! mtime and keeps a replaced `.zfi`'s permissions; `.fai` reaches stdout only after the whole
+//! file is accepted. A record handed to an emit callback borrows the scanner until it returns.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -31,7 +32,6 @@ pub const Options = struct {
 
 pub const Result = struct { record_count: u32 };
 
-/// Slices are borrowed only for the duration of the callback.
 pub const FastaRecordEmit = struct {
     record: IndexRecord,
     name: []const u8,
@@ -163,7 +163,6 @@ pub fn scanFastaReader(
     var emitter = IndexEmitter(@TypeOf(ctx), emitRecord){ .ctx = ctx, .record_count = &record_count, .diag = state.diag };
     const max_name_len: usize = MAX_INDEX_NAME_LEN;
     var file_offset: u64 = 0;
-    // Lines before the first header may hold only spaces, tabs, and CR, as validate allows.
     var preamble = options.require_initial_header;
     var preamble_line_start: u64 = 0;
 
@@ -194,7 +193,6 @@ pub fn scanFastaReader(
         file_offset = next_offset;
     }
 
-    // Blank lines and no header: an empty FASTA, as validate reports it.
     if (preamble) return state.diag.fail(.{ .@"fasta.no_records" = {} }, .scan, .fasta, null);
 
     if (state.active) {
@@ -229,7 +227,6 @@ pub fn runIndex(
     failure.sources.set(.zfi, .{ .label = .{ .borrowed = path }, .kind = .path, .suffix = .zfi });
     failure.sources.set(.stdout, .{ .label = .{ .borrowed = "stdout" }, .kind = .stream });
     const diag = Diagnostics{ .failure = failure, .format = if (options.emit_fai) .fai else .zfi };
-    // Opened without blocking, so a FIFO is refused by its kind instead of waiting for a writer.
     const file = platform.openWithoutWaiting(io, path) catch |err| return failure.fail(.{
         .details = diagnostics.openFailure(err),
         .stage = .open,
@@ -238,7 +235,6 @@ pub fn runIndex(
     });
     defer file.close(io);
     const stat = file.stat(io) catch |err| return failure.fail(.{ .details = .{ .@"io.stat_failed" = {} }, .stage = .stat, .at = .{ .source = .fasta }, .cause = .{ .zig = err } });
-    // Indexing needs a regular file: offsets must address it again later.
     if (stat.kind != .file) return failure.fail(.{ .details = .{ .@"io.invalid_path" = .{ .reason = if (stat.kind == .directory) .directory else .not_regular_file } }, .stage = .stat, .at = .{ .source = .fasta } });
     if (stat.size == 0) return failure.fail(.{ .details = .{ .@"fasta.no_records" = {} }, .stage = .stat, .at = .{ .source = .fasta } });
     if (!options.emit_fai and stat.size > index_format.MAX_ZFI_SOURCE_OFFSET) return failure.fail(.{ .details = .{ .@"resource.capacity_limit_exceeded" = .{ .capacity_role = .input_bytes, .limit = index_format.MAX_ZFI_SOURCE_OFFSET, .required = .{ .exact = stat.size } } }, .stage = .stat, .at = .{ .source = .fasta } });
@@ -554,7 +550,6 @@ const FaiSpool = struct {
     }
 };
 
-// Spools hold FASTA names and offsets in shared temporary directories: owner-only.
 const SPOOL_PERMISSIONS: std.Io.File.Permissions = .fromMode(0o600);
 
 fn tryCreateSpool(io: std.Io, dir: std.Io.Dir, close_dir: bool, diag: Diagnostics, role: diagnostics.SourceId, place: diagnostics.TemporaryPlace, directory: []const u8, attempts: *diagnostics.TempAttempts) ?FaiSpool {
@@ -663,7 +658,6 @@ fn sourceTimestamp(stat: std.Io.File.Stat, diag: Diagnostics) !u64 {
     return index_format.timestampToNs(stat.mtime) catch return diag.fail(.{ .@"index.source_timestamp_out_of_range" = .{ .timestamp_ns = stat.mtime.nanoseconds, .min_ns = 0, .max_ns = std.math.maxInt(u64) } }, .stat, .fasta, null);
 }
 
-/// Replacing a `.zfi` keeps its permissions, as writing over it in place would.
 fn keepPermissions(io: std.Io, dir: std.Io.Dir, path: []const u8, atomic: *std.Io.File.Atomic, diag: Diagnostics) !void {
     const existing = dir.statFile(io, path, .{}) catch return;
     atomic.file.setPermissions(io, existing.permissions) catch |err| return diag.fail(.{ .@"io.create_failed" = {} }, .create, .zfi, err);
@@ -673,7 +667,6 @@ fn noIndexableRecords(diag: Diagnostics) anyerror {
     return diag.fail(.{ .@"index.no_indexable_records" = {} }, .scan, .fasta, null);
 }
 
-/// A directory at the `.zfi` path fails before the scan; publishing over it could only fail after all the work.
 fn zfiOutputPath(io: std.Io, buffer: []u8, path: []const u8, diag: Diagnostics) ![]const u8 {
     const zfi_path = std.fmt.bufPrint(buffer, "{s}.zfi", .{path}) catch return diag.fail(.{ .@"io.invalid_path" = .{ .reason = .too_long, .limit_bytes = buffer.len } }, .create, .zfi, null);
     const existing = std.Io.Dir.cwd().statFile(io, zfi_path, .{}) catch return zfi_path;
@@ -873,7 +866,6 @@ const CatalogBytes = struct {
             return;
         }
         var offset: u64 = 0;
-        // The write buffer is empty after the flush above.
         const buffer = &self.buffer;
         while (offset < self.len) {
             const wanted: usize = @intCast(@min(buffer.len, self.len - offset));
@@ -961,7 +953,6 @@ const StreamedCatalog = struct {
     names: StagedNames,
     sides: CatalogBytes,
     atomic_file: ?std.Io.File.Atomic = null,
-    // Once written, `finish` reuses it for its record batches and its writer.
     records: [INDEX_OUTPUT_BUFFER_BYTES]u8 align(@alignOf(index_format.ZfiRecord)) = undefined,
     buffered: usize = 0,
     record_bytes: u64 = 0,
@@ -1054,7 +1045,6 @@ const StreamedCatalog = struct {
         };
         var table = index_format.NameTable.Builder.init(self.sides.allocator, count) catch return self.diag.oom(.name_map, null);
         defer table.deinit(self.sides.allocator);
-        // The side tables are copied out, so their buffer is free to rebuild names in.
         self.names.write(&output.interface, &table, self.sides.buffer[0..MAX_INDEX_NAME_LEN]) catch |err| {
             self.retainWriteCause(output.err);
             return err;
@@ -1145,7 +1135,6 @@ const StagedNames = struct {
         self.length_count = 0;
     }
 
-    // The catalogs read back through their own write buffers, empty after the flushes below.
     fn write(self: *@This(), writer: *std.Io.Writer, table: *index_format.NameTable.Builder, name_buffer: *[MAX_INDEX_NAME_LEN]u8) !void {
         if (self.mode == .compressed) return self.compressed.write(writer, table, name_buffer);
         try self.flushLengths();

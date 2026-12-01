@@ -448,7 +448,6 @@ fn failIndexStdout(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Ca
     }
 }
 
-/// Scans `data` for `.fai` output, expects a rejection, and returns its code.
 fn faiScanCode(allocator: std.mem.Allocator, data: []const u8) !diagnostics.Code {
     var reader = std.Io.Reader.fixed(data);
     var read_buf: [main.indexer.INDEX_READ_BUFFER_BYTES]u8 = undefined;
@@ -461,7 +460,6 @@ fn faiScanCode(allocator: std.mem.Allocator, data: []const u8) !diagnostics.Code
     return failure.primary().?.code();
 }
 
-/// Scans `data` for `.zfi` output, expects a rejection, and returns its code.
 fn zfiScanCode(allocator: std.mem.Allocator, data: []const u8) !diagnostics.Code {
     var reader = std.Io.Reader.fixed(data);
     var read_buf: [main.indexer.INDEX_READ_BUFFER_BYTES]u8 = undefined;
@@ -477,7 +475,6 @@ fn expectIndexRunCode(faulty_io: std.Io, path: []const u8, emit_fai: bool, code:
     try std.testing.expect(!failure.complete);
 }
 
-// --- FASTA reader tests ---
 test "[cli] - [index]: rejects unknown options regardless of position" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -547,7 +544,6 @@ test "[cli] - [index]: atomically replaces ZFI and keeps duplicate names" {
     defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_path) catch {};
     try std.Io.Dir.cwd().createDir(io, tmp_path, .default_dir);
-    // A previous file at the `.zfi` path is replaced whole, and keeps its permissions.
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = zfi_path, .data = "previous index" });
     {
         const previous = try std.Io.Dir.cwd().openFile(io, zfi_path, .{});
@@ -835,7 +831,6 @@ test "[fuzz] - [fasta scanner]: returns bounded records for arbitrary bytes" {
     } });
 }
 
-// --- ZFI wire format ---
 test "[integration] - [zfi writer]: creates the production layout" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2768,7 +2763,6 @@ test "[edge] - [zfi scanner]: creates a side table for an interior short line" {
     var index = try main.indexer.scanZfiData(allocator, data);
     defer index.deinit(allocator);
     try std.testing.expect(!index.records.items[0].isUniformWidth());
-    // One `u64` line count, then one 24-byte entry per sequence line.
     const Line = main.index_format.SideTableLine;
     const table = index.side_tables.items;
     try std.testing.expectEqual(@as(usize, 8 + 4 * @sizeOf(Line)), table.len);
@@ -2964,7 +2958,6 @@ test "[regression] - [zfi scanner]: preserves a header spanning the prior stride
     try std.testing.expectEqualStrings("b", n1);
 }
 
-// --- Stable gates fixtures ---
 test "[integration] - [fasta scanner]: duplicate names keep every occurrence" {
     try requireFixturePath("tests/data/gates/duplicates.fasta");
     const data = try readTestFile(std.testing.allocator, "tests/data/gates/duplicates.fasta");
@@ -3105,7 +3098,6 @@ test "[integration] - [fai loader]: rows ending in CRLF load in every mode" {
         var index = try main.index_format.loadIndex(allocator, io, fasta_path, .automatic, mode, &failure);
         defer index.deinit();
         try std.testing.expectEqual(main.index_format.LoadedIndex.IndexSource.fai, index.source);
-        // `stats_scan` and `catalog` hold every record in file order.
         const ordinal = switch (mode) {
             .stats_scan, .catalog => 1,
             else => (try index.findName("chr2", &failure)).?,
@@ -3156,7 +3148,6 @@ test "[edge] - [index]: blank lines before the first header are skipped as valid
             try std.testing.expectEqual(case.byte, facts.byte);
             try std.testing.expectEqual(case.required_offset, facts.required_offset);
         }
-        // `RecordReader` follows the same rule.
         var source = std.Io.Reader.fixed(case.data);
         var storage: [64]u8 = undefined;
         var record_failure: diagnostics.Failure = undefined;
@@ -3207,7 +3198,6 @@ test "[failure] - [index loader]: a dangling .zfi link blocks .fai fallback in e
         try std.testing.expectEqual(diagnostics.Code.@"io.file_not_found", failure.primary().?.code());
         try std.testing.expectEqual(diagnostics.SourceId.zfi, failure.primary().?.at.source);
     }
-    // With the link gone, the same `.fai` loads.
     try std.Io.Dir.cwd().deleteFile(io, zfi_path);
     var failure: diagnostics.Failure = undefined;
     failure.reset(.get);
@@ -4252,7 +4242,6 @@ test "[property] - [index loader]: an entry stream yields the catalog's entries 
         try support.writeZfi(allocator, path, data.items);
         try expectStreamMatchesCatalog(allocator, path, .{ .zfi = zfi_path });
         var fai: std.Io.Writer.Allocating = .init(allocator);
-        // Only a non-uniform layout may refuse `.fai`, and only as nonuniform.
         _ = scanFaiData(allocator, data.items, &fai.writer) catch |err| {
             try std.testing.expect(!uniform);
             try std.testing.expectEqual(error.InvalidIndex, err);
@@ -4278,7 +4267,6 @@ test "[integration] - [entry stream]: a .fai row longer than the read buffer str
     defer std.Io.Dir.cwd().deleteFile(io, fasta_path) catch {};
     const fai_path = try std.fmt.allocPrint(allocator, "{s}.fai", .{fasta_path});
     defer allocator.free(fai_path);
-    // Zero padding pushes the first row past the stream's 65,600-byte buffer.
     const padding = "0" ** 200;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = name ++ "\t" ++ padding ++ "4\t65537\t4\t5\r\nb\t2\t65545\t2\t3\n" });
     defer std.Io.Dir.cwd().deleteFile(io, fai_path) catch {};
@@ -4553,7 +4541,6 @@ test "[edge] - [zfi name table]: batch prefetch hands a hash-bit match with anot
     const fasta = ">a\nACGT\n>b\nGG\n>c\nT\n";
     var index = try main.indexer.scanZfiData(allocator, fasta);
     const bytes = try zfiBytes(allocator, &index, fasta.len, 0);
-    // An entry at b's home slot with b's hash bits that points at a, as a colliding name's would.
     const slots = main.index_format.NameTable.slotCount(3);
     const table = bytes[bytes.len - 24 - slots * 4 ..][0 .. slots * 4];
     @memset(table, 0);

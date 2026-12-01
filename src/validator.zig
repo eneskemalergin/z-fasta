@@ -1,13 +1,13 @@
 //! Validates FASTA for `z-fasta validate` in one streaming pass through a fixed buffer; `--fix`
-//! writes the repaired copy during the same pass. Rules follow `fasta.zig`: a symbol is a byte
-//! above space, an identifier ends at space, tab, CR, or LF, and a line ends at LF or CRLF.
-//! Each finding code keeps an exact count, its affected records, and its first occurrence only.
-//! Memory is the buffer, one identifier, and the duplicate-name set: on a file, a fingerprint and
-//! an offset per name. The alphabet comes from the first 100,000 symbols unless set. Equally
-//! wrapped lines are checked in vector blocks; the first irregular byte drops to the per-line path.
-//! `--fix` wraps symbols at a fixed width, refuses content it cannot keep, and publishes through
-//! atomic replacement only when the source is unchanged. `--index` runs `index`'s scanner on the
-//! same windows and compares each record it would write with the loaded index.
+//! writes the repaired copy during the same pass. Rules follow `fasta.zig`; a line ends at LF or
+//! CRLF. Each finding code keeps an exact count, its affected records, and its first occurrence.
+//! Memory is the buffer, one identifier, and the duplicate-name set (a fingerprint and an offset
+//! per name on a file). The alphabet comes from the first 100,000 symbols unless set.
+//! `--fix` wraps at a fixed width, refuses content it cannot keep, and publishes atomically only
+//! when the source is unchanged; after a failed `repair` the caller discards what it wrote, and
+//! after a failed `validate` the report covers what was examined. `--index` runs `index`'s scanner
+//! on the same windows and compares each record with the loaded index. `Pair` must not move once
+//! open, and the name set starts only once `Scan` has its final address.
 
 const std = @import("std");
 
@@ -26,7 +26,6 @@ pub const Schema = enum { none, uniprot, refseq };
 
 pub const Alphabet = enum { auto, dna, rna, protein, any };
 
-/// `custom_alphabet` cannot be combined with an `alphabet` other than `auto`.
 pub const Rules = struct {
     schema: Schema = .none,
     alphabet: Alphabet = .auto,
@@ -35,7 +34,6 @@ pub const Rules = struct {
     max_name_bytes: ?u64 = null,
 };
 
-/// Caller assumes `output_path` and `width` come only with `fix`, and `width` is at least 1.
 pub const Options = struct {
     rules: Rules = .{},
     strict: bool = false,
@@ -43,9 +41,7 @@ pub const Options = struct {
     fix: bool = false,
     output_path: ?[]const u8 = null,
     width: u64 = DEFAULT_FIX_WIDTH,
-    /// Needs a file, not stdin.
     index: ?index_format.IndexSelection = null,
-    /// Producer version in a JSON report: trusted UTF-8 of at most 32 bytes.
     producer_version: ?[]const u8 = null,
 };
 
@@ -53,7 +49,6 @@ pub const NameSource = struct { io: std.Io, file: std.Io.File, size: u64 };
 
 pub const Result = struct { status: u8 };
 
-/// `validation` returns a view that borrows it.
 pub const Report = struct {
     completion: reporting.Validation.Completion = .interrupted,
     findings: [REPORT_CODES.len]reporting.Finding = blk: {
@@ -110,8 +105,6 @@ pub fn runValidate(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const
     failure.sources.set(.fasta, if (from_stdin) .{ .label = .{ .borrowed = "stdin" }, .kind = .stream } else .{ .label = .{ .borrowed = fasta_path }, .kind = .path });
     failure.sources.set(.stdout, .{ .label = .{ .borrowed = "stdout" }, .kind = .stream });
     if (options.output_path) |path| failure.sources.set(.output, .{ .label = .{ .borrowed = path }, .kind = .path });
-    // A FIFO is a stream validate can read, as stdin is, except with `--index`: an index needs a
-    // regular file, so that open must not wait for a writer.
     const open_result = if (from_stdin) std.Io.File.stdin() else if (options.index != null) platform.openWithoutWaiting(io, fasta_path) else std.Io.Dir.cwd().openFile(io, fasta_path, .{});
     const file = open_result catch |err| return failure.fail(.{ .details = diagnostics.openFailure(err), .stage = .open, .at = .{ .source = .fasta }, .cause = .{ .zig = err } });
     defer if (!from_stdin) file.close(io);
@@ -153,7 +146,6 @@ pub fn runValidate(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const
         scan(allocator, &reader.interface, read_buf, names, options.rules, null, compared, report, failure);
     scanned catch |err| {
         diagnostics.retainReaderCause(failure, &reader);
-        // Discard the staged output first, so the report states its final state and any cleanup failure.
         if (staged_open) {
             staged.cleanup(io, failure);
             staged_open = false;
@@ -167,7 +159,6 @@ pub fn runValidate(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const
     return .{ .status = report.status(options.strict, options.fix) };
 }
 
-/// After a failure, `report` covers what was examined and is `interrupted`.
 pub fn validate(allocator: std.mem.Allocator, source: *std.Io.Reader, buffer: []u8, names: ?NameSource, rules: Rules, report: *Report, failure: *diagnostics.Failure) diagnostics.Error!void {
     failure.reset(.validate);
     failure.sources.set(.fasta, .{ .label = .{ .borrowed = "validated input" }, .kind = .stream });
@@ -175,7 +166,6 @@ pub fn validate(allocator: std.mem.Allocator, source: *std.Io.Reader, buffer: []
     failure.succeed();
 }
 
-/// On any error, including `repair.blocked`, the caller discards what `output` received.
 pub fn repair(allocator: std.mem.Allocator, source: *std.Io.Reader, buffer: []u8, names: ?NameSource, rules: Rules, width: u64, output: *std.Io.Writer, report: *Report, failure: *diagnostics.Failure) diagnostics.Error!void {
     failure.reset(.validate);
     failure.sources.set(.fasta, .{ .label = .{ .borrowed = "validated input" }, .kind = .stream });
@@ -228,10 +218,8 @@ fn reportSlot(comptime code: diagnostics.Code) usize {
     return REPORT_SLOTS[@intFromEnum(code)] orelse @compileError("not a validate code: " ++ @tagName(code));
 }
 
-// Bit `n` of a byte's class marks a symbol outside candidate `n` (nucleotide, protein, or custom twice).
 const WHITESPACE: u8 = 1 << 2;
 const CONTROL: u8 = 1 << 3;
-// `>` inside a sequence line: rewrapping could move it to a line start, where it reads as a header.
 const MARKER: u8 = 1 << 4;
 
 fn outsideBit(candidate: u1) u8 {
@@ -270,7 +258,6 @@ fn customSymbols(custom: []const u8) [32]u8 {
     return bits;
 }
 
-// `buffer` is the scan's read buffer, idle once the scan ends.
 fn writeReportOutput(io: std.Io, report: *const Report, options: Options, repaired: bool, buffer: []u8, failure: *diagnostics.Failure) diagnostics.Error!void {
     var stdout_fw = std.Io.File.Writer.initStreaming(.stdout(), io, buffer);
     errdefer stdout_fw.interface.end = 0;
@@ -291,14 +278,12 @@ const Staged = struct {
     allocator: std.mem.Allocator,
     buffer: []u8,
 
-    // The buffer is allocated first, so running out of memory leaves no staged file.
     fn create(self: *Staged, allocator: std.mem.Allocator, io: std.Io, path: []const u8, failure: *diagnostics.Failure) diagnostics.Error!void {
         self.allocator = allocator;
         self.buffer = allocator.alloc(u8, OUTPUT_BUFFER_BYTES) catch return failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = .output_buffer, .requested_bytes = OUTPUT_BUFFER_BYTES } }, .stage = .allocate, .at = .{ .source = .output }, .cause = .{ .zig = error.OutOfMemory } });
         errdefer allocator.free(self.buffer);
         self.atomic = std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true }) catch |err| return failure.fail(.{ .details = .{ .@"io.create_failed" = {} }, .stage = .create, .at = .{ .source = .output }, .cause = .{ .zig = err } });
         failure.outputs.file.state = .staged;
-        // Replacing a file keeps its permissions, as writing over it in place would.
         if (std.Io.Dir.cwd().statFile(io, path, .{})) |existing| {
             self.atomic.file.setPermissions(io, existing.permissions) catch |err| {
                 diagnostics.discardStaged(&self.atomic, io, failure, .output);
@@ -393,7 +378,6 @@ const Rewrite = struct {
         self.column = 0;
     }
 
-    // Fills the buffer before each flush: a write that ends inside a page costs a filesystem twice.
     fn write(self: *Rewrite, bytes: []const u8) std.Io.Writer.Error!void {
         var rest = bytes;
         while (rest.len != 0) {
@@ -489,7 +473,6 @@ const Line = struct {
     len: u64 = 0,
     content_at: ?u64 = null,
     in_identifier: bool = false,
-    // The whole identifier; `Scan.name_buf` keeps at most `MAX_INDEX_NAME_BYTES` of it.
     identifier_bytes: u64 = 0,
     controls: u64 = 0,
     first_control: ?struct { byte: u8, index: u64 } = null,
@@ -618,7 +601,6 @@ const Pair = struct {
 
     const Association = union(enum) { entry: index_format.IndexRecord, omitted, missing };
 
-    // `self` must not move afterwards: the scanner's diagnostics and the stream stay in place.
     fn open(self: *Pair, allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, selection: index_format.IndexSelection, failure: *diagnostics.Failure) diagnostics.Error!void {
         const stream = allocator.create(index_format.EntryStream) catch return failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = .reader_buffer, .requested_bytes = @sizeOf(index_format.EntryStream) } }, .stage = .allocate, .cause = .{ .zig = error.OutOfMemory } });
         errdefer allocator.destroy(stream);
@@ -791,7 +773,6 @@ const Scan = struct {
         return self;
     }
 
-    // The name set's allocator may point into `self`, so this runs once `self` has its final address.
     fn startNames(self: *Scan) void {
         const names_allocator = if (self.budget) |*budget| budget.allocator() else self.allocator;
         const diag = ScanDiag{ .failure = self.failure, .budget = if (self.budget) |*budget| budget else null };
@@ -1151,7 +1132,6 @@ const Scan = struct {
         if (identifier.len == 0) {
             self.count(.{ .@"fasta.empty_identifier" = {} }, self.recordAt(start + 1));
         } else if (self.line.identifier_bytes > MAX_INDEX_NAME_BYTES) {
-            // No index can hold it, so it takes no part in the duplicate check.
             self.count(.{ .@"fasta.identifier_too_long" = .{ .observed_bytes = self.line.identifier_bytes, .limit_bytes = MAX_INDEX_NAME_BYTES } }, self.recordAt(start + 1));
         } else switch (self.names) {
             .stopped => {},
@@ -1176,7 +1156,6 @@ const Scan = struct {
         self.names = .stopped;
     }
 
-    // Runs before anything reads `record.duplicate`: at the next header or the end of input.
     fn checkPendingDuplicate(self: *Scan) diagnostics.Error!void {
         const fingerprint = self.pending_name orelse return;
         self.pending_name = null;
@@ -1316,7 +1295,6 @@ const Scan = struct {
         }
     }
 
-    // Fed through a header's `>`, the scanner emits the record before it while `record` holds it.
     fn advancePair(self: *Scan, to: u64) diagnostics.Error!void {
         const pair = self.pair orelse return;
         if (to <= pair.fed) return;
@@ -1465,7 +1443,6 @@ fn unknownOutputIdentity(failure: *diagnostics.Failure, source: diagnostics.Sour
         .cause = .{ .zig = cause },
     });
 }
-/// A directory destination fails before the scan; publishing over it could only fail after all the work.
 fn checkOutputNotDirectory(io: std.Io, output_path: []const u8, failure: *diagnostics.Failure) diagnostics.Error!void {
     const stat = std.Io.Dir.cwd().statFile(io, output_path, .{}) catch return;
     if (stat.kind == .directory) return failure.fail(.{ .details = .{ .@"io.invalid_path" = .{ .reason = .directory } }, .stage = .create, .at = .{ .source = .output } });

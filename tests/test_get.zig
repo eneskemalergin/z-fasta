@@ -148,7 +148,6 @@ test "[integration] - [region resolution]: accepts a 200-byte identifier" {
     try std.testing.expectEqual(@as(u64, 8), r.num_bases);
 }
 
-// --- Index-backed get fixtures ---
 test "[property] - [get extraction]: zfi and fai match across uniform FASTA lines" {
     const data = @embedFile("data/simple.fasta");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -491,7 +490,6 @@ test "[cli] - [get names]: failures preserve only valid output prefixes" {
     try std.testing.expect(result.stdout.len > 0);
     try support.expectDiagnostic(allocator, result.stderr, .@"request.sequence_not_found");
     const one_output = ">seq1\nACGTACGTACGTACGTACGTACGT\n";
-    // The failing request discards what the writer still buffers, at most one stdout and one region buffer.
     try std.testing.expect(result.stdout.len < one_output.len * 65536);
     try std.testing.expect(one_output.len * 65536 - result.stdout.len <= 2 * 64 * 1024);
     for (result.stdout, 0..) |byte, i| {
@@ -504,7 +502,6 @@ test "[cli] - [get]: a reader that closes stdout ends the run quietly with 141" 
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    // One record far larger than a pipe buffer, so the writes block until the reader is gone.
     var data: std.ArrayList(u8) = .empty;
     try data.appendSlice(allocator, ">long\n");
     for (0..16 * 1024) |_| try data.appendSlice(allocator, "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n");
@@ -719,7 +716,6 @@ test "[cli] - [get]: each orientation is exact across the lines of a non-uniform
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    // Lines of 7, 3, 9, and 5 bases, one blank line, and a final line of 4: a side-table record.
     const bases = "ACGTTGCAAGTCCATGGATCAGTTGACCA";
     const fasta = ">nu\nACGTTGC\nAAG\nTCCATGGAT\n\nCAGTT\nGACCA\n";
     const fasta_path = try writeFastaArtifact(allocator, "get-orientation-nonuniform", fasta);
@@ -759,7 +755,6 @@ test "[cli] - [get]: the complement guard samples each record's first bases and 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    // `ADKTNVKAAW` (bases 6-15) is all nucleotide letters inside a protein.
     const fasta = ">prot\nMKVLAADKTNVKAAWLLQHRSTEFIL\n>gap\nACGTACGT--------\n";
     const fasta_path = try writeFastaArtifact(allocator, "get-complement-sample", fasta);
     defer std.Io.Dir.cwd().deleteFile(io, fasta_path) catch {};
@@ -1046,7 +1041,6 @@ test "[failure] - [get diagnostics]: captures the actual protein sample and sour
         .orientation = main.getter.Orientation.complementOnly(),
     }, &failure));
     const detail = failure.primary().?.details.@"transform.complement_on_protein";
-    // The sample is the record's first bases (all 51 here), not the 10 requested.
     try std.testing.expectEqual(@as(u32, 51), detail.sample.symbols);
     try std.testing.expectEqual(@as(?u64, 1), detail.sample.request);
     try std.testing.expectEqual(diagnostics.Interval{ .start = 1, .end = 51 }, detail.sample.interval.?);
@@ -1245,7 +1239,6 @@ test "[cli] - [get]: many .zfi lookups keep every record's bytes, uniform or not
     var fasta: std.ArrayList(u8) = .empty;
     var names: std.ArrayList(u8) = .empty;
     var expected: std.ArrayList(u8) = .empty;
-    // Each record's 10 bases spell its ordinal in base 4, so a lookup that returns another record's bytes fails.
     var bases: [600][10]u8 = undefined;
     for (&bases, 0..) |*seq, i| {
         var rest = i;

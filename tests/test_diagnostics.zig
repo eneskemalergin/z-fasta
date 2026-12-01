@@ -481,8 +481,6 @@ test "[unit] - [diagnostics]: maps open and read errors to their codes" {
     try testing.expectEqual(@as(u64, 4), eof.received_bytes);
 }
 
-// --- Root dispatch ---
-
 test "[cli] - [dispatch]: writes help and rejects missing or unknown commands" {
     const zfasta_bin = ZFASTA_BIN;
     const allocator = std.testing.allocator;

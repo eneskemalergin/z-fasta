@@ -64,7 +64,6 @@ fn streamRecords(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u
     while (try records.next()) |record| try writeRecord(out, record.id, record.sequence);
 }
 
-// The package never prints; name the recorded code so a failed lane says why.
 fn printFailure(failure: *const zfasta.diagnostics.Failure) void {
     const primary = failure.primary() orelse return;
     std.debug.print("error [{s}]\n", .{@tagName(primary.code())});

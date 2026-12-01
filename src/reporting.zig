@@ -1,6 +1,8 @@
 //! Renders a `Failure` as text or as one NDJSON object, and a validation report inside that
 //! object or as text. Never allocates or flushes; a failed write is returned and the original
-//! failure is left unchanged.
+//! failure is left unchanged. Opaque bytes are escaped: `"` and `\` take a backslash, other
+//! printable ASCII stays, and every other byte becomes `\xHH`. A producer `version` must be
+//! trusted UTF-8 of at most 32 bytes.
 
 const std = @import("std");
 const diagnostics = @import("diagnostics");
@@ -10,7 +12,6 @@ pub const JSON_BYTES_LIMIT = 16384;
 
 pub const GetMetrics = struct { region_count: u64, total_bases: u64, elapsed_ns: u64 };
 
-/// `version` must be trusted UTF-8 of at most 32 bytes.
 pub const Options = struct {
     version: ?[]const u8 = null,
     accepted: bool = false,
@@ -62,8 +63,6 @@ pub const Validation = struct {
         return result;
     }
 
-    /// An error found is final, so `invalid` wins over `incomplete`; without one, an unfinished
-    /// scan cannot claim `clean` or `warnings`.
     pub fn outcome(self: *const Validation) Outcome {
         const all = self.totals(null);
         if (all.errors != 0) return .invalid;
@@ -112,7 +111,6 @@ pub const Identifier = struct {
 
 pub const Bootstrap = enum { argv_oom, missing_command, unknown_command, invalid_format };
 
-/// For failures before a `Failure` exists; do not retry on the same broken sink.
 pub fn writeBootstrap(writer: *std.Io.Writer, reason: Bootstrap) std.Io.Writer.Error!void {
     const code: diagnostics.Code = switch (reason) {
         .argv_oom => .@"resource.out_of_memory",
@@ -246,8 +244,6 @@ pub fn writeValidationText(writer: *std.Io.Writer, failure: *const diagnostics.F
     try writer.writeByte('\n');
 }
 
-/// The bytes one input byte takes when escaped: `"` and `\` get a backslash, other printable
-/// ASCII stays, and everything else becomes `\xHH`.
 fn escapedLen(byte: u8) usize {
     return switch (byte) {
         '"', '\\' => 2,
@@ -486,7 +482,6 @@ fn jsonValidation(json: *std.json.Stringify, failure: *const diagnostics.Failure
             } else try json.write(null);
             try json.objectField("data");
             if (first.details == .@"fasta.duplicate_identifier") {
-                // The scan keeps the identifier once, on `first`; the duplicate's own field repeats it.
                 try json.beginObject();
                 try json.objectField("identifier");
                 if (first.identifier) |identifier| {
@@ -702,7 +697,6 @@ fn textReference(writer: *std.Io.Writer, failure: *const diagnostics.Failure, re
         if (failure.sources.get(id) != null) {
             var buffer: [SOURCE_PREFIX_BYTES]u8 = undefined;
             const label = sourcePrefix(failure, id, &buffer);
-            // A plain path shows every retained byte; escaped bytes stop it at the text budget.
             const shown = escapedPrefix(label.bytes, 2 * SOURCE_PREFIX_BYTES);
             try textOpaque(writer, shown, label.original, label.lower_bound, label.truncated or shown.len != label.bytes.len);
         } else try writer.writeAll(@tagName(id));

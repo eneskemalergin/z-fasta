@@ -1,4 +1,6 @@
 //! CLI entry and subcommand dispatcher for `index`, `get`, `stats`, and `validate`.
+//! A closed stdout ends the run with status 141 and no message, as SIGPIPE would; a Debug build
+//! exits 3 on a leak. `validate -o -` is refused, since `-` names standard input.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -14,8 +16,6 @@ pub const validator = @import("validator.zig");
 const diagnostics = @import("diagnostics");
 pub const reporting = @import("reporting.zig");
 
-/// The alternate signal stack only serves the segfault handler; without the handler, its 256 KiB of
-/// thread-local storage would only be cleared at every start.
 pub const std_options: std.Options = .{
     .signal_stack_size = if (std.debug.default_enable_segfault_handler) 1 << 18 else null,
 };
@@ -23,7 +23,6 @@ pub const std_options: std.Options = .{
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 const command_allocator = if (builtin.mode == .Debug) debug_allocator.allocator() else std.heap.page_allocator;
 const LEAK_STATUS = 3;
-// As SIGPIPE would: no message, so `| head` stays quiet, and `pipefail` still sees the truncation.
 const BROKEN_PIPE_STATUS = 141;
 
 pub fn main(init: std.process.Init.Minimal) void {
@@ -427,7 +426,6 @@ fn runValidateCmd(cli: *Cli) diagnostics.Error!u8 {
             if (options.index != null) return cli.fail(.{ .@"usage.repeated_option" = .{ .option = .index } });
             options.index = try indexSelection(cli, arg);
         } else if (std.mem.eql(u8, arg, "-o")) {
-            // `-` names stdin as the input; as the output it would silently create a file named `-`.
             const output = try cli.value(.output, .path);
             if (std.mem.eql(u8, output, "-")) return cli.fail(.{ .@"usage.invalid_option_value" = .{ .option = .output, .expected = .path, .value = cli.failure.retain(output, 32) } });
             options.output_path = output;

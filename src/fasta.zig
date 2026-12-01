@@ -2,12 +2,12 @@
 //! complement. A base is any byte above ASCII space; bytes at or below it count as whitespace,
 //! which `index`, `get`, and `stats` skip in sequence lines. An identifier ends at the first
 //! space, tab, CR, or LF. The complement keeps case, maps U to A one way, and passes every other
-//! byte through.
-//! `RecordReader` streams whole records under the same rules into caller storage. As in `index`,
-//! the first byte must be `>`, and a record without bases is skipped.
-//! Identifier sets compare names by exact bytes: `SourceDedupWith` keeps a fingerprint and an offset
-//! per name and re-reads the source on a fingerprint match; `PackedNamesWith` copies names.
-//! `RecordScannerWith` is `index`'s scanner: one `ScannedRecord` per record, with its line layout.
+//! byte through; `reverseInto` needs a `dst` that does not overlap `src`.
+//! `RecordReader` streams records by `index`'s rules (only blank lines before the first header,
+//! a record without bases skipped) into caller storage, which a record borrows until the next
+//! call. Identifier sets compare names of at most 65,535 bytes: `SourceDedupWith` keeps a
+//! fingerprint and an offset per name and re-reads the source on a match; `PackedNamesWith`
+//! copies names. `RecordScannerWith` is `index`'s scanner; a record borrows it until the next.
 
 const std = @import("std");
 
@@ -38,7 +38,6 @@ pub fn countBasesInLineSlice(data: []const u8, start: usize, end: usize) u32 {
     return @intCast(countBases(data[start..end]));
 }
 
-// Aligned so the hot loop's position in a cache line does not depend on where the linker puts it.
 fn countWhitespace(comptime vector_len: usize, data: []const u8) align(64) usize {
     return countVectorized(vector_len, data, isWhitespace);
 }
@@ -127,16 +126,12 @@ pub fn countDenseLines(comptime Symbols: type, data: []const u8, start: usize, l
     return countDenseLinesWith(DENSE_VECTOR_LEN, Symbols, data, start, line_bases, line_bytes);
 }
 
-/// Counts every symbol. `validate` uses it to choose an alphabet, and only the protein alphabet
-/// holds `-` and `*`.
 pub fn detectType(counts: *const [256]u64, total: u64) SequenceType {
     var nucleotides: u64 = 0;
     for (IUPAC_NUCLEOTIDE_LETTERS) |letter| nucleotides += counts[letter] + counts[std.ascii.toLower(letter)];
     return typeFromCounts(nucleotides, total);
 }
 
-/// Leaves gap (`-`) and stop (`*`) bytes out of the count, so a gapped nucleotide alignment reads
-/// as nucleotide. `stats` and `get`'s complement guard classify this way.
 pub fn detectSequenceType(counts: *const [256]u64, total: u64) SequenceType {
     return detectType(counts, total -| (counts['-'] + counts['*']));
 }
@@ -192,7 +187,6 @@ fn reverseBlock(block: Block) Block {
     return @shuffle(u8, block, undefined, order);
 }
 
-/// Caller assumes `dst.len == src.len`; only Debug checks it.
 pub fn complementInto(dst: []u8, src: []const u8) void {
     std.debug.assert(dst.len == src.len);
     var i: usize = 0;
@@ -204,7 +198,6 @@ pub fn complementInto(dst: []u8, src: []const u8) void {
     }
 }
 
-/// `dst` and `src` must not overlap.
 pub fn reverseInto(dst: []u8, src: []const u8, do_complement: bool) void {
     std.debug.assert(dst.len == src.len);
     var i: usize = 0;
@@ -229,7 +222,6 @@ pub const RecordReader = struct {
     headers: u64 = 0,
     byte: [1]u8 = undefined,
     byte_held: bool = false,
-    /// Position in the lines before the first header, which may hold only spaces, tabs, and CR.
     preamble_line: u64 = 1,
     preamble_line_start: u64 = 0,
 
@@ -244,7 +236,6 @@ pub const RecordReader = struct {
         return .{ .source = source, .storage = storage, .failure = failure };
     }
 
-    /// The record borrows `storage` until the next call; after a failure, each call returns that error.
     pub fn next(self: *RecordReader) diagnostics.Error!?Record {
         if (self.failed) |err| return err;
         return self.readRecord() catch |err| {
@@ -339,7 +330,6 @@ pub const RecordReader = struct {
             while (bases != 0) {
                 const run_start = @ctz(bases);
                 const run_len = @ctz(~(bases >> @intCast(run_start)));
-                // The loop bounds keep this full-width store in storage; bytes past the run are rewritten.
                 self.storage[out..][0..SIMD_CHUNK_SIZE].* = segment[in + run_start ..][0..SIMD_CHUNK_SIZE].*;
                 out += run_len;
                 bases &= ~((@as(u64, 1) << @intCast(run_start + run_len)) - 1);
@@ -439,9 +429,6 @@ pub const RecordReader = struct {
     }
 };
 
-// --- Record layout ---
-
-/// Same layout as `index_format.SideTableLine`; `index` checks it at compile time.
 pub const LineEntry = extern struct {
     base_start: u64,
     byte_offset: u64,
@@ -449,7 +436,6 @@ pub const LineEntry = extern struct {
     line_bases: u32,
 };
 
-/// Slices borrow the scanner until the next record.
 pub const ScannedRecord = struct {
     name: []const u8,
     header_offset: u64,
@@ -461,7 +447,6 @@ pub const ScannedRecord = struct {
     uses_uniform_formula: bool,
     side_table: []const u8,
     nonuniform_reason: diagnostics.NonuniformReason,
-    /// Geometry of the first line that breaks the record's established width, or null when the first line itself is not dense.
     nonuniform_line: ?diagnostics.Geometry,
 };
 
@@ -480,8 +465,6 @@ pub fn RecordScannerWith(comptime Diag: type) type {
         diag: Diag,
         allocator: std.mem.Allocator,
         collect_side_tables: bool = false,
-        /// Skip, instead of failing on, a record whose identifier exceeds the limit; for a caller
-        /// that reports the identifier itself and goes on scanning.
         skip_long_names: bool = false,
         name_too_long: bool = false,
         active: bool = false,
@@ -959,7 +942,6 @@ fn findLineFeed(data: []const u8, start: usize, end: usize) usize {
 const LineMetricsBuilder = struct {
     metrics: LineMetrics = .{},
     nonuniform_reason: diagnostics.NonuniformReason = .nonuniform_layout,
-    /// Geometry of the line behind `nonuniform_reason`; line_bytes counts a missing final newline as one byte, like `metrics.line_bytes`.
     nonuniform_line: ?diagnostics.Geometry = null,
     first_actual_bytes: u32 = 0,
     first_content_len: u32 = 0,
@@ -988,7 +970,6 @@ const LineMetricsBuilder = struct {
             }
             return;
         }
-        // Lines are checked in file order: the pending line, then a blank line after it, then this line.
         if (self.metrics.line_count > 1 and self.have_pending) {
             if (self.pending_bases != self.metrics.line_bases or
                 self.pending_actual_bytes != self.first_actual_bytes)
@@ -1047,8 +1028,6 @@ fn sequenceLengthInfoFromMetrics(metrics: LineMetrics) SequenceLengthInfo {
     };
 }
 
-// --- Identifier sets ---
-
 pub fn PackedNamesWith(comptime Diag: type) type {
     return struct {
         diag: Diag,
@@ -1093,7 +1072,6 @@ pub fn PackedNamesWith(comptime Diag: type) type {
             return self.blocks.items[ref.offset / BLOCK_BYTES][ref.offset % BLOCK_BYTES ..][0..ref.len];
         }
 
-        /// Callers pass identifiers of at most 65,535 bytes, so every name fits one block.
         pub fn observe(self: *@This(), name: []const u8) !bool {
             std.debug.assert(name.len <= BLOCK_BYTES);
             self.map.ctx.owner = self;
@@ -1129,7 +1107,6 @@ const CACHE_BYTES = 512 * 1024;
 const CACHE_BLOCK_BYTES: usize = 128 * 1024;
 pub const MAX_NAME_BYTES = std.math.maxInt(u16);
 
-/// Caller assumes every name is at most `MAX_NAME_BYTES` long.
 pub fn SourceDedupWith(comptime Diag: type) type {
     return struct {
         diag: Diag,
@@ -1602,7 +1579,6 @@ fn anyOutsideWith(comptime vector_len: usize, data: []const u8, comptime inside:
     }.outside);
 }
 
-// The last partial vector is read as the slice's final full vector.
 fn anyVectorized(comptime vector_len: usize, data: []const u8, comptime matches: anytype) bool {
     const Vec = @Vector(vector_len, u8);
     if (data.len < vector_len) {
@@ -1618,7 +1594,6 @@ fn anyVectorized(comptime vector_len: usize, data: []const u8, comptime matches:
     return @reduce(.Or, found);
 }
 
-// u8 lanes are summed per group so none overflows; the last partial vector rereads the final one, masked.
 fn countVectorized(comptime vector_len: usize, data: []const u8, comptime matches: anytype) usize {
     const Vec = @Vector(vector_len, u8);
     const Wide = @Vector(vector_len, u16);

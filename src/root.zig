@@ -1,10 +1,11 @@
 //! The `z-fasta` package. Only its public declarations are supported. Calls fill a caller-owned
 //! `diagnostics.Failure` and never print or exit.
-//! `IndexedReader` opens a FASTA and its sidecar once and fetches many intervals from it; a
-//! `.zfi` is checked as its records are used, so opening reads no records and its only
-//! per-record cost is one zeroed check bit.
-//! Intervals are zero-based half-open and never clipped. A reader is not safe for concurrent use,
-//! and its `io` must outlive it.
+//! `IndexedReader` opens a FASTA and its sidecar once and fetches many intervals from it: a
+//! present `.zfi` is preferred, an explicit selection never falls back, and a `.zfi` is checked
+//! as its records are used. `lookup` returns the first record with a name, and `RecordInfo.name`
+//! borrows the reader until `deinit`. Intervals are zero-based half-open and never clipped;
+//! `fetchInto` checks everything before writing `dst`, but a later read failure can leave a
+//! prefix. A reader is not safe for concurrent use, and its `io` must outlive it.
 //! `RecordReader` streams every record of a FASTA from any `std.Io.Reader`, by `index`'s rules.
 //! `validation` checks a FASTA stream in one pass, and can write a repaired copy in the same pass.
 
@@ -32,14 +33,12 @@ pub const Interval = struct {
     end: u64,
 };
 
-/// `name` borrows reader storage until `deinit`.
 pub const RecordInfo = struct {
     ordinal: usize,
     name: []const u8,
     length: u64,
 };
 
-/// Automatic prefers a present `.zfi`; an explicit path never falls back.
 pub const IndexSelection = index_format.IndexSelection;
 
 pub const IndexedReader = struct {
@@ -85,7 +84,6 @@ pub const IndexedReader = struct {
         return .{ .ordinal = ordinal, .name = self.index.recordName(ordinal) orelse "", .length = rec.seq_len };
     }
 
-    /// First match wins.
     pub fn lookup(self: *IndexedReader, name: []const u8, failure: *diagnostics.Failure) diagnostics.Error!?RecordInfo {
         failure.reset(.get);
         const ordinal = try self.index.findName(name, failure) orelse {
@@ -95,7 +93,6 @@ pub const IndexedReader = struct {
         return self.record(ordinal, failure);
     }
 
-    /// Checks everything before writing `dst`; a later read failure can leave a prefix.
     pub fn fetchInto(self: *IndexedReader, ordinal: usize, interval: Interval, dst: []u8, failure: *diagnostics.Failure) diagnostics.Error![]u8 {
         return getter.fetchSymbols(&self.index, ordinal, interval.start, interval.end, dst, self.read_buffer, failure);
     }
