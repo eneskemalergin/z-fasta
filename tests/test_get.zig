@@ -1201,6 +1201,13 @@ test "[cli] - [get]: frames metrics without changing FASTA output" {
     try std.testing.expect(object.get("accepted").?.bool);
     try std.testing.expect(object.get("operation").?.object.get("complete").?.bool);
     try std.testing.expect(object.get("failure").? == .null);
+    for (object.get("outputs").?.array.items) |item| {
+        const output = item.object;
+        if (!std.mem.eql(u8, output.get("destination").?.string, "stdout")) continue;
+        try std.testing.expectEqualStrings("succeeded", output.get("final_flush").?.string);
+        try std.testing.expect(!output.get("may_be_partial").?.bool);
+        break;
+    } else return error.MissingStdoutOutput;
     const metrics = object.get("metrics").?.object;
     try std.testing.expectEqualStrings("1", metrics.get("region_count").?.string);
     try std.testing.expectEqualStrings("4", metrics.get("total_bases").?.string);

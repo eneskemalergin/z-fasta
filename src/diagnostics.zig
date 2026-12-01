@@ -770,6 +770,11 @@ pub fn openFailure(err: anyerror) Details {
     };
 }
 
+pub fn compressedInput(start: []const u8) ?Diagnostic {
+    if (!std.mem.startsWith(u8, start, "\x1f\x8b")) return null;
+    return .{ .details = .{ .@"input.unsupported_format" = .{ .detected = .gzip } }, .stage = .read, .at = .{ .source = .fasta, .location = .{ .offset = 0 } } };
+}
+
 pub fn readFailure(requested: u64, received: ?u64) Details {
     return if (received) |got|
         .{ .@"io.unexpected_eof" = .{ .exact = .{ .requested_bytes = requested, .received_bytes = got } } }
@@ -827,7 +832,10 @@ pub fn flushOutput(writer: *std.Io.File.Writer, state: ?*OutputState) ?anyerror 
         if (state) |output| output.final_flush = .failed;
         return writer.err orelse err;
     };
-    if (state) |output| output.final_flush = .succeeded;
+    if (state) |output| {
+        output.final_flush = .succeeded;
+        output.may_be_partial = false;
+    }
     return null;
 }
 

@@ -296,6 +296,11 @@ test "[failure] - [indexed reader]: rejects gzip sources and whitespace in dense
     var failure: diagnostics.Failure = undefined;
     try testing.expectError(error.InvalidFasta, zfasta.IndexedReader.open(allocator, io, gz, .{}, &failure));
     try expectCode(.@"input.unsupported_format", &failure);
+    var source: std.Io.Reader = .fixed("\x1f\x8b\x08\x00\x00\x00\x00\x00");
+    var storage: [16]u8 = undefined;
+    var records = zfasta.RecordReader.init(&source, &storage, &failure);
+    try testing.expectError(error.InvalidFasta, records.next());
+    try expectCode(.@"input.unsupported_format", &failure);
 
     var reader = try zfasta.IndexedReader.open(allocator, io, ws, .{}, &failure);
     defer reader.deinit();

@@ -255,6 +255,7 @@ pub const RecordReader = struct {
                         self.finish();
                         return null;
                     }
+                    if (self.offset == 0) if (diagnostics.compressedInput(bytes)) |found| return self.failure.fail(found);
                     switch (bytes[0]) {
                         '>' => if (self.offset == self.preamble_line_start) self.startHeader() else return self.contentBeforeHeader(),
                         ' ', '\t', '\r' => {
@@ -820,7 +821,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
 
                 try state.appendPendingFragment(data[0..nl], file_offset);
                 state.pending_line_bytes = std.math.add(u32, state.pending_line_bytes, 1) catch {
-                    var diag = state.diag;
+                    var diag = state.recordDiagnostics();
                     diag.at.location.offset = state.pending_line_file_offset;
                     return lineLimit(diag, .line_bytes, @as(u64, state.pending_line_bytes) + 1, .index_geometry);
                 };
@@ -852,7 +853,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                                 state.name_too_long = true;
                             }
                         }
-                        if (!state.name_too_long) state.name.appendSlice(state.allocator, fragment) catch return state.diag.oom(.names, fragment.len);
+                        if (!state.name_too_long) state.name.appendSlice(state.allocator, fragment) catch return state.recordDiagnostics().oom(.names, fragment.len);
                         i = name_end;
                         if (i >= data.len) return;
                         if (data[i] == '\n') {

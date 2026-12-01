@@ -171,6 +171,7 @@ pub fn scanFastaReader(
         read_diag.at = .{ .source = .fasta, .location = .{ .offset = file_offset } };
         const n = reader.readSliceShort(read_buf) catch |err| return read_diag.fail(diagnostics.readFailure(read_buf.len, null), .read, .fasta, err);
         if (n == 0) break;
+        if (file_offset == 0) if (diagnostics.compressedInput(read_buf[0..n])) |found| return read_diag.fail(found.details, found.stage, .fasta, null);
         if (preamble) {
             for (read_buf[0..n], 0..) |byte, i| {
                 const at = file_offset + i;
@@ -721,7 +722,6 @@ fn indexFai(
     }
     if (diagnostics.flushOutput(&stdout_fw, &diag.failure.outputs.stdout)) |cause| return diag.fail(.{ .@"io.flush_failed" = {} }, .flush, .stdout, cause);
     diag.failure.outputs.stdout.records = count;
-    diag.failure.outputs.stdout.may_be_partial = false;
     diag.failure.work_complete = true;
     return count;
 }
@@ -1542,6 +1542,23 @@ test "[failure] - [index diagnostics]: retains scanner limit operands and source
     try std.testing.expectEqual(@as(u128, max) + 1, primary.details.@"index.record_count_limit_exceeded".record_count.exact);
     try std.testing.expectEqual(@as(?u64, 42), primary.at.location.offset);
     try std.testing.expectEqual(@as(?u64, 1), primary.at.record);
+
+    failure.reset(.index);
+    state.in_pending_line = true;
+    state.pending_line_file_offset = 48;
+    state.pending_line_bytes = max;
+    try std.testing.expectError(error.InvalidIndex, state.processChunk("\n", 48, null, &emitter, Emitter.emit));
+    try std.testing.expectEqual(diagnostics.Code.@"index.sequence_line_too_long", failure.primary().?.code());
+    try std.testing.expectEqual(@as(?u64, 48), failure.primary().?.at.location.offset);
+    try std.testing.expectEqual(@as(?u64, 1), failure.primary().?.at.record);
+
+    failure.reset(.index);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var naming = RecordScanner{ .allocator = failing.allocator(), .diag = .{ .failure = &failure } };
+    try std.testing.expectError(error.OutOfMemory, naming.processChunk(">name", 0, null, &emitter, Emitter.emit));
+    try std.testing.expectEqual(diagnostics.AllocationRole.names, failure.primary().?.details.@"resource.out_of_memory".allocation_role);
+    try std.testing.expectEqual(@as(?u64, 0), failure.primary().?.at.location.offset);
+    try std.testing.expectEqual(@as(?u64, 1), failure.primary().?.at.record);
 }
 
 test "[failure] - [index diagnostics]: parser failure promotes over deferred catalog cause" {

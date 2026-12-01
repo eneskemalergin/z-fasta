@@ -4,6 +4,18 @@
 
 All notable changes to z-fasta will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Gzip and BGZF input** fails with `input.unsupported_format` in every command. With a samtools `.fai` beside `genome.fa.gz`, `get` could print compressed bytes as sequence and exit 0; `index` and `validate` reported a missing header instead. `RecordReader` fails the same way.
+- **`validate` on a pipe or FIFO path**, such as `validate <(zcat genome.fa.gz)`, gives the report that `validate -` gives. Files with more than about 77,000 names, or with a duplicate name, ended `interrupted` with `io.read_failed`; `--fix` on a FIFO failed with `input.changed`.
+- **`validate` on a directory** fails with `io.invalid_path`, as the other commands do, instead of printing an interrupted report and `io.read_failed`.
+- **`validate --schema refseq`** accepts the prefixes `AC_`, `AP_`, `WP_`, and `YP_`, so NCBI prokaryotic and viral protein sets no longer warn.
+- **A FASTA dated ahead of the clock** loads through its `.zfi`, whose own age is no longer checked: the stored FASTA size and time decide. A stale `.zfi` therefore fails with `index.source_size_mismatch` or `index.source_mtime_mismatch`, never `index.older_than_source`; `.fai` keeps the age check.
+- **`--error-format=json`** reports `may_be_partial: false` for stdout once the final flush succeeds, for `get --summary` and for a `validate` that stops early but delivers its report.
+- **Three failures name their record**: in `index`, a sequence line whose line break takes it past 4 GiB, and running out of memory while reading an identifier; in `validate`, running out of memory while checking for duplicate identifiers.
+
 ## [0.4.1]
 
 A maintenance release: fixes for what turned up after 0.4.0, documentation that matches the code, and links to z-fastq. `.zfi` files are unchanged, so no re-index is needed. The diagnostics catalog moves to `0.4.1-1`.

@@ -1,6 +1,7 @@
 //! Validate tests: finding codes and counts, read splits, the vector path, `--fix`, and the CLI.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const main = @import("main");
 const support = @import("support.zig");
 
@@ -544,6 +545,31 @@ test "[failure] - [validate report]: a read failure keeps what was examined" {
     try std.testing.expectEqual(@as(u8, 1), report.status(false, false));
 }
 
+test "[failure] - [validate report]: running out of memory in the name set names the record" {
+    const data = ">a\nA\n>b\nA\n>c\nA\n";
+    const report = try std.testing.allocator.create(validator.Report);
+    defer std.testing.allocator.destroy(report);
+    var buffer: [256]u8 = undefined;
+    var located: usize = 0;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var source = std.Io.Reader.fixed(data);
+        var failure: diagnostics.Failure = undefined;
+        validator.validate(failing.allocator(), &source, &buffer, null, .{}, report, &failure) catch {
+            const primary = failure.primary().?;
+            const role = primary.details.@"resource.out_of_memory".allocation_role;
+            if (role != .dedup_table and role != .names) continue;
+            try std.testing.expectEqual(@as(?u64, 1), primary.at.record);
+            try std.testing.expectEqual(@as(?u64, 1), primary.at.location.offset);
+            located += 1;
+            continue;
+        };
+        break;
+    }
+    try std.testing.expect(located >= 2);
+}
+
 test "[failure] - [validate repair]: a read failure mid-scan fails the repair with the read code" {
     const data = ">a\nACGT\n>b\nACGT\n>c\nACGT\n";
     var source = FailingSource.init(data, 13);
@@ -681,6 +707,15 @@ test "[unit] - [validate schemas]: checks UniProt and RefSeq identifiers" {
     const refseq = try reportBytes(std.testing.allocator, data, .{ .schema = .refseq });
     defer std.testing.allocator.destroy(refseq);
     try std.testing.expectEqual(@as(u64, 5), refseq.finding(.@"header.convention_mismatch").occurrences);
+
+    const prefixes = [_][]const u8{ "AC_", "NC_", "NG_", "NT_", "NW_", "NZ_", "NM_", "XM_", "NR_", "XR_", "AP_", "NP_", "WP_", "XP_", "YP_", "ZP_", "np_" };
+    for (prefixes, 0..) |prefix, i| {
+        const record = try std.fmt.allocPrint(std.testing.allocator, ">{s}000001.1 x\nACGT\n", .{prefix});
+        defer std.testing.allocator.free(record);
+        const one = try reportBytes(std.testing.allocator, record, .{ .schema = .refseq });
+        defer std.testing.allocator.destroy(one);
+        try std.testing.expectEqual(@as(u64, if (i < 15) 0 else 1), one.finding(.@"header.convention_mismatch").occurrences);
+    }
 }
 
 test "[edge] - [validate scan]: warns only above the header byte limit" {
@@ -1274,6 +1309,81 @@ test "[cli] - [validate]: reads standard input" {
     };
     for (runs) |argv| try support.expectCliStdinResult(allocator, argv, data, 1, report, "");
     try std.testing.expectEqualStrings(">a\nACGT\n>a\nAC\n", try readTestFile(allocator, output));
+}
+
+test "[cli] - [validate]: a pipe path gets the report and the repair that standard input gets" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const output = try support.uniqueArtifactPath(allocator, "validate-pipe-output", "fa");
+    defer std.Io.Dir.cwd().deleteFile(io, output) catch {};
+    const report =
+        \\INVALID /dev/stdin: 1 error in 1 code, 0 warnings in 0 codes; 1 of 3 records with errors, 0 with warnings
+        \\error [fasta.duplicate_identifier] 1 record; first at line 5 column 2, record 3 "a": Identifier duplicates an earlier record.
+        \\complete: examined 21 bytes, 6 lines, 3 records, 9 symbols; nucleotide alphabet chosen from 9 symbols
+        \\
+    ;
+    const runs = [_][]const []const u8{
+        &.{ ZFASTA_BIN, "validate", "/dev/stdin" },
+        &.{ ZFASTA_BIN, "validate", "--fix", "-o", output, "/dev/stdin" },
+    };
+    for (runs) |argv| try support.expectCliStdinResult(allocator, argv, ">a\nACG\n>b\nACG\n>a\nACG\n", 1, report, "");
+    try std.testing.expectEqualStrings(">a\nACG\n>b\nACG\n>a\nACG\n", try readTestFile(allocator, output));
+}
+
+test "[failure] - [validate diagnostics]: a report delivered after an interrupted validate is not partial" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const path = try support.writeFastaArtifact(allocator, "interrupted-report", "\x1f\x8b\x08");
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const result = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ ZFASTA_BIN, "validate", "--error-format=json", path } });
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result.stderr, .{});
+    for (parsed.value.object.get("outputs").?.array.items) |item| {
+        if (!std.mem.eql(u8, item.object.get("destination").?.string, "stdout")) continue;
+        try std.testing.expectEqualStrings("succeeded", item.object.get("final_flush").?.string);
+        try std.testing.expect(!item.object.get("may_be_partial").?.bool);
+        break;
+    } else return error.MissingStdoutOutput;
+}
+
+test "[regression] - [validate]: a pipe path with colliding name fingerprints completes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const first_collision = 216_408;
+    var data: std.ArrayList(u8) = .empty;
+    for (1..first_collision + 1) |i| try data.print(allocator, ">t{d}\nA\n", .{i});
+    const report = try std.fmt.allocPrint(allocator, "OK /dev/stdin: no findings\ncomplete: examined {d} bytes, 432816 lines, 216408 records, 216408 symbols; nucleotide alphabet chosen from 100000 symbols\n", .{data.items.len});
+    try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "validate", "/dev/stdin" }, data.items, 0, report, "");
+}
+
+test "[regression] - [validate fix]: repairs a FIFO whose time changes while it is read" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const larger_than_a_pipe = 512 * 1024;
+    const data = try std.mem.concat(allocator, u8, &.{ ">a\n", try allocator.alloc(u8, larger_than_a_pipe), "\n" });
+    @memset(data[3..][0..larger_than_a_pipe], 'A');
+    const source = try writeFastaArtifact(allocator, "validate-fifo-source", data);
+    defer std.Io.Dir.cwd().deleteFile(io, source) catch {};
+    const fifo = try support.uniqueArtifactPath(allocator, "validate-fifo", "fa");
+    defer std.Io.Dir.cwd().deleteFile(io, fifo) catch {};
+    const output = try support.uniqueArtifactPath(allocator, "validate-fifo-output", "fa");
+    defer std.Io.Dir.cwd().deleteFile(io, output) catch {};
+    const linux = std.os.linux;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, try allocator.dupeZ(u8, fifo), linux.S.IFIFO | 0o600, 0)));
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const script = "dd if=\"$1\" of=\"$2\" bs=128k 2>/dev/null & exec \"$3\" validate --fix -o \"$4\" \"$2\"";
+    const result = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ "/bin/sh", "-c", script, "sh", source, fifo, ZFASTA_BIN, output } });
+    try std.testing.expectEqualStrings("", result.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    const lines = larger_than_a_pipe / 60 + 1;
+    try std.testing.expectEqual(data.len + lines - 1, (try readTestFile(allocator, output)).len);
 }
 
 fn discardValidateStdout(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {

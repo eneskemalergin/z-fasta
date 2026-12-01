@@ -112,7 +112,7 @@ z-fasta validate --schema refseq reference.fa
 z-fasta validate --schema uniprot proteins.fa
 ```
 
-The default header warning threshold is 1024 bytes after `>`, including the description. It is separate from the index identifier limit. `--schema` checks the identifier's prefix and pipe-separated shape; it does not certify the full UniProt or RefSeq formats.
+The default header warning threshold is 1024 bytes after `>`, including the description. It is separate from the index identifier limit. `--schema` checks the identifier's prefix and, for UniProt, its pipe-separated shape; it does not certify the full UniProt or RefSeq formats. `refseq` accepts `AC_`, `NC_`, `NG_`, `NT_`, `NW_`, `NZ_`, `NM_`, `XM_`, `NR_`, `XR_`, `AP_`, `NP_`, `WP_`, `XP_`, and `YP_`.
 
 ## JSON report
 
@@ -240,7 +240,7 @@ Treat the strict second validation as the gate. A successful write only means th
 
 ## Memory and speed
 
-Validate keeps the 256 KiB buffer, the current identifier, and one entry per distinct identifier for the duplicate check: a 32-bit fingerprint and the identifier's file offset. It reads an earlier identifier back from the file only when fingerprints match.
+Validate keeps the 256 KiB buffer, the current identifier, and one entry per distinct identifier for the duplicate check: a 32-bit fingerprint and the identifier's file offset. It reads an earlier identifier back from the file only when fingerprints match. From standard input, a pipe, or a FIFO it keeps the identifiers themselves, since it cannot read one back.
 
 Bound the duplicate check when a file may hold more identifiers than memory allows:
 

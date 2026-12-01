@@ -53,7 +53,6 @@ pub const IndexedReader = struct {
         failure.reset(.get);
         var index = try index_format.loadIndex(allocator, io, path, options.index, .on_access, failure);
         errdefer index.deinit();
-        try rejectCompressed(index, failure);
         const read_buffer = index.arena.allocator().alloc(u8, READ_BUFFER_BYTES) catch return failure.fail(.{
             .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = .reader_buffer, .requested_bytes = READ_BUFFER_BYTES } },
             .stage = .allocate,
@@ -99,18 +98,3 @@ pub const IndexedReader = struct {
 };
 
 const READ_BUFFER_BYTES = 256 * 1024;
-
-fn rejectCompressed(index: index_format.LoadedIndex, failure: *diagnostics.Failure) diagnostics.Error!void {
-    var magic: [2]u8 = undefined;
-    const got = index.fasta_file.readPositionalAll(index.io, &magic, 0) catch |err| return failure.fail(.{
-        .details = diagnostics.readFailure(magic.len, null),
-        .stage = .read,
-        .at = .{ .source = .fasta, .location = .{ .offset = 0 } },
-        .cause = .{ .zig = err },
-    });
-    if (got == magic.len and magic[0] == 0x1f and magic[1] == 0x8b) return failure.fail(.{
-        .details = .{ .@"input.unsupported_format" = .{ .detected = .gzip } },
-        .stage = .read,
-        .at = .{ .source = .fasta, .location = .{ .offset = 0 } },
-    });
-}

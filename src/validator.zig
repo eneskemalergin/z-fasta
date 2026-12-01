@@ -3,11 +3,11 @@
 //! CRLF. Each finding code keeps an exact count, its affected records, and its first occurrence.
 //! Memory is the buffer, one identifier, and the duplicate-name set (a fingerprint and an offset
 //! per name on a file). The alphabet comes from the first 100,000 symbols unless set.
-//! `--fix` wraps at a fixed width, refuses content it cannot keep, and publishes atomically only
-//! when the source is unchanged; after a failed `repair` the caller discards what it wrote, and
-//! after a failed `validate` the report covers what was examined. `--index` runs `index`'s scanner
-//! on the same windows and compares each record with the loaded index. `Pair` must not move once
-//! open, and the name set starts only once `Scan` has its final address.
+//! `--fix` wraps at a fixed width, refuses content it cannot keep, and publishes atomically, from
+//! a regular file only if it is unchanged; after a failed `repair` the caller discards the output,
+//! and a failed `validate` reports what it examined. `--index` runs `index`'s scanner on the same
+//! windows and compares each record with the loaded index. `Pair` must not move once open, and
+//! the name set starts only once `Scan` has its final address, which its failures read.
 
 const std = @import("std");
 
@@ -109,7 +109,7 @@ pub fn runValidate(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const
     const file = open_result catch |err| return failure.fail(.{ .details = diagnostics.openFailure(err), .stage = .open, .at = .{ .source = .fasta }, .cause = .{ .zig = err } });
     defer if (!from_stdin) file.close(io);
     const before: ?std.Io.File.Stat = if (from_stdin) null else file.stat(io) catch |err| return failure.fail(.{ .details = .{ .@"io.stat_failed" = {} }, .stage = .stat, .at = .{ .source = .fasta }, .cause = .{ .zig = err } });
-    if (options.index != null) if (before) |stat| if (stat.kind != .file) return failure.fail(.{ .details = .{ .@"io.invalid_path" = .{ .reason = if (stat.kind == .directory) .directory else .not_regular_file } }, .stage = .stat, .at = .{ .source = .fasta } });
+    if (before) |stat| if (stat.kind == .directory or (options.index != null and stat.kind != .file)) return failure.fail(.{ .details = .{ .@"io.invalid_path" = .{ .reason = if (stat.kind == .directory) .directory else .not_regular_file } }, .stage = .stat, .at = .{ .source = .fasta } });
 
     var pair: Pair = undefined;
     if (options.index) |selection| {
@@ -138,7 +138,8 @@ pub fn runValidate(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const
     const read_buf = buffers[0..READ_BUFFER_BYTES];
     const io_buf = buffers[READ_BUFFER_BYTES..];
     var reader = if (from_stdin) file.readerStreaming(io, io_buf) else file.reader(io, io_buf);
-    const names: ?NameSource = if (before) |stat| .{ .io = io, .file = file, .size = stat.size } else null;
+    const regular = if (before) |stat| stat.kind == .file else false;
+    const names: ?NameSource = if (regular) .{ .io = io, .file = file, .size = before.?.size } else null;
     const compared: ?*Pair = if (options.index != null) &pair else null;
     const scanned = if (rewrite) |*sink|
         repairInto(allocator, &reader.interface, read_buf, names, options.rules, sink, compared, report, failure)
@@ -153,7 +154,7 @@ pub fn runValidate(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const
         writeReportOutput(io, report, options, false, read_buf, failure) catch {};
         return err;
     };
-    if (options.fix) try staged.publish(io, if (before) |stat| .{ .file = file, .before = stat } else null, failure);
+    if (options.fix) try staged.publish(io, if (regular) .{ .file = file, .before = before.? } else null, failure);
     failure.succeed();
     try writeReportOutput(io, report, options, options.fix, read_buf, failure);
     return .{ .status = report.status(options.strict, options.fix) };
@@ -422,6 +423,10 @@ fn scan(allocator: std.mem.Allocator, source: *std.Io.Reader, buffer: []u8, name
             return failure.fail(.{ .details = diagnostics.readFailure(buffer.len, null), .stage = .read, .at = .{ .source = .fasta, .location = .{ .offset = state.offset } }, .cause = .{ .zig = err } });
         };
         if (n == 0) break;
+        if (state.offset == 0) if (diagnostics.compressedInput(buffer[0..n])) |found| {
+            state.finish(.interrupted);
+            return failure.fail(found);
+        };
         state.feed(buffer[0..n]) catch |err| {
             state.finish(.interrupted);
             return err;
@@ -487,12 +492,19 @@ const FastSet = enum { none, plain_nucleotides, plain_dna, plain_rna, protein, a
 const ScanDiag = struct {
     failure: *diagnostics.Failure,
     at: diagnostics.Reference = .{ .source = .fasta },
+    scan: ?*const Scan = null,
     budget: ?*const NameBudget = null,
     format: diagnostics.Format = .zfi,
 
+    fn place(self: @This()) diagnostics.Reference {
+        if (self.at.location.offset != null) return self.at;
+        return if (self.scan) |scanning| scanning.identifierReference() else self.at;
+    }
+
     pub fn fail(self: @This(), details: diagnostics.Details, stage: diagnostics.Stage, source: diagnostics.SourceId, cause: ?anyerror) diagnostics.Error {
         @branchHint(.cold);
-        return self.failure.fail(.{ .details = details, .stage = stage, .at = if (self.at.source == source) self.at else .{ .source = source }, .cause = if (cause) |err| .{ .zig = err } else null });
+        const at = self.place();
+        return self.failure.fail(.{ .details = details, .stage = stage, .at = if (at.source == source) at else .{ .source = source }, .cause = if (cause) |err| .{ .zig = err } else null });
     }
 
     pub fn oom(self: @This(), role: diagnostics.AllocationRole, bytes: ?u64) error{OutOfMemory} {
@@ -500,7 +512,7 @@ const ScanDiag = struct {
         if (self.budget) |budget| {
             if (budget.exhausted) return error.OutOfMemory;
         }
-        switch (self.failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = role, .requested_bytes = bytes } }, .stage = .allocate, .at = self.at, .cause = .{ .zig = error.OutOfMemory } })) {
+        switch (self.failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = role, .requested_bytes = bytes } }, .stage = .allocate, .at = self.place(), .cause = .{ .zig = error.OutOfMemory } })) {
             else => {},
         }
         return error.OutOfMemory;
@@ -775,7 +787,7 @@ const Scan = struct {
 
     fn startNames(self: *Scan) void {
         const names_allocator = if (self.budget) |*budget| budget.allocator() else self.allocator;
-        const diag = ScanDiag{ .failure = self.failure, .budget = if (self.budget) |*budget| budget else null };
+        const diag = ScanDiag{ .failure = self.failure, .scan = self, .budget = if (self.budget) |*budget| budget else null };
         self.names = if (self.file) |source| .{ .source = SourceNames.init(names_allocator, diag, source.io, source.file, source.size) } else .{ .copied = PackedNames.init(names_allocator, diag) };
     }
 
@@ -1160,11 +1172,10 @@ const Scan = struct {
         const fingerprint = self.pending_name orelse return;
         self.pending_name = null;
         const identifier = self.name_buf.items;
-        const header = self.record.header;
-        const at = self.inRecord(.{ .offset = header.offset + 1, .line = header.line, .column = header.column + 1 });
+        const at = self.identifierReference();
         if (!try self.seenBefore(identifier, fingerprint, at)) return;
         self.record.duplicate = true;
-        if (self.first_duplicate == null) self.first_duplicate = self.allocator.dupe(u8, identifier) catch return self.outOfMemoryAt(.validation_identifiers, self.inRecord(header));
+        if (self.first_duplicate == null) self.first_duplicate = self.allocator.dupe(u8, identifier) catch return self.outOfMemoryAt(.validation_identifiers, self.inRecord(self.record.header));
         self.count(.{ .@"fasta.duplicate_identifier" = .{} }, at);
     }
 
@@ -1367,6 +1378,11 @@ const Scan = struct {
         return .{ .source = .fasta, .location = .{ .offset = start.offset, .line = start.line, .column = start.column }, .record = if (self.record.ordinal == 0) null else self.record.ordinal };
     }
 
+    fn identifierReference(self: *const Scan) diagnostics.Reference {
+        const header = self.record.header;
+        return self.inRecord(.{ .offset = header.offset + 1, .line = header.line, .column = header.column + 1 });
+    }
+
     fn identifierPreview(self: *const Scan) ?reporting.Identifier {
         if (!self.record.named) return null;
         var preview = reporting.Identifier.init(self.name_buf.items);
@@ -1428,7 +1444,7 @@ fn matchesUniprot(header: []const u8) bool {
 }
 fn matchesRefseq(header: []const u8) bool {
     const prefixes = [_][]const u8{
-        "NC_", "NM_", "NR_", "NP_", "NW_", "NG_", "NT_", "NZ_", "XM_", "XR_", "XP_",
+        "AC_", "NC_", "NG_", "NT_", "NW_", "NZ_", "NM_", "XM_", "NR_", "XR_", "AP_", "NP_", "WP_", "XP_", "YP_",
     };
     for (prefixes) |prefix| {
         if (std.mem.startsWith(u8, header, prefix)) return true;

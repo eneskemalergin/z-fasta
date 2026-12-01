@@ -1,13 +1,13 @@
 //! Loads and checks `.zfi` and `.fai` sidecars; owns the `.zfi` byte layout and `LoadedIndex`.
-//! A present `.zfi` wins; `.fai` is tried only when `.zfi` is absent, unless one is selected.
-//! An index older than its FASTA fails, and so does a `.zfi` whose stored FASTA size or mtime
-//! differs. `.zfi` version 2 is little-endian and read in place: header, 24-byte records, side
-//! tables, name blob, name table, FASTA mtime, blob length. Records are checked all at load
-//! (`catalog`, `stats_scan`) or as a request, `IndexedReader`, or a stream reaches them.
-//! `LoadedIndex.deinit` releases the FASTA descriptor, mappings, and arena; names and records
-//! borrow them until then, and a `requested` load borrows the caller's names. `ZfiOnDemand` and
-//! an open `EntryStream` must not move; a stream entry lasts until the next call, and prefetched
-//! lookups borrow the request names until `clearPrefetch`. Loaders never reset the `Failure`.
+//! A present `.zfi` wins, else `.fai`, unless one is selected. A `.zfi` fails when its stored
+//! FASTA size or mtime differs, a `.fai` when it is older than the FASTA. `.zfi` version 2 is
+//! little-endian and read in place: header, 24-byte records, side tables, name blob, name table
+//! (slot placement is part of the format), FASTA mtime, blob length. Records are checked at load
+//! (`catalog`, `stats_scan`) or when first reached. Loaders never reset the `Failure`.
+//! `LoadedIndex.deinit` releases the FASTA, mappings, and arena, which names and records borrow;
+//! a `requested` load borrows the caller's names, and prefetched lookups the request names until
+//! `clearPrefetch`. `ZfiOnDemand` and an open `EntryStream` must not move. A stream entry lasts
+//! until the next call; after `openWithFasta` a `.zfi` entry has no name, so call `entryName`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -1133,6 +1133,9 @@ pub fn loadIndex(
     const fasta_stat = fasta_file.stat(io) catch |err| return context.ioFailure(.stat, err);
     if (fasta_stat.kind != .file) return context.notRegularFile(fasta_stat.kind, .stat);
     if (fasta_stat.size == 0) return context.fail(.{ .@"fasta.no_records" = {} });
+    var start: [2]u8 = undefined;
+    const got = fasta_file.readPositionalAll(io, &start, 0) catch |err| return context.read(0, start.len, null, err);
+    if (diagnostics.compressedInput(start[0..got])) |found| return failure.fail(found);
 
     switch (selection) {
         .automatic => {},
@@ -1344,10 +1347,6 @@ fn tryLoadZfi(
     if (zfi_stat.kind != .file) return context.notRegularFile(zfi_stat.kind, .open);
     if (zfi_stat.size == 0) {
         return context.truncated(.header, ZFI_HEADER_BYTES, zfi_stat.size);
-    }
-
-    if (zfi_stat.mtime.nanoseconds < fasta_stat.mtime.nanoseconds) {
-        return context.fail(.{ .@"index.older_than_source" = .{ .index_mtime_ns = zfi_stat.mtime.nanoseconds, .source_mtime_ns = fasta_stat.mtime.nanoseconds } });
     }
 
     if (mode == .stream) {
