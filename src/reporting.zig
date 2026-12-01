@@ -109,19 +109,15 @@ pub const Identifier = struct {
     }
 };
 
-pub const Bootstrap = enum { argv_oom, missing_command, unknown_command, invalid_format };
+pub const Bootstrap = enum { argv_oom, invalid_format };
 
 pub fn writeBootstrap(writer: *std.Io.Writer, reason: Bootstrap) std.Io.Writer.Error!void {
     const code: diagnostics.Code = switch (reason) {
         .argv_oom => .@"resource.out_of_memory",
-        .missing_command => .@"usage.command_required",
-        .unknown_command => .@"usage.unknown_command",
         .invalid_format => .@"usage.invalid_option_value",
     };
     try writer.print("error [{s}]: {s}\n", .{ @tagName(code), switch (reason) {
         .argv_oom => "Out of memory while reading command arguments.",
-        .missing_command => "A command is required. Use --help to list commands.",
-        .unknown_command => "Unknown command. Use --help to list commands.",
         .invalid_format => "Use --error-format=text or --error-format=json.",
     } });
 }

@@ -6,6 +6,10 @@ All notable changes to z-fasta will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Smaller binary.** The stripped Linux x86-64 binary is about 33 KB smaller: `stats` sorts the records of an out-of-order `.fai` with the radix sort that its length percentiles use.
+
 ### Fixed
 
 - **Gzip and BGZF input** fails with `input.unsupported_format` in every command. With a samtools `.fai` beside `genome.fa.gz`, `get` could print compressed bytes as sequence and exit 0; `index` and `validate` reported a missing header instead. `RecordReader` fails the same way.

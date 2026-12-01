@@ -206,7 +206,7 @@ const Lengths = struct {
     }
 };
 
-fn sortLengths(comptime T: type, keys: []T) void {
+fn sortKeys(comptime T: type, keys: []T) void {
     var used: T = 0;
     for (keys) |key| used |= key;
     if (used == 0) return;
@@ -273,7 +273,7 @@ fn summarizeLengths(comptime T: type, lengths: []T, diag: *Diagnostics) diagnost
     const longest_length: u64 = lengths[longest_index];
 
     diag.record = null;
-    sortLengths(T, lengths);
+    sortKeys(T, lengths);
     const half = lengths.len / 2;
     const q1: u64 = if (lengths.len == 1) lengths[0] else medianSorted(T, lengths[0..half]);
     const q3: u64 = if (lengths.len == 1) lengths[0] else medianSorted(T, lengths[lengths.len - half ..]);
@@ -725,15 +725,12 @@ fn scanComposition(allocator: std.mem.Allocator, idx: *const LoadedIndex, buffer
             try scanRecord(&reader, rec, idx.sideTableLines(rec), comp);
         }
     } else {
-        const indices = allocator.alloc(usize, idx.records.len()) catch return diag.oom(.traversal_order);
-        defer allocator.free(indices);
-        for (indices, 0..) |*slot, i| slot.* = i;
-        std.mem.sort(usize, indices, idx.records, struct {
-            fn lessThan(records: Records, a: usize, b: usize) bool {
-                return records.get(a).seq_offset < records.get(b).seq_offset;
-            }
-        }.lessThan);
-        for (indices) |rec_index| {
+        const order = allocator.alloc(u128, idx.records.len()) catch return diag.oom(.traversal_order);
+        defer allocator.free(order);
+        for (order, 0..) |*key, i| key.* = @as(u128, idx.records.get(i).seq_offset) << 64 | i;
+        sortKeys(u128, order);
+        for (order) |key| {
+            const rec_index: usize = @intCast(key & std.math.maxInt(u64));
             const rec = idx.records.get(rec_index);
             diag.record = rec_index + 1;
             try scanRecord(&reader, rec, idx.sideTableLines(rec), comp);
@@ -1172,7 +1169,7 @@ test "[property] - [stats lengths]: in-place sort matches a reference sort" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x50a7);
     const random = prng.random();
-    inline for (.{ u32, u64 }) |T| {
+    inline for (.{ u32, u64, u128 }) |T| {
         for ([_]usize{ 0, 1, 32, 33, 257, 5000 }) |count| {
             for ([_]T{ 1, 40, 70_000, std.math.maxInt(T) }) |bound| {
                 const keys = try allocator.alloc(T, count);
@@ -1184,7 +1181,7 @@ test "[property] - [stats lengths]: in-place sort matches a reference sort" {
                     want.* = key.*;
                 }
                 std.mem.sortUnstable(T, expected, {}, std.sort.asc(T));
-                sortLengths(T, keys);
+                sortKeys(T, keys);
                 try std.testing.expectEqualSlices(T, expected, keys);
             }
         }

@@ -423,6 +423,14 @@ pub const LoadedIndex = struct {
         return null;
     }
 
+    pub fn checkedName(self: *const LoadedIndex, rec_idx: usize, failure: *diagnostics.Failure) diagnostics.Error![]const u8 {
+        return self.recordName(rec_idx) orelse failure.fail(.{
+            .details = .{ .@"internal.consistency_failed" = .{ .component = .index_loader, .check = .retained_name } },
+            .stage = .resolve,
+            .at = .{ .source = if (self.source == .zfi) .zfi else .fai, .record = rec_idx + 1 },
+        });
+    }
+
     fn checkedFaiRecord(self: *const LoadedIndex, rec_idx: usize, context: *Diagnostics) diagnostics.Error!IndexRecord {
         const data = self.fai_data.?;
         const line = self.fai_lines[rec_idx];
@@ -577,12 +585,7 @@ const ZfiOnDemand = struct {
     }
 
     fn keepSideTable(self: *ZfiOnDemand, rec: IndexRecord, count_end: usize, lines: []const SideTableLine, context: *Diagnostics) diagnostics.Error!void {
-        var validation = SideTableValidation{};
-        for (lines, 0..) |line, i| {
-            context.at.location.offset = count_end + i * @sizeOf(SideTableLine);
-            try validation.accept(line, rec, self.fasta_size, i + 1, context);
-        }
-        if (validation.expected_base_start != rec.seq_len) return context.fail(.{ .@"index.side_sequence_length_mismatch" = .{ .indexed_length = rec.seq_len, .side_table_bases = validation.expected_base_start } });
+        try checkSideTableLines(MappedSideTables{ .data = std.mem.sliceAsBytes(lines), .start = count_end }, rec, count_end, lines.len, self.fasta_size, context);
         self.side_tables.put(self.arena.allocator(), rec.sideTableOffset(), .{ .seq_offset = rec.seq_offset, .seq_len = rec.seq_len, .lines = lines }) catch return context.allocation(.side_tables, null);
     }
 
@@ -1613,22 +1616,27 @@ fn checkSideTable(source: anytype, rec: IndexRecord, side_start: usize, side_end
     context.at.location.offset = offset;
     const count = std.mem.readInt(u64, (try source.take(offset, 8, context))[0..8], .little);
     const table_end = try sideTableExtent(rec, side_start, side_end, count, context);
-    var validation = SideTableValidation{};
-    for (0..@intCast(count)) |i| {
-        context.at.location.offset = count_end + i * @sizeOf(SideTableLine);
-        const line = std.mem.bytesToValue(SideTableLine, try source.take(context.at.location.offset.?, @sizeOf(SideTableLine), context));
-        try validation.accept(line, rec, fasta_len, i + 1, context);
-    }
-    if (validation.expected_base_start != rec.seq_len) return context.fail(.{ .@"index.side_sequence_length_mismatch" = .{ .indexed_length = rec.seq_len, .side_table_bases = validation.expected_base_start } });
+    try checkSideTableLines(source, rec, count_end, @intCast(count), fasta_len, context);
     context.at.location.offset = offset;
     return table_end;
 }
 
+fn checkSideTableLines(source: anytype, rec: IndexRecord, first_line: usize, count: usize, fasta_len: u64, context: *Diagnostics) diagnostics.Error!void {
+    var validation = SideTableValidation{};
+    for (0..count) |i| {
+        context.at.location.offset = first_line + i * @sizeOf(SideTableLine);
+        const line = std.mem.bytesToValue(SideTableLine, try source.take(context.at.location.offset.?, @sizeOf(SideTableLine), context));
+        try validation.accept(line, rec, fasta_len, i + 1, context);
+    }
+    if (validation.expected_base_start != rec.seq_len) return context.fail(.{ .@"index.side_sequence_length_mismatch" = .{ .indexed_length = rec.seq_len, .side_table_bases = validation.expected_base_start } });
+}
+
 const MappedSideTables = struct {
     data: []const u8,
+    start: u64 = 0,
 
     fn take(self: MappedSideTables, offset: u64, len: usize, _: *Diagnostics) diagnostics.Error![]const u8 {
-        return self.data[@intCast(offset)..][0..len];
+        return self.data[@intCast(offset - self.start)..][0..len];
     }
 };
 
@@ -1739,61 +1747,22 @@ fn tryLoadFai(
         };
     }
 
-    var approx_records = std.mem.count(u8, fai_data, "\n");
-    if (fai_data.len > 0 and fai_data[fai_data.len - 1] != '\n') {
-        approx_records = std.math.add(usize, approx_records, 1) catch return context.overflow(.record_count, .add, approx_records, 1, std.math.maxInt(usize));
+    const entries = backing_allocator.create(EntryStream) catch return context.allocation(.reader_buffer, @sizeOf(EntryStream));
+    defer backing_allocator.destroy(entries);
+    entries.start(io, fai_file, .fai, fasta_stat.size, context);
+    const approx = std.mem.count(u8, fai_data, "\n") + 1;
+    var records: std.ArrayList(IndexRecord) = .empty;
+    records.ensureTotalCapacityPrecise(allocator, approx) catch return context.allocation(.records, @as(u64, approx) * @sizeOf(IndexRecord));
+    while (try entries.next()) |entry| {
+        try checkNameExtent(entry.record, fai_data.len, &entries.context);
+        records.append(allocator, entry.record) catch return context.allocation(.records, null);
     }
-    _ = std.math.mul(usize, approx_records, @sizeOf(IndexRecord)) catch return context.overflow(.record_count, .multiply, approx_records, @sizeOf(IndexRecord), std.math.maxInt(usize));
-    if (approx_records == 0) return context.fail(.{ .@"index.no_records" = .{ .format = .fai } });
-    const records = allocator.alloc(IndexRecord, approx_records) catch return context.allocation(.records, @as(u64, approx_records) * @sizeOf(IndexRecord));
-
-    var record_count: usize = 0;
-    var pos: usize = 0;
-    var row_number: u64 = 0;
-    while (pos < fai_data.len) {
-        const line_start = pos;
-        const rel_eol = std.mem.findScalar(u8, fai_data[pos..], '\n') orelse fai_data.len - pos;
-        const line_len = rel_eol;
-        const line_end = std.math.add(usize, line_start, line_len) catch return context.overflow(.offset, .add, line_start, line_len, std.math.maxInt(usize));
-        if (line_end < fai_data.len) {
-            pos = std.math.add(usize, line_end, 1) catch return context.overflow(.offset, .add, line_end, 1, std.math.maxInt(usize));
-        } else {
-            pos = line_end;
-        }
-        row_number = try context.nextOrdinal(row_number, .physical_lines);
-        context.at = .{ .source = .fai, .record = record_count + 1, .location = .{ .offset = line_start, .line = row_number, .column = 1 } };
-        if (line_len == 0) continue;
-
-        const line = fai_data[line_start..][0..line_len];
-        const fields = try parseFaiIndexLine(line, context);
-
-        const rec = IndexRecord{
-            .name_offset = line_start,
-            .name_len = fields.name_len,
-            .seq_offset = fields.seq_offset,
-            .seq_len = fields.seq_len,
-            .line_bases = fields.line_bases,
-            .line_bytes = fields.line_bytes,
-        };
-        try checkUniformGeometry(rec, fasta_stat.size, context);
-
-        if (record_count >= records.len) return context.fail(.{ .@"internal.consistency_failed" = .{ .component = .index_loader, .check = .record_reservation } });
-        records[record_count] = rec;
-        record_count += 1;
-    }
-
-    if (record_count == 0) {
-        return context.fail(.{ .@"index.no_records" = .{ .format = .fai } });
-    }
-
-    const loaded_records = records[0..record_count];
 
     return LoadedIndex{
         .io = io,
         .fasta_file = fasta_file,
         .fai_map = fai_map,
-        .records = .{ .owned = loaded_records },
-        .name_slices = &.{},
+        .records = .{ .owned = records.items },
         .fai_data = fai_data,
         .fasta_size = fasta_stat.size,
         .zfi_data = null,

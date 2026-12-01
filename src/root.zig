@@ -79,8 +79,9 @@ pub const IndexedReader = struct {
             return null;
         }
         const rec = try self.index.checkedRecord(ordinal, failure);
+        const name = try self.index.checkedName(ordinal, failure);
         failure.succeed();
-        return .{ .ordinal = ordinal, .name = self.index.recordName(ordinal) orelse "", .length = rec.seq_len };
+        return .{ .ordinal = ordinal, .name = name, .length = rec.seq_len };
     }
 
     pub fn lookup(self: *IndexedReader, name: []const u8, failure: *diagnostics.Failure) diagnostics.Error!?RecordInfo {

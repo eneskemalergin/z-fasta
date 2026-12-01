@@ -147,7 +147,7 @@ pub fn fetchSymbols(idx: *const LoadedIndex, ordinal: usize, start: u64, end: u6
     if (!rec.isUniformWidth() and side_table.len == 0) return diag.consistency(.missing_side_table);
     if (side_table.len == 0 and (rec.line_bases == 0 or rec.line_bytes < rec.line_bases)) return diag.consistency(.traversal_position);
     const resolved = ResolvedRegion{
-        .name = idx.recordName(ordinal) orelse "",
+        .name = try idx.checkedName(ordinal, failure),
         .start = start + 1,
         .display_end = end,
         .is_full = false,
@@ -1506,6 +1506,21 @@ test "[unit] - [get regions]: range bounds are ASCII digits only" {
         try std.testing.expectEqualStrings(text, region.name);
         try std.testing.expect(region.is_full);
     }
+}
+
+test "[failure] - [get extraction]: a record whose name is unreadable fails instead of losing its name" {
+    var idx = try loadTestIndex(std.testing.io, "tests/data/simple.fasta");
+    defer idx.deinit();
+    var failure: diagnostics.Failure = undefined;
+    var symbols: [4]u8 = undefined;
+    var input: [64]u8 = undefined;
+    _ = try fetchSymbols(&idx, 0, 0, 4, &symbols, &input, &failure);
+
+    idx.name_blob = "";
+    try std.testing.expectError(error.Internal, fetchSymbols(&idx, 0, 0, 4, &symbols, &input, &failure));
+    const primary = failure.primary().?;
+    try std.testing.expectEqual(diagnostics.Check.retained_name, primary.details.@"internal.consistency_failed".check);
+    try std.testing.expectEqual(@as(?u64, 1), primary.at.record);
 }
 
 test "[failure] - [get requests]: releases partial collection" {

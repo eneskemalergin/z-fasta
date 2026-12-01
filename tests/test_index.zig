@@ -4225,30 +4225,30 @@ test "[failure] - [index]: every command refuses gzip input, with or without an 
     );
 }
 
-fn expectStreamMatchesCatalog(allocator: std.mem.Allocator, fasta_path: []const u8, selection: main.index_format.IndexSelection) !void {
+fn expectStreamMatchesMapped(allocator: std.mem.Allocator, fasta_path: []const u8, selection: main.index_format.IndexSelection) !void {
     var failure: diagnostics.Failure = undefined;
     failure.reset(.validate);
-    var catalog = try main.index_format.loadIndex(allocator, io, fasta_path, selection, .catalog, &failure);
-    defer catalog.deinit();
+    var mapped = try main.index_format.loadIndex(allocator, io, fasta_path, selection, if (selection == .fai) .on_access else .catalog, &failure);
+    defer mapped.deinit();
     const stream = try allocator.create(main.index_format.EntryStream);
     defer allocator.destroy(stream);
     try stream.open(allocator, io, fasta_path, selection, &failure);
     defer stream.close();
-    for (0..catalog.records.len()) |i| {
-        const record = try recordAt(&catalog, i);
+    for (0..mapped.records.len()) |i| {
+        const record = try recordAt(&mapped, i);
         const entry = (try stream.next()).?;
         try std.testing.expectEqual(@as(u64, i + 1), entry.ordinal);
-        try std.testing.expectEqualStrings(catalog.recordName(i).?, entry.name);
+        try std.testing.expectEqualStrings(mapped.recordName(i).?, entry.name);
         try std.testing.expectEqualSlices(u8, std.mem.asBytes(&record), std.mem.asBytes(&entry.record));
         if (record.isUniformWidth()) continue;
-        const lines = catalog.sideTableLines(record);
+        const lines = mapped.sideTableLines(record);
         try std.testing.expectEqual(@as(u64, lines.len), try stream.sideLineCount(entry.record));
         for (lines, 0..) |line, k| try std.testing.expectEqual(line, try stream.sideLine(entry.record, k));
     }
     try std.testing.expectEqual(@as(?*const main.index_format.EntryStream.Entry, null), try stream.next());
 }
 
-test "[property] - [index loader]: an entry stream yields the catalog's entries in order" {
+test "[property] - [index loader]: an entry stream yields the mapped entries in order" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -4271,7 +4271,7 @@ test "[property] - [index loader]: an entry stream yields the catalog's entries 
         const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{path});
         defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
         try support.writeZfi(allocator, path, data.items);
-        try expectStreamMatchesCatalog(allocator, path, .{ .zfi = zfi_path });
+        try expectStreamMatchesMapped(allocator, path, .{ .zfi = zfi_path });
         var fai: std.Io.Writer.Allocating = .init(allocator);
         _ = scanFaiData(allocator, data.items, &fai.writer) catch |err| {
             try std.testing.expect(!uniform);
@@ -4286,11 +4286,11 @@ test "[property] - [index loader]: an entry stream yields the catalog's entries 
             defer file.close(io);
             try std.Io.File.writeStreamingAll(file, io, fai.written());
         }
-        try expectStreamMatchesCatalog(allocator, path, .{ .fai = fai_path });
+        try expectStreamMatchesMapped(allocator, path, .{ .fai = fai_path });
     }
 }
 
-test "[integration] - [entry stream]: a .fai row longer than the read buffer streams like the catalog" {
+test "[integration] - [entry stream]: a .fai row longer than the read buffer streams like the mapped file" {
     const allocator = std.testing.allocator;
     const name = "n" ** main.indexer.MAX_INDEX_NAME_LEN;
     const fasta_path = try writeFastaArtifact(allocator, "fai-long-row", ">" ++ name ++ "\nACGT\n>b\nAC\n");
@@ -4301,7 +4301,7 @@ test "[integration] - [entry stream]: a .fai row longer than the read buffer str
     const padding = "0" ** 200;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = name ++ "\t" ++ padding ++ "4\t65537\t4\t5\r\nb\t2\t65545\t2\t3\n" });
     defer std.Io.Dir.cwd().deleteFile(io, fai_path) catch {};
-    try expectStreamMatchesCatalog(allocator, fasta_path, .{ .fai = fai_path });
+    try expectStreamMatchesMapped(allocator, fasta_path, .{ .fai = fai_path });
 }
 
 test "[property] - [zfi name table]: every lookup returns the first record with that name" {
