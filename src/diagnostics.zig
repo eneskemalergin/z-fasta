@@ -4,7 +4,7 @@
 //! The first failure is primary; later cleanup or report failures become secondaries.
 //! Nothing here allocates. Previews and views borrow the `Failure` until its next reset.
 //! Offsets are zero-based; lines, columns, records, and requests are one-based; null means not
-//! observed.
+//! observed. A fact's `Interval` is one-based inclusive, unlike the package's zero-based one.
 
 const std = @import("std");
 
@@ -99,7 +99,6 @@ pub const Sources = struct {
     entries: [SOURCE_LIMIT]Source = undefined,
     registered: u16 = 0,
 
-    /// Each role once per reset; Debug asserts it.
     pub fn set(self: *Sources, id: SourceId, source: Source) void {
         const bit = @as(u16, 1) << @intFromEnum(id);
         std.debug.assert(self.registered & bit == 0);
@@ -303,7 +302,6 @@ pub const Grammar = enum { controls_except_tab };
 pub const Alphabet = enum { dna, rna, nucleotide, protein, any, custom };
 pub const AlphabetSelection = enum { explicit, automatic, custom };
 pub const ClassifierRule = enum { nucleotide_above_90_percent };
-/// One-based inclusive, unlike the package's zero-based `Interval`.
 pub const Interval = struct { start: u64, end: u64 };
 pub const ByteSpan = struct { start: u64, end: u64 };
 pub const Sample = struct {
@@ -315,7 +313,6 @@ pub const Sample = struct {
 pub const AlphabetPolicy = struct {
     alphabet: Alphabet,
     selection: AlphabetSelection,
-    /// Bit n allows byte n.
     custom_symbols: ?[32]u8 = null,
     sample: ?Sample = null,
 };
@@ -773,6 +770,11 @@ pub fn openFailure(err: anyerror) Details {
     };
 }
 
+pub fn compressedInput(start: []const u8) ?Diagnostic {
+    if (!std.mem.startsWith(u8, start, "\x1f\x8b")) return null;
+    return .{ .details = .{ .@"input.unsupported_format" = .{ .detected = .gzip } }, .stage = .read, .at = .{ .source = .fasta, .location = .{ .offset = 0 } } };
+}
+
 pub fn readFailure(requested: u64, received: ?u64) Details {
     return if (received) |got|
         .{ .@"io.unexpected_eof" = .{ .exact = .{ .requested_bytes = requested, .received_bytes = got } } }
@@ -800,7 +802,6 @@ pub fn registerTemporaryPath(failure: *Failure, role: SourceId, directory: []con
     failure.sources.set(role, .{ .label = .{ .retained = failure.retainPrefix(prefix[0..retained], .{ .exact = directory.len + 1 + name.len }, 64) }, .kind = .path });
 }
 
-/// A failed delete is recorded as `io.cleanup_failed`.
 pub fn discardStaged(file: *std.Io.File.Atomic, io: std.Io, failure: ?*Failure, owner: SourceId) void {
     if (file.file_open) {
         file.file.close(io);
@@ -831,7 +832,10 @@ pub fn flushOutput(writer: *std.Io.File.Writer, state: ?*OutputState) ?anyerror 
         if (state) |output| output.final_flush = .failed;
         return writer.err orelse err;
     };
-    if (state) |output| output.final_flush = .succeeded;
+    if (state) |output| {
+        output.final_flush = .succeeded;
+        output.may_be_partial = false;
+    }
     return null;
 }
 

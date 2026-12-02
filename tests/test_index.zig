@@ -21,7 +21,6 @@ const INDEX_READ_BUFFER_BYTES = main.indexer.INDEX_READ_BUFFER_BYTES;
 const IndexRecord = main.index_format.IndexRecord;
 const ZfiHeader = main.index_format.ZfiHeader;
 const ZFI_MAGIC = main.index_format.ZFI_MAGIC;
-const c = std.c;
 const io = std.testing.io;
 
 fn zfiBytes(allocator: std.mem.Allocator, index: *const main.indexer.ZfiIndex, source_size: u64, source_mtime_ns: u64) ![]u8 {
@@ -78,13 +77,6 @@ fn writeFastaAndFai(allocator: std.mem.Allocator, stem: []const u8, fasta: []con
     return .{ .fasta_path = fasta_path, .fai_path = fai_path };
 }
 
-fn supportsPosixFutimens() bool {
-    return switch (builtin.os.tag) {
-        .linux, .dragonfly, .freebsd, .netbsd, .openbsd, .illumos, .macos, .ios, .tvos, .watchos, .visionos, .driverkit, .maccatalyst => true,
-        else => false,
-    };
-}
-
 fn uniqueArtifactDirPath(allocator: std.mem.Allocator, stem: []const u8) ![]u8 {
     const path = try uniqueArtifactPath(allocator, stem, "dir");
     errdefer allocator.free(path);
@@ -104,42 +96,6 @@ fn writeLargeIndexDescription(writer: *std.Io.Writer) !void {
     try writer.writeAll(">ignored ");
     for (0..32 * 1024 * 1024 / padding.len) |_| try writer.writeAll(&padding);
     try writer.writeAll("\n");
-}
-
-fn markFileStaleOneHourAgo(file: std.Io.File) !void {
-    if (!supportsPosixFutimens()) return error.SkipZigTest;
-
-    switch (builtin.os.tag) {
-        .linux => {
-            var now: std.os.linux.timespec = undefined;
-            if (std.os.linux.errno(std.os.linux.clock_gettime(.REALTIME, &now)) != .SUCCESS) {
-                return error.Unexpected;
-            }
-            const stale: std.os.linux.timespec = .{ .sec = now.sec - 3600, .nsec = now.nsec };
-            if (std.os.linux.errno(std.os.linux.futimens(file.handle, &.{ stale, stale })) != .SUCCESS) {
-                return error.Unexpected;
-            }
-        },
-        .dragonfly,
-        .freebsd,
-        .netbsd,
-        .openbsd,
-        .illumos,
-        .macos,
-        .ios,
-        .tvos,
-        .watchos,
-        .visionos,
-        .driverkit,
-        .maccatalyst,
-        => {
-            var now: c.timespec = undefined;
-            if (c.clock_gettime(c.CLOCK.REALTIME, &now) != 0) return error.Unexpected;
-            const stale: c.timespec = .{ .sec = now.sec - 3600, .nsec = now.nsec };
-            if (c.futimens(file.handle, &.{ stale, stale }) != 0) return error.Unexpected;
-        },
-        else => return error.SkipZigTest,
-    }
 }
 
 fn scanRecordsForTest(allocator: std.mem.Allocator, data: []const u8) !std.ArrayList(IndexRecord) {
@@ -361,9 +317,10 @@ fn expectLoadFailure(allocator: std.mem.Allocator, path: []const u8, mode: main.
     try std.testing.expectEqual(code, failure.primary().?.code());
 }
 
-fn keepIndexNewer(index_path: []const u8, fasta_path: []const u8) !void {
-    const later = std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(try statMtimeNs(fasta_path) + std.time.ns_per_s)));
-    try std.Io.Dir.cwd().setTimestamps(io, index_path, .{ .modify_timestamp = .{ .new = later } });
+fn shiftModifiedTime(path: []const u8, seconds: i64) !void {
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    const shifted = std.Io.Timestamp.fromNanoseconds(stat.mtime.nanoseconds + @as(i96, seconds) * std.time.ns_per_s);
+    try std.Io.Dir.cwd().setTimestamps(io, path, .{ .modify_timestamp = .{ .new = shifted } });
 }
 
 fn expectIndexLoadCode(allocator: std.mem.Allocator, path: []const u8, mode: main.index_format.LoadMode, code: diagnostics.Code, failure: *diagnostics.Failure) !void {
@@ -384,11 +341,19 @@ fn expectIndexLoadCode(allocator: std.mem.Allocator, path: []const u8, mode: mai
     }
 }
 
-fn failIndexRead(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
+const FORMAT_PROBE_BYTES = 2;
+
+fn failRead(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
     return error.InputOutput;
 }
 
-fn shortIndexRead(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
+fn failIndexRead(userdata: ?*anyopaque, file: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
+    if (data[0].len == FORMAT_PROBE_BYTES) return io.vtable.fileReadPositional(userdata, file, data, offset);
+    return error.InputOutput;
+}
+
+fn shortIndexRead(userdata: ?*anyopaque, file: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
+    if (data[0].len == FORMAT_PROBE_BYTES) return io.vtable.fileReadPositional(userdata, file, data, offset);
     return 0;
 }
 
@@ -448,7 +413,6 @@ fn failIndexStdout(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Ca
     }
 }
 
-/// Scans `data` for `.fai` output, expects a rejection, and returns its code.
 fn faiScanCode(allocator: std.mem.Allocator, data: []const u8) !diagnostics.Code {
     var reader = std.Io.Reader.fixed(data);
     var read_buf: [main.indexer.INDEX_READ_BUFFER_BYTES]u8 = undefined;
@@ -461,7 +425,6 @@ fn faiScanCode(allocator: std.mem.Allocator, data: []const u8) !diagnostics.Code
     return failure.primary().?.code();
 }
 
-/// Scans `data` for `.zfi` output, expects a rejection, and returns its code.
 fn zfiScanCode(allocator: std.mem.Allocator, data: []const u8) !diagnostics.Code {
     var reader = std.Io.Reader.fixed(data);
     var read_buf: [main.indexer.INDEX_READ_BUFFER_BYTES]u8 = undefined;
@@ -477,7 +440,6 @@ fn expectIndexRunCode(faulty_io: std.Io, path: []const u8, emit_fai: bool, code:
     try std.testing.expect(!failure.complete);
 }
 
-// --- FASTA reader tests ---
 test "[cli] - [index]: rejects unknown options regardless of position" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -547,7 +509,6 @@ test "[cli] - [index]: atomically replaces ZFI and keeps duplicate names" {
     defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_path) catch {};
     try std.Io.Dir.cwd().createDir(io, tmp_path, .default_dir);
-    // A previous file at the `.zfi` path is replaced whole, and keeps its permissions.
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = zfi_path, .data = "previous index" });
     {
         const previous = try std.Io.Dir.cwd().openFile(io, zfi_path, .{});
@@ -835,7 +796,6 @@ test "[fuzz] - [fasta scanner]: returns bounded records for arbitrary bytes" {
     } });
 }
 
-// --- ZFI wire format ---
 test "[integration] - [zfi writer]: creates the production layout" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1820,10 +1780,35 @@ test "[integration] - [index loader]: gives a present ZFI authority over FAI" {
         try std.testing.expectEqual(main.index_format.LoadedIndex.IndexSource.zfi, idx.source);
     }
 
-    const zfi_file = try std.Io.Dir.cwd().openFile(io, zfi_path, .{});
-    defer zfi_file.close(io);
-    try markFileStaleOneHourAgo(zfi_file);
+    try shiftModifiedTime(fasta_path, -3600);
+    try expectLoadFailure(std.testing.allocator, fasta_path, .on_access, .@"index.source_mtime_mismatch");
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", fasta_path, "seq1" }, .@"index.source_mtime_mismatch");
 
+    try std.Io.Dir.cwd().deleteFile(io, zfi_path);
+    try support.expectCliSuccess(allocator, &.{ ZFASTA_BIN, "get", fasta_path, "seq2" }, ">seq2\nGGGG\n");
+}
+
+test "[regression] - [index loader]: a FASTA dated ahead of the clock loads through ZFI and not through FAI" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const fasta_path = try writeFastaArtifact(allocator, "future-fasta", ">seq1\nACGTACGT\n");
+    defer std.Io.Dir.cwd().deleteFile(io, fasta_path) catch {};
+    const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{fasta_path});
+    defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
+    const fai_path = try std.fmt.allocPrint(allocator, "{s}.fai", .{fasta_path});
+    defer std.Io.Dir.cwd().deleteFile(io, fai_path) catch {};
+    try shiftModifiedTime(fasta_path, 10 * 365 * 24 * 3600);
+    try support.writeZfi(allocator, fasta_path, ">seq1\nACGTACGT\n");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = "seq1\t8\t6\t8\t9\n" });
+
+    for ([_]main.index_format.LoadMode{ .lookup_full_map, .catalog, .stats_scan, .on_access }) |mode| {
+        var index = try support.loadIndex(std.testing.allocator, io, fasta_path, mode);
+        index.deinit();
+    }
+    try support.expectCliSuccess(allocator, &.{ ZFASTA_BIN, "get", fasta_path, "seq1:3-6" }, ">seq1:3-6\nGTAC\n");
+
+    try std.Io.Dir.cwd().deleteFile(io, zfi_path);
     try expectLoadFailure(std.testing.allocator, fasta_path, .on_access, .@"index.older_than_source");
     try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", fasta_path, "seq1" }, .@"index.older_than_source");
 }
@@ -2471,7 +2456,6 @@ test "[failure] - [zfi loader]: rejects a source size change" {
         defer fasta_file.close(io);
         try std.Io.File.writeStreamingAll(fasta_file, io, ">seq1\nACGTT\n");
     }
-    try keepIndexNewer(zfi_path, fasta_path);
 
     try expectLoadFailure(std.testing.allocator, fasta_path, .on_access, .@"index.source_size_mismatch");
 }
@@ -2503,7 +2487,6 @@ test "[failure] - [zfi loader]: rejects a same-size source replacement" {
             .modify_timestamp = .{ .new = bumped },
         });
     }
-    try keepIndexNewer(zfi_path, fasta_path);
 
     try expectLoadFailure(std.testing.allocator, fasta_path, .on_access, .@"index.source_mtime_mismatch");
 }
@@ -2768,7 +2751,6 @@ test "[edge] - [zfi scanner]: creates a side table for an interior short line" {
     var index = try main.indexer.scanZfiData(allocator, data);
     defer index.deinit(allocator);
     try std.testing.expect(!index.records.items[0].isUniformWidth());
-    // One `u64` line count, then one 24-byte entry per sequence line.
     const Line = main.index_format.SideTableLine;
     const table = index.side_tables.items;
     try std.testing.expectEqual(@as(usize, 8 + 4 * @sizeOf(Line)), table.len);
@@ -2964,7 +2946,6 @@ test "[regression] - [zfi scanner]: preserves a header spanning the prior stride
     try std.testing.expectEqualStrings("b", n1);
 }
 
-// --- Stable gates fixtures ---
 test "[integration] - [fasta scanner]: duplicate names keep every occurrence" {
     try requireFixturePath("tests/data/gates/duplicates.fasta");
     const data = try readTestFile(std.testing.allocator, "tests/data/gates/duplicates.fasta");
@@ -3105,7 +3086,6 @@ test "[integration] - [fai loader]: rows ending in CRLF load in every mode" {
         var index = try main.index_format.loadIndex(allocator, io, fasta_path, .automatic, mode, &failure);
         defer index.deinit();
         try std.testing.expectEqual(main.index_format.LoadedIndex.IndexSource.fai, index.source);
-        // `stats_scan` and `catalog` hold every record in file order.
         const ordinal = switch (mode) {
             .stats_scan, .catalog => 1,
             else => (try index.findName("chr2", &failure)).?,
@@ -3156,7 +3136,6 @@ test "[edge] - [index]: blank lines before the first header are skipped as valid
             try std.testing.expectEqual(case.byte, facts.byte);
             try std.testing.expectEqual(case.required_offset, facts.required_offset);
         }
-        // `RecordReader` follows the same rule.
         var source = std.Io.Reader.fixed(case.data);
         var storage: [64]u8 = undefined;
         var record_failure: diagnostics.Failure = undefined;
@@ -3207,7 +3186,6 @@ test "[failure] - [index loader]: a dangling .zfi link blocks .fai fallback in e
         try std.testing.expectEqual(diagnostics.Code.@"io.file_not_found", failure.primary().?.code());
         try std.testing.expectEqual(diagnostics.SourceId.zfi, failure.primary().?.at.source);
     }
-    // With the link gone, the same `.fai` loads.
     try std.Io.Dir.cwd().deleteFile(io, zfi_path);
     var failure: diagnostics.Failure = undefined;
     failure.reset(.get);
@@ -3798,9 +3776,15 @@ test "[failure] - [index diagnostics]: required reads and stats retain causes" {
         }
     }
     var vtable = io.vtable.*;
-    vtable.fileStat = failIndexStat;
     const faulty_io = std.Io{ .userdata = io.userdata, .vtable = &vtable };
     var failure: diagnostics.Failure = undefined;
+    failure.reset(.get);
+    vtable.fileReadPositional = failRead;
+    try std.testing.expectError(error.Io, main.index_format.loadIndex(allocator, faulty_io, paths.fasta_path, .automatic, .lookup_full_map, &failure));
+    try std.testing.expectEqual(diagnostics.Code.@"io.read_failed", failure.primary().?.code());
+    try std.testing.expectEqual(diagnostics.SourceId.fasta, failure.primary().?.at.source.?);
+    vtable = io.vtable.*;
+    vtable.fileStat = failIndexStat;
     failure.reset(.get);
     try std.testing.expectError(error.Io, main.index_format.loadIndex(allocator, faulty_io, paths.fasta_path, .automatic, .lookup_full_map, &failure));
     try std.testing.expectEqual(diagnostics.Code.@"io.stat_failed", failure.primary().?.code());
@@ -4176,7 +4160,7 @@ test "[failure] - [index loader]: a FIFO in place of a sidecar fails without wai
     }
 }
 
-test "[failure] - [index]: a FIFO or a directory as the FASTA names its kind in index, get, stats, and validate --index" {
+test "[failure] - [index]: a FIFO or a directory as the FASTA names its kind in each command that needs a file" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -4202,32 +4186,69 @@ test "[failure] - [index]: a FIFO or a directory as the FASTA names its kind in 
         try std.testing.expectError(error.Io, main.index_format.loadIndex(allocator, io, case.path, .automatic, .lookup_full_map, &failure));
         try std.testing.expectEqual(case.reason, failure.primary().?.details.@"io.invalid_path".reason);
     }
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "validate", directory }, .@"io.invalid_path");
 }
 
-fn expectStreamMatchesCatalog(allocator: std.mem.Allocator, fasta_path: []const u8, selection: main.index_format.IndexSelection) !void {
+test "[failure] - [index]: every command refuses gzip input, with or without an index beside it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const data = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03ACGTACGTACGT";
+    const path = try support.writeFastaArtifact(allocator, "gzip-input", data);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    const fai_path = try std.fmt.allocPrint(allocator, "{s}.fai", .{path});
+    defer std.Io.Dir.cwd().deleteFile(io, fai_path) catch {};
+    const output = try support.uniqueArtifactPath(allocator, "gzip-output", "fa");
+    const report = try std.fmt.allocPrint(allocator, "INTERRUPTED {s}: no findings\ninterrupted: examined 0 bytes, 0 lines, 0 records, 0 symbols; nucleotide alphabet chosen from 0 symbols\n", .{path});
+    for ([_]bool{ false, true }) |indexed| {
+        if (indexed) try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = "a\t8\t10\t8\t9\n" });
+        for ([_][]const []const u8{
+            &.{ ZFASTA_BIN, "index", path },
+            &.{ ZFASTA_BIN, "index", "--emit-fai", path },
+            &.{ ZFASTA_BIN, "get", path, "a:1-4" },
+            &.{ ZFASTA_BIN, "stats", path },
+            &.{ ZFASTA_BIN, "validate", "--index", path },
+        }) |argv| try support.expectCliFailureCode(allocator, argv, .@"input.unsupported_format");
+        for ([_][]const []const u8{
+            &.{ ZFASTA_BIN, "validate", path },
+            &.{ ZFASTA_BIN, "validate", "--fix", "-o", output, path },
+        }) |argv| try support.expectCliCodeResult(allocator, argv, 1, report, .@"input.unsupported_format");
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, output, .{}));
+    }
+    try support.expectCliStdinResult(
+        allocator,
+        &.{ ZFASTA_BIN, "validate", "-" },
+        data,
+        1,
+        "INTERRUPTED stdin: no findings\ninterrupted: examined 0 bytes, 0 lines, 0 records, 0 symbols; nucleotide alphabet chosen from 0 symbols\n",
+        "error [input.unsupported_format] validate: \"stdin\" offset=0: Input uses a compressed format that is not accepted here. detected=gzip\nhint: Inspect the reported data and the selected rule.\n",
+    );
+}
+
+fn expectStreamMatchesMapped(allocator: std.mem.Allocator, fasta_path: []const u8, selection: main.index_format.IndexSelection) !void {
     var failure: diagnostics.Failure = undefined;
     failure.reset(.validate);
-    var catalog = try main.index_format.loadIndex(allocator, io, fasta_path, selection, .catalog, &failure);
-    defer catalog.deinit();
+    var mapped = try main.index_format.loadIndex(allocator, io, fasta_path, selection, if (selection == .fai) .on_access else .catalog, &failure);
+    defer mapped.deinit();
     const stream = try allocator.create(main.index_format.EntryStream);
     defer allocator.destroy(stream);
     try stream.open(allocator, io, fasta_path, selection, &failure);
     defer stream.close();
-    for (0..catalog.records.len()) |i| {
-        const record = try recordAt(&catalog, i);
+    for (0..mapped.records.len()) |i| {
+        const record = try recordAt(&mapped, i);
         const entry = (try stream.next()).?;
         try std.testing.expectEqual(@as(u64, i + 1), entry.ordinal);
-        try std.testing.expectEqualStrings(catalog.recordName(i).?, entry.name);
+        try std.testing.expectEqualStrings(mapped.recordName(i).?, entry.name);
         try std.testing.expectEqualSlices(u8, std.mem.asBytes(&record), std.mem.asBytes(&entry.record));
         if (record.isUniformWidth()) continue;
-        const lines = catalog.sideTableLines(record);
+        const lines = mapped.sideTableLines(record);
         try std.testing.expectEqual(@as(u64, lines.len), try stream.sideLineCount(entry.record));
         for (lines, 0..) |line, k| try std.testing.expectEqual(line, try stream.sideLine(entry.record, k));
     }
     try std.testing.expectEqual(@as(?*const main.index_format.EntryStream.Entry, null), try stream.next());
 }
 
-test "[property] - [index loader]: an entry stream yields the catalog's entries in order" {
+test "[property] - [index loader]: an entry stream yields the mapped entries in order" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -4250,9 +4271,8 @@ test "[property] - [index loader]: an entry stream yields the catalog's entries 
         const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{path});
         defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
         try support.writeZfi(allocator, path, data.items);
-        try expectStreamMatchesCatalog(allocator, path, .{ .zfi = zfi_path });
+        try expectStreamMatchesMapped(allocator, path, .{ .zfi = zfi_path });
         var fai: std.Io.Writer.Allocating = .init(allocator);
-        // Only a non-uniform layout may refuse `.fai`, and only as nonuniform.
         _ = scanFaiData(allocator, data.items, &fai.writer) catch |err| {
             try std.testing.expect(!uniform);
             try std.testing.expectEqual(error.InvalidIndex, err);
@@ -4266,11 +4286,11 @@ test "[property] - [index loader]: an entry stream yields the catalog's entries 
             defer file.close(io);
             try std.Io.File.writeStreamingAll(file, io, fai.written());
         }
-        try expectStreamMatchesCatalog(allocator, path, .{ .fai = fai_path });
+        try expectStreamMatchesMapped(allocator, path, .{ .fai = fai_path });
     }
 }
 
-test "[integration] - [entry stream]: a .fai row longer than the read buffer streams like the catalog" {
+test "[integration] - [entry stream]: a .fai row longer than the read buffer streams like the mapped file" {
     const allocator = std.testing.allocator;
     const name = "n" ** main.indexer.MAX_INDEX_NAME_LEN;
     const fasta_path = try writeFastaArtifact(allocator, "fai-long-row", ">" ++ name ++ "\nACGT\n>b\nAC\n");
@@ -4278,11 +4298,10 @@ test "[integration] - [entry stream]: a .fai row longer than the read buffer str
     defer std.Io.Dir.cwd().deleteFile(io, fasta_path) catch {};
     const fai_path = try std.fmt.allocPrint(allocator, "{s}.fai", .{fasta_path});
     defer allocator.free(fai_path);
-    // Zero padding pushes the first row past the stream's 65,600-byte buffer.
     const padding = "0" ** 200;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = name ++ "\t" ++ padding ++ "4\t65537\t4\t5\r\nb\t2\t65545\t2\t3\n" });
     defer std.Io.Dir.cwd().deleteFile(io, fai_path) catch {};
-    try expectStreamMatchesCatalog(allocator, fasta_path, .{ .fai = fai_path });
+    try expectStreamMatchesMapped(allocator, fasta_path, .{ .fai = fai_path });
 }
 
 test "[property] - [zfi name table]: every lookup returns the first record with that name" {
@@ -4430,7 +4449,7 @@ test "[failure] - [zfi name table]: on-demand lookups report damaged names and f
     const Fault = struct {
         var reads: usize = 0;
         fn read(userdata: ?*anyopaque, file: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
-            reads += 1;
+            if (data[0].len != FORMAT_PROBE_BYTES) reads += 1;
             if (reads > 2) return error.InputOutput;
             return std.testing.io.vtable.fileReadPositional(userdata, file, data, offset);
         }
@@ -4553,7 +4572,6 @@ test "[edge] - [zfi name table]: batch prefetch hands a hash-bit match with anot
     const fasta = ">a\nACGT\n>b\nGG\n>c\nT\n";
     var index = try main.indexer.scanZfiData(allocator, fasta);
     const bytes = try zfiBytes(allocator, &index, fasta.len, 0);
-    // An entry at b's home slot with b's hash bits that points at a, as a colliding name's would.
     const slots = main.index_format.NameTable.slotCount(3);
     const table = bytes[bytes.len - 24 - slots * 4 ..][0 .. slots * 4];
     @memset(table, 0);

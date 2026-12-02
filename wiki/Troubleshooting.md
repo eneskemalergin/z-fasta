@@ -16,13 +16,15 @@ GET and stats do not create indexes automatically.
 
 ## Index is stale
 
-The code is `index.older_than_source`, `index.source_size_mismatch` or `index.source_mtime_mismatch`. The facts name the observed timestamps or sizes.
+The code is `index.source_size_mismatch` or `index.source_mtime_mismatch` for a `.zfi`, and `index.older_than_source` for a `.fai`. The facts name the observed timestamps or sizes.
 
 The FASTA changed after indexing or source identity no longer matches. Rebuild:
 
 ```bash
 z-fasta index genome.fa
 ```
+
+A rebuilt `.fai` still fails while the FASTA's modification time is ahead of the clock. Correct the time with `touch genome.fa`, or index to `.zfi`.
 
 If you intentionally use `.fai`, remove or relocate the stale `.zfi` before retrying because `.zfi` is authoritative.
 
@@ -160,7 +162,7 @@ A missing or stale index stops validate before the scan, with the loader's code 
 
 ## Fix refuses the file
 
-`repair.blocked` names the first finding the copy could not keep: no records, content before the first header, or a control byte in a header or sequence line. The report on stdout lists every finding. Resolve those in the source; an existing destination is left unchanged.
+`repair.blocked` names the first finding the copy could not keep: no records, content before the first header, a control byte in a header or sequence line, or a `>` inside a sequence line, which a rewrapped copy could turn into a header. The report on stdout lists every finding. Resolve those in the source; an existing destination is left unchanged.
 
 Duplicate identifiers and symbols outside the alphabet do not block repair. The copy keeps them, and they still affect the exit status.
 
@@ -172,6 +174,7 @@ A separate hard-link destination can be atomically replaced without modifying th
 
 ## File is empty or not FASTA
 
+- `input.unsupported_format`: the input is gzip or BGZF. Decompress it first; a `.fai` that samtools wrote for the compressed file does not help, since its offsets are for the uncompressed text.
 - `fasta.no_records`: the input is empty, or holds only blank lines.
 - `index.initial_header_required`: the first line that holds more than spaces, tabs, or CR does not start with `>`. The report's `byte` shows the first such byte and `required_offset` the start of its line; `0xef` is the start of a UTF-8 BOM.
 - `index.no_indexable_records`: every record is empty.

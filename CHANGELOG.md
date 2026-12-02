@@ -4,7 +4,26 @@
 
 All notable changes to z-fasta will be documented in this file.
 
-## [0.4.1]
+## [0.4.2] - 2026-12-02
+
+A patch release: gzip input refused everywhere, `validate` on pipes, and release binaries built for a named CPU. `.zfi` files and the diagnostics catalog (`0.4.1-1`) are unchanged, so no re-index is needed.
+
+### Changed
+
+- **Release binaries name their CPU** instead of taking the build machine's. x86-64 binaries need AVX2 (`x86_64_v3`); older CPUs need a build from source. arm64 binaries run on any 64-bit Arm CPU on Linux, where 0.4.1 used SVE instructions that Apple Silicon, Raspberry Pi, and Graviton2 lack, and on any Apple Silicon Mac.
+- **Smaller binary.** The stripped Linux x86-64 binary is about 33 KB smaller: `stats` sorts the records of an out-of-order `.fai` with the radix sort that its length percentiles use.
+
+### Fixed
+
+- **Gzip and BGZF input** fails with `input.unsupported_format` in every command. With a samtools `.fai` beside `genome.fa.gz`, `get` could print compressed bytes as sequence and exit 0; `index` and `validate` reported a missing header instead. `RecordReader` fails the same way.
+- **`validate` on a pipe or FIFO path**, such as `validate <(zcat genome.fa.gz)`, gives the report that `validate -` gives. Files with more than about 77,000 names, or with a duplicate name, ended `interrupted` with `io.read_failed`; `--fix` on a FIFO failed with `input.changed`.
+- **`validate` on a directory** fails with `io.invalid_path`, as the other commands do, instead of printing an interrupted report and `io.read_failed`.
+- **`validate --schema refseq`** accepts the prefixes `AC_`, `AP_`, `WP_`, and `YP_`, so NCBI prokaryotic and viral protein sets no longer warn.
+- **A FASTA dated ahead of the clock** loads through its `.zfi`, whose own age is no longer checked: the stored FASTA size and time decide. A stale `.zfi` therefore fails with `index.source_size_mismatch` or `index.source_mtime_mismatch`, never `index.older_than_source`; `.fai` keeps the age check.
+- **`--error-format=json`** reports `may_be_partial: false` for stdout once the final flush succeeds, for `get --summary` and for a `validate` that stops early but delivers its report.
+- **Three failures name their record**: in `index`, a sequence line whose line break takes it past 4 GiB, and running out of memory while reading an identifier; in `validate`, running out of memory while checking for duplicate identifiers.
+
+## [0.4.1] - 2026-11-22
 
 A maintenance release: fixes for what turned up after 0.4.0, documentation that matches the code, and links to z-fastq. `.zfi` files are unchanged, so no re-index is needed. The diagnostics catalog moves to `0.4.1-1`.
 
@@ -43,7 +62,7 @@ A maintenance release: fixes for what turned up after 0.4.0, documentation that 
   - `fasta.duplicate_identifier` fills `data.identifier`.
   - `validate --json --fix` reports a discarded output as `aborted`, matching stderr.
 
-## [0.4.0]
+## [0.4.0] - 2026-10-15
 
 The 0.4.0 update is a huge one. It makes z-fasta also a rudimentary library, so other Zig projects can take it as a package dependency. Another large change is the error codes and diagnostic flexibility I wanted to provide: begun in 0.3.5, they now cover `validate` too, which is rebuilt as one streaming pass. They have ballooned the binary size, but I believe they serve pipeline usage better and make it easy to track what went wrong. Alongside this I've made various improvements, especially around speed and memory footprint (`get`, `stats`, and `validate --fix` are several times faster), and fixed the issues and bugs that I could find.
 
@@ -107,7 +126,7 @@ Two changes need action:
 - **Text diagnostics** show up to 48 bytes of a path instead of 24, so most file names are no longer cut.
 - **`--help`** lists `get --summary` and the `-h` and `-V` short forms.
 
-## [0.3.5]
+## [0.3.5] - 2026-10-10
 
 The `.zfi` file format and valid `.fai` rows are unchanged. **Re-index FASTA files that have a space or tab inside or at the end of a sequence line after a record's first line.** Version 0.3.4 indexed those records as fixed-width, so their `.zfi` and `.fai` sidecars report wrong lengths and GET returns the whitespace bytes; the stale-index check does not detect this. Other indexes remain valid. Existing successful FASTA, FAI, statistics and validator JSON v1 output keeps its format.
 

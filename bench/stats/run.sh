@@ -719,7 +719,8 @@ verify_real() {
             oracle expected "$view" > "$dir/expected.json"
             verify_formats "real" "real_$ds" "$view" "$dir/expected.json"
         fi
-        touch -d '2000-01-01' "$view.zfi"
+        rm -f "$view.zfi"
+        touch -d '2000-01-01' "$view.fai"
         code="$("$ZFASTA" stats --error-format=json "$view" 2>&1 > /dev/null | "$PYTHON" -c 'import json, sys; print(json.load(sys.stdin)["failure"]["primary"]["code"])')"
         [[ "$code" == index.older_than_source ]] && pass "[real:$ds] an older index fails as JSON" || fail "[real:$ds] an older index fails as JSON ($code)" /dev/null
     done

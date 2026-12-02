@@ -52,7 +52,6 @@ pub fn expectCliStdinResult(
     const io = threaded.io();
     var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
     defer child.kill(io);
-    // stdin is written from its own thread while both outputs drain, so no pipe can fill and stall.
     const Feeder = struct {
         fn run(feed_io: std.Io, file: std.Io.File, bytes: []const u8) void {
             file.writeStreamingAll(feed_io, bytes) catch {};

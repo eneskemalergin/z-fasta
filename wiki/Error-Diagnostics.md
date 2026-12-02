@@ -9,7 +9,7 @@ z-fasta get --error-format=json genome.fa chr1:1-100
 z-fasta --error-format=text stats genome.fa
 ```
 
-The default is `--error-format=text`. The exact alternatives are `--error-format=text` and `--error-format=json`; the space-separated form is not accepted. The option can precede the command or appear among its arguments. The last valid repetition wins. Values of `--names`, `--bed`, `-o`, `--schema`, `--custom-alphabet` and `--max-header-len` remain option values even if their bytes resemble a renderer option.
+The default is `--error-format=text`. The exact alternatives are `--error-format=text` and `--error-format=json`; the space-separated form is not accepted. The option can precede the command or appear among its arguments. The last valid repetition wins. Values of `--names`, `--bed`, `-o`, `--schema`, `--custom-alphabet`, `--max-header-len`, `--type`, `--width` and `--max-name-memory` remain option values even if their bytes resemble a renderer option.
 
 Help and version retain their position-dependent behavior. An invalid renderer option uses a short text fallback and exit 1. Failure while allocating command arguments also uses text. A broken stderr sink can prevent any report from arriving. A reader that closes stdout early ends any command with exit 141 and no report, as `SIGPIPE` would. A consumer must handle missing JSON as a failure to obtain a report.
 
@@ -29,7 +29,7 @@ Running `z-fasta get --error-format=json` returns exit 1 and one newline-termina
   "catalog_revision": "0.4.1-1",
   "producer": {
     "name": "z-fasta",
-    "version": "0.4.1"
+    "version": "0.4.2"
   },
   "kind": "failure",
   "operation": {
@@ -116,7 +116,7 @@ See [For contributors](For-Contributors) for the source owners and checks.
 
 ## Active code catalog
 
-The registry contains 111 codes. This list gives each code's kind, its unit when it is a finding, and its native detail fields from `diagnostics.Details`; shared `stage`, `source`, `location`, `record`, `request`, `related` and `cause` sit outside those fields. The FASTA, header, sequence and format findings are what the validation report counts, in the listed units; four of them also describe repair blockers. With `validate --index`, the report also counts the six `pair.*` codes that compare records with the index: for `pair.record_missing_from_fasta`, `record` is the entry's number in the index. Every code has error severity except the warnings `fasta.empty_record`, `fasta.long_header`, `header.convention_mismatch` and the six `format.*` codes.
+The registry contains 112 codes. This list gives each code's kind, its unit when it is a finding, and its native detail fields from `diagnostics.Details`; shared `stage`, `source`, `location`, `record`, `request`, `related` and `cause` sit outside those fields. The FASTA, header, sequence and format findings are what the validation report counts, in the listed units; five of them also describe repair blockers. With `validate --index`, the report also counts the six `pair.*` codes that compare records with the index: for `pair.record_missing_from_fasta`, `record` is the entry's number in the index. Every code has error severity except the warnings `fasta.empty_record`, `fasta.long_header`, `fasta.sequence_header_marker`, `header.convention_mismatch` and the six `format.*` codes.
 
 The machine renderer preserves the native fields with these explicit conversions:
 

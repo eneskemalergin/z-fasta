@@ -1,7 +1,11 @@
 //! Extracts sequence for `z-fasta get` and for `IndexedReader.fetchInto`.
 //! Requests are one-based inclusive; an end past the record is clamped, and a suffix that does
-//! not parse as a range stays part of the name. Lookups are first-wins.
-//! Byte spans come from the uniform line formula or a side-table search; reads are positional.
+//! not parse as a range stays part of the name. Lookups are first-wins. A caller passes only
+//! `Options` combinations the CLI accepts.
+//! Byte spans come from the uniform line formula or a side-table search; reads are positional,
+//! and requests within 4 KiB on disk share one read. `fetchSymbols` needs an input buffer that
+//! does not alias `dst`; `extractRegion` leaves the writer's flush to its caller.
+//! Complement transforms sample each record's first 256 bases, gaps and stops left out.
 //! Output is wrapped at 60 and flushed every 64 KiB, so a later failure can leave a prefix that
 //! ends inside a record.
 
@@ -46,7 +50,6 @@ pub const Orientation = struct {
     }
 };
 
-/// Caller assumes a combination the CLI accepts.
 pub const Options = struct {
     source: RequestSource,
     honor_strand: bool = false,
@@ -96,7 +99,6 @@ pub const ResolvedRegion = struct {
     line_bytes: u32,
     side_table: []const index_format.SideTableLine,
     record_index: usize,
-    /// The whole record's length; the complement guard samples the record's own first bases.
     record_len: u64,
     orientation: Orientation,
     annotate_transform: bool,
@@ -111,7 +113,6 @@ pub fn resolveRegion(idx: *const LoadedIndex, region_str: []const u8, failure: *
     return result;
 }
 
-/// The caller owns `writer` and its flush.
 pub fn extractRegion(idx: *const LoadedIndex, region_str: []const u8, writer: anytype, failure: *diagnostics.Failure) diagnostics.Error!void {
     failure.reset(.get);
     failure.sources.set(.output, .{ .label = .{ .borrowed = "caller writer" }, .kind = .stream });
@@ -124,7 +125,6 @@ pub fn extractRegion(idx: *const LoadedIndex, region_str: []const u8, writer: an
     failure.succeed();
 }
 
-/// `input_buffer` must not alias `dst`.
 pub fn fetchSymbols(idx: *const LoadedIndex, ordinal: usize, start: u64, end: u64, dst: []u8, input_buffer: []u8, failure: *diagnostics.Failure) diagnostics.Error![]u8 {
     failure.reset(.get);
     failure.sources.set(.output, .{ .label = .{ .borrowed = "caller buffer" }, .kind = .memory });
@@ -147,7 +147,7 @@ pub fn fetchSymbols(idx: *const LoadedIndex, ordinal: usize, start: u64, end: u6
     if (!rec.isUniformWidth() and side_table.len == 0) return diag.consistency(.missing_side_table);
     if (side_table.len == 0 and (rec.line_bases == 0 or rec.line_bytes < rec.line_bases)) return diag.consistency(.traversal_position);
     const resolved = ResolvedRegion{
-        .name = idx.recordName(ordinal) orelse "",
+        .name = try idx.checkedName(ordinal, failure),
         .start = start + 1,
         .display_end = end,
         .is_full = false,
@@ -453,7 +453,6 @@ fn resolveParsedRequest(
     };
 }
 
-/// Reads into its own small buffer: the caller's read window may still hold the region it is about to write.
 fn detectRegionType(source: FastaSource, resolved: ResolvedRegion, diag: *Diagnostics) diagnostics.Error!fasta.SequenceType {
     const span = try diskSpanForRegion(resolved, diag);
     if (span.end > source.size) return diag.span(span.end, source.size);
@@ -483,8 +482,6 @@ fn detectBufferedType(resolved: ResolvedRegion, bytes: []const u8, bytes_start: 
     return fasta.typeFromCounts(sample.nucleotides, sample.classified);
 }
 
-// Gap (`-`) and stop (`*`) bytes are sampled but not classified, so an aligned nucleotide
-// region with gaps still reads as nucleotide.
 const SampleCounts = struct {
     nucleotides: u64 = 0,
     classified: u64 = 0,
@@ -514,8 +511,6 @@ fn checkComplement(region: ResolvedRegion, typed: *?TypedRecord, buffered: ?stru
     if (!region.orientation.complement) return;
     const known = if (typed.*) |record| record.record == region.record_index else false;
     if (!known) {
-        // The sample is the record's first bases, whichever region asks first, so every request
-        // on a record gets the same verdict.
         var sample = region;
         sample.start = 1;
         sample.num_bases = @min(region.record_len, TYPE_SAMPLE_BASES);
@@ -562,7 +557,6 @@ const DiskSpan = struct {
     trailing_bases: u64,
 };
 
-// Reading over a gap this size costs about what a second read does.
 const COALESCE_GAP_BYTES = 4096;
 
 fn spansNear(first_start: u64, first_end: u64, second_start: u64, second_end: u64) bool {
@@ -718,7 +712,6 @@ fn forwardUniform(resolved: ResolvedRegion, bytes: []const u8, start_pos: usize,
     var pass = same_lines;
     while (output.bases_written < resolved.num_bases and pos < bytes.len) {
         if (same_lines and column != 0 and output.line_pos == 0) {
-            // An output line spans two input lines: two 64-byte moves, the second overwriting the overrun.
             const rest = OUTPUT_LINE_BASES - column;
             while (resolved.num_bases - output.bases_written >= OUTPUT_LINE_BASES and bytes.len - pos >= 2 * 64) {
                 if (output.bytes.len - output.len < 2 * 64) try output.flush(writer);
@@ -943,7 +936,6 @@ fn copyRegion(
     writer: anytype,
     diag: *Diagnostics,
 ) diagnostics.Error!void {
-    // An empty buffer would make no progress; every caller passes at least one read window.
     std.debug.assert(input_buffer.len != 0);
     var skip = if (resolved.orientation.reverse) span.trailing_bases else span.leading_bases;
     var base_index = if (resolved.orientation.reverse)
@@ -1187,7 +1179,6 @@ const StreamRequestSource = union(enum) {
 
 const RequestedNames = struct {
     allocator: std.mem.Allocator,
-    // Names read from a stream are copied here; names from a buffered file borrow its bytes.
     copies: std.heap.ArenaAllocator,
     names: std.ArrayList([]const u8) = .empty,
     set: std.StringHashMapUnmanaged(void) = .empty,
@@ -1402,7 +1393,6 @@ fn runFileGet(backing_allocator: std.mem.Allocator, io: std.Io, fasta_path: []co
     } else null;
     var small_reader = std.Io.Reader.fixed(buffered_requests orelse &.{});
     var request_reader: ?std.Io.File.Reader = if (request_file != null and buffered_requests == null) request_file.?.file.reader(io, request_buffer) else null;
-    // A `.fai` loaded for the requested names borrows them, so they live as long as the index.
     var requested = RequestedNames.init(backing_allocator);
     defer requested.deinit();
     var idx = load: {
@@ -1516,6 +1506,21 @@ test "[unit] - [get regions]: range bounds are ASCII digits only" {
         try std.testing.expectEqualStrings(text, region.name);
         try std.testing.expect(region.is_full);
     }
+}
+
+test "[failure] - [get extraction]: a record whose name is unreadable fails instead of losing its name" {
+    var idx = try loadTestIndex(std.testing.io, "tests/data/simple.fasta");
+    defer idx.deinit();
+    var failure: diagnostics.Failure = undefined;
+    var symbols: [4]u8 = undefined;
+    var input: [64]u8 = undefined;
+    _ = try fetchSymbols(&idx, 0, 0, 4, &symbols, &input, &failure);
+
+    idx.name_blob = "";
+    try std.testing.expectError(error.Internal, fetchSymbols(&idx, 0, 0, 4, &symbols, &input, &failure));
+    const primary = failure.primary().?;
+    try std.testing.expectEqual(diagnostics.Check.retained_name, primary.details.@"internal.consistency_failed".check);
+    try std.testing.expectEqual(@as(?u64, 1), primary.at.record);
 }
 
 test "[failure] - [get requests]: releases partial collection" {

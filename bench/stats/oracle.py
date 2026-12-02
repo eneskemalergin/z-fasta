@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent exact oracle for the temporary stats correctness gate."""
+"""Independent exact oracle for the stats correctness checks."""
 
 from __future__ import annotations
 

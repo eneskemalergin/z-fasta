@@ -1,5 +1,7 @@
 //! Parses BED rows for `get --bed`: zero-based half-open in, one-based inclusive out.
 //! Comment, `track`, and `browser` rows are skipped. The chrom slice borrows the input line.
+//! `--names` and `--bed` lines drop one terminal CR, and a blank or `#` line holds no request.
+//! Every decimal, coordinate or numeric option, is ASCII digits only: no sign, `_`, or empty field.
 
 const std = @import("std");
 const diagnostics = @import("diagnostics");
@@ -39,7 +41,6 @@ pub fn parseBedLine(
     return parsed;
 }
 
-/// Reads only the chrom column; the rest of the row is not checked.
 pub fn requestChrom(line: []const u8) ?[]const u8 {
     const trimmed = requestLine(line) orelse return null;
     const end = std.mem.findScalar(u8, trimmed, '\t') orelse trimmed.len;
@@ -79,8 +80,6 @@ const BedDiagnostics = struct {
 
 pub const Coordinate = union(enum) { value: u64, invalid, out_of_range };
 
-/// The one decimal grammar for coordinates and numeric options: ASCII digits only, so no sign,
-/// no `_` separator, and no empty field.
 pub fn parseCoordinate(field: []const u8) Coordinate {
     if (field.len == 0) return .invalid;
     var value: u64 = 0;
@@ -164,8 +163,6 @@ fn parseLine(line: []const u8, diag: BedDiagnostics) diagnostics.Error!ParseResu
     } };
 }
 
-/// The line rules `--names` and `--bed` share: one terminal CR is dropped, and a blank line or
-/// one starting with `#` holds no request.
 pub fn requestText(line: []const u8) ?[]const u8 {
     const trimmed = if (line.len > 0 and line[line.len - 1] == '\r') line[0 .. line.len - 1] else line;
     if (trimmed.len == 0 or trimmed[0] == '#') return null;

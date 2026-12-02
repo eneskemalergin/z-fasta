@@ -110,6 +110,19 @@ jobs:
         shell: bash
         run: zig build -Doptimize=ReleaseFast
 
+      - name: Test the benchmark scripts
+        if: matrix.name == 'Linux x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          source tools/versions.sh
+          python3 -m venv .ci-tools/venv
+          .ci-tools/venv/bin/pip install --quiet \
+            "matplotlib==$MATPLOTLIB_VERSION" "pandas==$PANDAS_VERSION" "tabulate==$TABULATE_VERSION"
+          for script in bench/shared/test_*.py; do
+            .ci-tools/venv/bin/python "$script"
+          done
+
       - name: Check diagnostic consumer
         shell: bash
         run: bash tests/consumer_json.sh "${{ matrix.binary }}"
@@ -167,5 +180,5 @@ jobs:
           set -euo pipefail
           version=$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon | head -n1)
           [[ -n "$version" ]]
-          zig build -Doptimize=ReleaseFast
+          zig build -Doptimize=ReleaseFast -Dcpu=x86_64_v3
           .github/scripts/package_release.sh "$version" linux_x86_64

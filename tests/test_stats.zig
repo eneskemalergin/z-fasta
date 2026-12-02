@@ -80,8 +80,6 @@ fn expectComposition(expected: []const u8, report: []const u8) !void {
     try std.testing.expectEqualStrings(expected, report[start..]);
 }
 
-// --- Type detection ---
-
 test "[unit] - [sequence type]: classifies representative alphabets" {
     const Case = struct {
         symbols: []const u8,
@@ -161,8 +159,6 @@ test "[property] - [sequence type]: matches the threshold across generated count
         };
     }
 }
-
-// --- CLI reports ---
 
 test "[cli] - [stats]: rejects unknown options regardless of position" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -603,13 +599,11 @@ test "[cli] - [stats]: ties go to the first indexed record, and an out-of-order 
     const fai_path = try std.fmt.allocPrint(allocator, "{s}.fai", .{fasta_path});
     defer std.Io.Dir.cwd().deleteFile(io, fai_path) catch {};
 
-    // File order: `b` and `c` tie for shortest, so `b` wins.
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = "b\t2\t3\t2\t3\na\t3\t9\t3\t4\nc\t2\t16\t2\t3\nd\t4\t22\t4\t5\n" });
     const ordered = try runStatsAndCapture(allocator, fasta_path);
     try std.testing.expect(std.mem.find(u8, ordered, "  shortest_name: b\n") != null);
     try std.testing.expect(std.mem.find(u8, ordered, "  longest_name: d\n") != null);
 
-    // Reversed rows take the out-of-order path; `c` is now the first shortest record.
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = "d\t4\t22\t4\t5\nc\t2\t16\t2\t3\na\t3\t9\t3\t4\nb\t2\t3\t2\t3\n" });
     const reversed = try runStatsAndCapture(allocator, fasta_path);
     try std.testing.expect(std.mem.find(u8, reversed, "  shortest_name: c\n") != null);

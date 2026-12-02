@@ -170,7 +170,7 @@ validate reads through a fixed buffer, so its peak memory does not grow with seq
 
 ```json
 {
-  "checkout_revision": "52483244ac933df5e6f7901cb492c5059b5aa4ba",
+  "checkout_revision": "6817fdb5a57a3faebbe003c07dd959ad7596576e",
   "checkout_dirty": true,
   "executable": {
     "path": "zig-out/bin/z-fasta",

@@ -242,7 +242,6 @@ test "[failure] - [indexed reader]: opens a damaged .zfi and reports the record 
     try runCli(allocator, &.{ ZFASTA_BIN, "index", fasta }, null);
     const zfi = try fixture.tmp.dir.readFileAlloc(io, "ref.fa.zfi", allocator, .unlimited);
     defer allocator.free(zfi);
-    // The second record's name length, bits 48-63 of its first word, now reaches past the names.
     zfi[16 + 24 + 6] = 0xff;
     zfi[16 + 24 + 7] = 0xff;
     try fixture.write("ref.fa.zfi", zfi);
@@ -297,6 +296,11 @@ test "[failure] - [indexed reader]: rejects gzip sources and whitespace in dense
     var failure: diagnostics.Failure = undefined;
     try testing.expectError(error.InvalidFasta, zfasta.IndexedReader.open(allocator, io, gz, .{}, &failure));
     try expectCode(.@"input.unsupported_format", &failure);
+    var source: std.Io.Reader = .fixed("\x1f\x8b\x08\x00\x00\x00\x00\x00");
+    var storage: [16]u8 = undefined;
+    var records = zfasta.RecordReader.init(&source, &storage, &failure);
+    try testing.expectError(error.InvalidFasta, records.next());
+    try expectCode(.@"input.unsupported_format", &failure);
 
     var reader = try zfasta.IndexedReader.open(allocator, io, ws, .{}, &failure);
     defer reader.deinit();
@@ -305,8 +309,6 @@ test "[failure] - [indexed reader]: rejects gzip sources and whitespace in dense
     try expectCode(.@"pair.region_length_mismatch", &failure);
     try testing.expectEqual(@as(u64, 3), failure.primary().?.details.@"pair.region_length_mismatch".observed_symbols);
 }
-
-// --- Record reader ---
 
 test "[integration] - [record reader]: agrees with index on records, IDs, and sequences" {
     const allocator = testing.allocator;
@@ -438,7 +440,6 @@ test "[unit] - [record reader]: reads UniProt-shaped protein records" {
 }
 
 test "[failure] - [record reader]: content before the first header fails at offset zero" {
-    // A blank line before the header is skipped, not content; the index tests cover it.
     for ([_][]const u8{ "ACGT\n>a\nA\n", "\xEF\xBB\xBF>a\nA\n", "x\n\n>a\nA\n" }) |input| {
         var source: std.Io.Reader = .fixed(input);
         var storage: [16]u8 = undefined;
@@ -483,8 +484,6 @@ test "[failure] - [record reader]: a failing source reports the record and offse
         try testing.expectEqual(@as(?u64, 5), failure.primary().?.at.location.offset);
     }
 }
-
-// --- Validation ---
 
 test "[unit] - [validation]: validates and repairs a stream through the package" {
     const data = ">a desc\r\nAC GT\r\nACG\n>a\nAC?\n";

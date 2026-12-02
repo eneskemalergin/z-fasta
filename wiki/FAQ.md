@@ -60,7 +60,7 @@ No. FASTQ has its own project, [z-fastq](https://github.com/eneskemalergin/z-fas
 
 ## Does z-fasta support compressed FASTA?
 
-No. Current input is uncompressed FASTA only, and gzip or BGZF input has no release target yet. [Zipir](https://github.com/eneskemalergin/zipir), the gzip implementation z-fastq reads through, is where that work would start.
+No. Current input is uncompressed FASTA only, and gzip or BGZF input has no release target yet. Every command refuses a gzip or BGZF file with `input.unsupported_format`, even when samtools wrote a `.fai` beside it. `validate` reads a decompressed stream: `zcat genome.fa.gz | z-fasta validate -`; the other commands need the decompressed file. [Zipir](https://github.com/eneskemalergin/zipir), the gzip implementation z-fastq reads through, is where that work would start.
 
 ## Does z-fasta publish Windows binaries?
 

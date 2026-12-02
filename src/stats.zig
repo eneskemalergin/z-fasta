@@ -1,6 +1,7 @@
-//! Computes `z-fasta stats` from an index. Entries stream from the index through fixed buffers: each
-//! one's length is kept, and its sequence span is read once, in file order, through one fixed read
-//! window. Records listed out of file order are scanned after the stream, from the loaded index.
+//! Computes `z-fasta stats` from an index. Entries stream from the index through fixed buffers:
+//! each one's length is kept, and its sequence span is read once, in file order, through one
+//! fixed read window. Records listed out of file order are scanned after the stream, from the
+//! loaded index. Names and the path are escaped in the report, as diagnostics escape them.
 
 const std = @import("std");
 
@@ -205,7 +206,7 @@ const Lengths = struct {
     }
 };
 
-fn sortLengths(comptime T: type, keys: []T) void {
+fn sortKeys(comptime T: type, keys: []T) void {
     var used: T = 0;
     for (keys) |key| used |= key;
     if (used == 0) return;
@@ -254,7 +255,6 @@ fn sortByte(comptime T: type, keys: []T, shift: std.math.Log2Int(T)) void {
     }
 }
 
-// `lengths` in index order; sorted on return.
 fn summarizeLengths(comptime T: type, lengths: []T, diag: *Diagnostics) diagnostics.Error!LengthSummary {
     if (lengths.len == 0) return diag.consistency(.record_reservation);
     var total: u64 = 0;
@@ -267,14 +267,13 @@ fn summarizeLengths(comptime T: type, lengths: []T, diag: *Diagnostics) diagnost
         total = std.math.add(u64, total, length) catch return diag.overflow(.total_symbols, total, length, std.math.maxInt(u64), diag.index_source);
         if (narrow < lengths[shortest_index]) shortest_index = i;
         if (narrow > lengths[longest_index]) longest_index = i;
-        // Cannot overflow: the lengths sum to under 2^64, so their squares sum to under 2^128.
         aun_numerator += @as(u128, length) * length;
     }
     const shortest_length: u64 = lengths[shortest_index];
     const longest_length: u64 = lengths[longest_index];
 
     diag.record = null;
-    sortLengths(T, lengths);
+    sortKeys(T, lengths);
     const half = lengths.len / 2;
     const q1: u64 = if (lengths.len == 1) lengths[0] else medianSorted(T, lengths[0..half]);
     const q3: u64 = if (lengths.len == 1) lengths[0] else medianSorted(T, lengths[lengths.len - half ..]);
@@ -451,8 +450,6 @@ fn renderReport(
     comp: *const CompositionStats,
     composition: CompositionSummary,
 ) std.Io.Writer.Error!void {
-    // Names and the path are file bytes: they are escaped as diagnostics escape them, so no
-    // control byte reaches the terminal.
     try writer.writeAll("File:\n  path: ");
     try reporting.writeEscapedBytes(writer, fasta_path);
     try writer.writeAll("\n  index: ");
@@ -488,7 +485,6 @@ const ComputedStats = struct {
     summary: LengthSummary,
     comp: CompositionStats,
     composition: CompositionSummary,
-    // Owned copies; `deinit` frees them.
     shortest_name: []u8,
     longest_name: []u8,
     fasta_size: u64,
@@ -555,7 +551,6 @@ fn computeStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8
     if (in_file_order) {
         computed.comp.seq_type = fasta.detectSequenceType(&computed.comp.counts, computed.comp.total_bases);
     } else {
-        // Spans are read in file order, so an index listing records out of it is loaded whole.
         var idx = try index_format.loadIndex(allocator, io, fasta_path, .automatic, .stats_scan, diag.failure);
         defer idx.deinit();
         try scanComposition(allocator, &idx, buffer, &computed.comp, diag);
@@ -582,8 +577,6 @@ fn scanStreamedSides(stream: *index_format.EntryStream, reader: *BoundedFastaRea
     try scanSideLines(reader, try stream.sideLineCount(rec), Lines{ .stream = stream, .rec = rec }, comp);
 }
 
-/// Scans a non-uniform record's lines, joining adjacent lines into spans of at most one buffer.
-/// `lines.get(i)` returns line `i`, from a mapped table or a stream.
 fn scanSideLines(reader: *BoundedFastaReader, count: u64, lines: anytype, comp: *CompositionStats) diagnostics.Error!void {
     if (count == 0) return reader.diag.consistency(.missing_side_table);
     var index: u64 = 0;
@@ -732,15 +725,12 @@ fn scanComposition(allocator: std.mem.Allocator, idx: *const LoadedIndex, buffer
             try scanRecord(&reader, rec, idx.sideTableLines(rec), comp);
         }
     } else {
-        const indices = allocator.alloc(usize, idx.records.len()) catch return diag.oom(.traversal_order);
-        defer allocator.free(indices);
-        for (indices, 0..) |*slot, i| slot.* = i;
-        std.mem.sort(usize, indices, idx.records, struct {
-            fn lessThan(records: Records, a: usize, b: usize) bool {
-                return records.get(a).seq_offset < records.get(b).seq_offset;
-            }
-        }.lessThan);
-        for (indices) |rec_index| {
+        const order = allocator.alloc(u128, idx.records.len()) catch return diag.oom(.traversal_order);
+        defer allocator.free(order);
+        for (order, 0..) |*key, i| key.* = @as(u128, idx.records.get(i).seq_offset) << 64 | i;
+        sortKeys(u128, order);
+        for (order) |key| {
+            const rec_index: usize = @intCast(key & std.math.maxInt(u64));
             const rec = idx.records.get(rec_index);
             diag.record = rec_index + 1;
             try scanRecord(&reader, rec, idx.sideTableLines(rec), comp);
@@ -775,7 +765,6 @@ fn countFiltered(data: []const u8, comp: *CompositionStats, diag: *Diagnostics) 
     }
 }
 
-// ACGTN in either case count into upper-case slots, which the report folds; whitespace is never read back.
 fn countSymbols(data: []const u8, comp: *CompositionStats) void {
     const Block = @Vector(32, u8);
     const Lanes = @Vector(32, u8);
@@ -1149,7 +1138,6 @@ test "[property] - [stats lengths]: quartiles and Nx match a direct reference" {
         std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
         const summary = try summarizeLengths(u64, lengths, &diag);
 
-        // Median: the middle value, or the floor of the two middle values' mean.
         const median = struct {
             fn of(values: []const u64) u64 {
                 const n = values.len;
@@ -1163,7 +1151,6 @@ test "[property] - [stats lengths]: quartiles and Nx match a direct reference" {
         const half = count / 2;
         try std.testing.expectEqual(if (count == 1) sorted[0] else median(sorted[0..half]), summary.q1);
         try std.testing.expectEqual(if (count == 1) sorted[0] else median(sorted[count - half ..]), summary.q3);
-        // Nx: the shortest of the fewest longest records holding at least x percent of the total.
         for ([_]u8{ 50, 90 }) |percent| {
             var held: u128 = 0;
             var rank: usize = 0;
@@ -1182,7 +1169,7 @@ test "[property] - [stats lengths]: in-place sort matches a reference sort" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x50a7);
     const random = prng.random();
-    inline for (.{ u32, u64 }) |T| {
+    inline for (.{ u32, u64, u128 }) |T| {
         for ([_]usize{ 0, 1, 32, 33, 257, 5000 }) |count| {
             for ([_]T{ 1, 40, 70_000, std.math.maxInt(T) }) |bound| {
                 const keys = try allocator.alloc(T, count);
@@ -1194,7 +1181,7 @@ test "[property] - [stats lengths]: in-place sort matches a reference sort" {
                     want.* = key.*;
                 }
                 std.mem.sortUnstable(T, expected, {}, std.sort.asc(T));
-                sortLengths(T, keys);
+                sortKeys(T, keys);
                 try std.testing.expectEqualSlices(T, expected, keys);
             }
         }

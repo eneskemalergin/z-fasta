@@ -49,13 +49,14 @@ GET and stats follow this order:
 
 Current `.zfi` loading checks:
 
-- sidecar mtime is not older than FASTA mtime;
 - embedded source size equals FASTA size;
 - embedded source mtime equals FASTA mtime.
 
+The sidecar's own mtime does not matter.
+
 A `.zfi` written by an earlier z-fasta version fails with `index.unsupported_version`; rebuild it with `z-fasta index`.
 
-`.fai` has no embedded source identity. z-fasta can only check that the sidecar is not older than the FASTA.
+`.fai` has no embedded source identity. z-fasta can only check that the sidecar is not older than the FASTA, so a FASTA dated ahead of the clock needs a `.zfi` or a corrected time.
 
 Sidecars are not full-content fingerprints, so size and time cannot see every change: a same-size rewrite that keeps the FASTA's timestamp, or lands within one filesystem timestamp tick, still looks fresh. Rebuild the index after any in-place edit. A sidecar is read through a memory map, so truncating it while z-fasta reads it ends the process with `SIGBUS`; replace sidecars by writing a new file and renaming it, as `index` does (it keeps an existing `.zfi`'s permissions).
 

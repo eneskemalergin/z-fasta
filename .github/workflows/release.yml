@@ -62,12 +62,16 @@ jobs:
         include:
           - system: linux_x86_64
             os: ubuntu-24.04
+            cpu: x86_64_v3
           - system: linux_arm64
             os: ubuntu-24.04-arm
+            cpu: baseline
           - system: macos_x86_64
             os: macos-15-intel
+            cpu: x86_64_v3
           - system: macos_arm64
             os: macos-15
+            cpu: baseline
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,11 +86,11 @@ jobs:
 
       - name: Test ReleaseFast
         shell: bash
-        run: zig build test -Doptimize=ReleaseFast --summary all
+        run: zig build test -Doptimize=ReleaseFast -Dcpu=${{ matrix.cpu }} --summary all
 
       - name: Build ReleaseFast
         shell: bash
-        run: zig build -Doptimize=ReleaseFast
+        run: zig build -Doptimize=ReleaseFast -Dcpu=${{ matrix.cpu }}
 
       - name: Package and smoke
         shell: bash
