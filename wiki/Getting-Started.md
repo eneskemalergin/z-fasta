@@ -94,7 +94,7 @@ The report brings file details, length summaries, Nx statistics, auN, and comple
 <details>
 <summary>Why this mixed file is classified as protein</summary>
 
-Stats classifies the complete indexed symbol population. A sample is nucleotide only when case-insensitive IUPAC nucleotide bytes are strictly more than 90 percent of all symbols. The protein record pushes this small combined file below that threshold.
+Stats classifies the complete indexed symbol population. A sample is nucleotide only when case-insensitive IUPAC nucleotide bytes are strictly more than 90 percent of the symbols, leaving out gap (`-`) and stop (`*`) bytes. The protein record pushes this small combined file below that threshold.
 
 </details>
 

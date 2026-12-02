@@ -40,7 +40,7 @@ Run **`20261122_084205`** used **zebrac** in **warm** mode: 5 measured samples, 
 
 ```json
 {
-  "checkout_revision": "52483244ac933df5e6f7901cb492c5059b5aa4ba",
+  "checkout_revision": "6817fdb5a57a3faebbe003c07dd959ad7596576e",
   "checkout_dirty": true,
   "executable": {
     "path": "zig-out/bin/z-fasta",

@@ -21,7 +21,7 @@ All notable changes to z-fasta will be documented in this file.
 - **`--error-format=json`** reports `may_be_partial: false` for stdout once the final flush succeeds, for `get --summary` and for a `validate` that stops early but delivers its report.
 - **Three failures name their record**: in `index`, a sequence line whose line break takes it past 4 GiB, and running out of memory while reading an identifier; in `validate`, running out of memory while checking for duplicate identifiers.
 
-## [0.4.1]
+## [0.4.1] - 2026-11-22
 
 A maintenance release: fixes for what turned up after 0.4.0, documentation that matches the code, and links to z-fastq. `.zfi` files are unchanged, so no re-index is needed. The diagnostics catalog moves to `0.4.1-1`.
 
@@ -60,7 +60,7 @@ A maintenance release: fixes for what turned up after 0.4.0, documentation that 
   - `fasta.duplicate_identifier` fills `data.identifier`.
   - `validate --json --fix` reports a discarded output as `aborted`, matching stderr.
 
-## [0.4.0]
+## [0.4.0] - 2026-10-15
 
 The 0.4.0 update is a huge one. It makes z-fasta also a rudimentary library, so other Zig projects can take it as a package dependency. Another large change is the error codes and diagnostic flexibility I wanted to provide: begun in 0.3.5, they now cover `validate` too, which is rebuilt as one streaming pass. They have ballooned the binary size, but I believe they serve pipeline usage better and make it easy to track what went wrong. Alongside this I've made various improvements, especially around speed and memory footprint (`get`, `stats`, and `validate --fix` are several times faster), and fixed the issues and bugs that I could find.
 
@@ -124,7 +124,7 @@ Two changes need action:
 - **Text diagnostics** show up to 48 bytes of a path instead of 24, so most file names are no longer cut.
 - **`--help`** lists `get --summary` and the `-h` and `-V` short forms.
 
-## [0.3.5]
+## [0.3.5] - 2026-10-10
 
 The `.zfi` file format and valid `.fai` rows are unchanged. **Re-index FASTA files that have a space or tab inside or at the end of a sequence line after a record's first line.** Version 0.3.4 indexed those records as fixed-width, so their `.zfi` and `.fai` sidecars report wrong lengths and GET returns the whitespace bytes; the stale-index check does not detect this. Other indexes remain valid. Existing successful FASTA, FAI, statistics and validator JSON v1 output keeps its format.
 

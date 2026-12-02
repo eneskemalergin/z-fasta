@@ -13,7 +13,7 @@ I care about correct output before timing. The benchmark harness keeps correctne
 
 ### GET
 
-- 418 correctness checks in the current development gate.
+- Every correctness check runs before anything is timed, and one failure stops the run; the [GET report](https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/REPORT.md) holds the published timings.
 - Positional, multi-region, names, BED, stdin, strand, transform, summary, and messy-layout cases.
 - Peer comparison with samtools, bedtools, and seqtk where semantics overlap.
 - Exact CLI status, stdout, stderr, and valid-prefix behavior.

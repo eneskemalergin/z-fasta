@@ -162,7 +162,7 @@ A missing or stale index stops validate before the scan, with the loader's code 
 
 ## Fix refuses the file
 
-`repair.blocked` names the first finding the copy could not keep: no records, content before the first header, or a control byte in a header or sequence line. The report on stdout lists every finding. Resolve those in the source; an existing destination is left unchanged.
+`repair.blocked` names the first finding the copy could not keep: no records, content before the first header, a control byte in a header or sequence line, or a `>` inside a sequence line, which a rewrapped copy could turn into a header. The report on stdout lists every finding. Resolve those in the source; an existing destination is left unchanged.
 
 Duplicate identifiers and symbols outside the alphabet do not block repair. The copy keeps them, and they still affect the exit status.
 
