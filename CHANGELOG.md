@@ -4,7 +4,9 @@
 
 All notable changes to z-fasta will be documented in this file.
 
-## [Unreleased]
+## [0.4.2] - 2026-12-02
+
+A patch release: gzip input refused everywhere, `validate` on pipes, and release binaries built for a named CPU. `.zfi` files and the diagnostics catalog (`0.4.1-1`) are unchanged, so no re-index is needed.
 
 ### Changed
 

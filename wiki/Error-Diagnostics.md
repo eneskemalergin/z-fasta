@@ -29,7 +29,7 @@ Running `z-fasta get --error-format=json` returns exit 1 and one newline-termina
   "catalog_revision": "0.4.1-1",
   "producer": {
     "name": "z-fasta",
-    "version": "0.4.1"
+    "version": "0.4.2"
   },
   "kind": "failure",
   "operation": {

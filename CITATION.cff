@@ -20,8 +20,8 @@ abstract: >-
 authors:
   - family-names: "Ergin"
     given-names: "Enes Kemal"
-version: "0.4.1"
-date-released: "2026-11-22"
+version: "0.4.2"
+date-released: "2026-12-02"
 license: MIT
 repository-code: "https://github.com/eneskemalergin/z-fasta"
 url: "https://github.com/eneskemalergin/z-fasta/wiki"

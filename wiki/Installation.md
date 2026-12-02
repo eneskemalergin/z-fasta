@@ -6,10 +6,10 @@ If you just want to use z-fasta, download a release archive. You get one static 
 
 Open the [z-fasta Releases page](https://github.com/eneskemalergin/z-fasta/releases) and choose the archive that matches your operating system and CPU:
 
-- `z-fasta_0.4.1_linux_x86_64.tar.gz`
-- `z-fasta_0.4.1_linux_arm64.tar.gz`
-- `z-fasta_0.4.1_macos_x86_64.tar.gz`
-- `z-fasta_0.4.1_macos_arm64.tar.gz`
+- `z-fasta_0.4.2_linux_x86_64.tar.gz`
+- `z-fasta_0.4.2_linux_arm64.tar.gz`
+- `z-fasta_0.4.2_macos_x86_64.tar.gz`
+- `z-fasta_0.4.2_macos_arm64.tar.gz`
 
 The x86-64 builds need a CPU with AVX2, which most Intel processors since 2013 and AMD processors since 2015 have. The arm64 builds run on any 64-bit Arm CPU. On an older x86-64 CPU, or to use what a newer one adds, such as AVX-512, [build from source](#build-from-source): `zig build` targets the machine it runs on.
 
@@ -18,7 +18,7 @@ Extract the archive and place `z-fasta` in a directory on your `PATH`.
 ### Linux and macOS
 
 ```bash
-tar -xzf z-fasta_0.4.1_linux_x86_64.tar.gz
+tar -xzf z-fasta_0.4.2_linux_x86_64.tar.gz
 chmod +x z-fasta
 ./z-fasta --version
 ```
@@ -71,10 +71,10 @@ z-fasta --help
 z-fasta --version
 ```
 
-Expected output for the 0.4.1 archive:
+Expected output for the 0.4.2 archive:
 
 ```text
-z-fasta 0.4.1
+z-fasta 0.4.2
 ```
 
 Match the printed version to the archive or checkout you selected.
