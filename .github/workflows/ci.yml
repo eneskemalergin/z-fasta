@@ -48,7 +48,7 @@ jobs:
           done < <(find .github bench tests -type f -name '*.sh' -print0; find tools -maxdepth 1 -type f -name '*.sh' -print0)
           shellcheck .github/scripts/*.sh
           bash bench/shared/test_zebrac_runner.sh --metadata-only
-          python3 -m compileall -q bench
+          python3 -m compileall -q bench tools/wiki_figures.py
           .ci-tools/actionlint
           version=$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon | head -n1)
           [[ -n "$version" ]] || {

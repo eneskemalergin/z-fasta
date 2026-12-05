@@ -17,13 +17,14 @@
 - [Statistics](Statistics)
 - [Zig package](Library)
 
-**Understand behavior**
+**Understand it**
 
+- [FASTA records](FASTA-Records)
 - [Index formats](Index-Formats)
 - [Coordinates and names](Coordinates-and-Sequence-Names)
 - [Limits and supported formats](Limits-and-Supported-Formats)
 - [Performance and correctness](Performance-and-Correctness)
-- [Tool comparison](Choosing-a-FASTA-Tool)
+- [Choosing a FASTA tool](Choosing-a-FASTA-Tool)
 
 **Solve a problem**
 

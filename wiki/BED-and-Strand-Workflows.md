@@ -1,116 +1,129 @@
 # BED and Strand Workflows
 
-Use BED when your intervals already live in a table, when 1024 positional arguments are not enough, or when feature strand matters. z-fasta streams the rows instead of holding the whole file in memory.
+Genes, peaks, and primers usually arrive as a BED table, not as a list of regions. `get --bed` takes the table as it is, reads it row by row, and writes one FASTA record per row, for ten rows or ten million.
 
-## Basic BED extraction
-
-```bash
-z-fasta get genome.fa --bed regions.bed > regions.fa
+<!-- file: example.fa -->
+```text
+>chr1 chromosome one
+ACGTACGTAC
+GGCCTTAAGG
+TTGCA
+>chr2
+GATTACAGAT
+TACA
 ```
 
-For this BED file:
-
-```bed
-chr1	2	8
-chr2	0	4
+<!-- file: genes.bed -->
+```text
+#chrom	start	end	name	score	strand
+chr1	13	20	geneA	0	+
+chr1	13	20	geneB	0	-
+chr2	0	7	geneC	0	.
 ```
 
-GET emits requests equivalent to `chr1:3-8` and `chr2:1-4`.
-
-> [!IMPORTANT]
-> BED uses 0-based half-open intervals. Positional GET and emitted FASTA headers use 1-based inclusive intervals.
-
-## Required fields
-
-Each data row must be tab-separated and contain:
-
-1. Non-empty chromosome or indexed name.
-2. Unsigned decimal start.
-3. Unsigned decimal end greater than start.
-
-Columns 4 and 5 are ignored. Column 6 is used only with strand handling.
-
-## Skipped lines
-
-GET skips:
-
-- empty lines;
-- lines beginning with `#`;
-- a line equal to `track` or beginning with `track `;
-- a line equal to `browser` or beginning with `browser `.
-
-Names such as `track1` and `browser1` remain data. The literal chromosome `track` followed by a tab also remains data.
-
-## Strand-aware output
-
-```bash
-z-fasta get genome.fa --bed regions.bed --strand-aware > oriented.fa
+```console
+$ z-fasta index example.fa
+wrote example.fa.zfi (2 sequences)
+$ z-fasta get example.fa --bed genes.bed
+>chr1:14-20
+CTTAAGG
+>chr1:14-20
+CTTAAGG
+>chr2:1-7
+GATTACA
 ```
 
-`--honor-strand` is an alias for `--strand-aware`.
+BED counts from 0 and leaves the end out, so the row `13 20` comes out under the header `14-20` ([Figure 1 of Coordinates](Coordinates-and-Sequence-Names)). The header holds the place, not the name in column 4.
 
-Column 6 behavior:
+[Strand](#strand) | [Strand and a transform](#strand-and-a-transform) | [What a row needs](#what-a-row-needs) | [From a pipe](#from-a-pipe)
 
-- `+`: forward output.
-- `-`: reverse-complement output.
-- `.`, an empty field, or a missing field: forward output.
-- any other value: error when strand handling is enabled.
+## Strand
 
-Without `--strand-aware`, column 6 is ignored, including invalid values.
+geneA and geneB above cover the same bases on opposite strands, yet printed the same sequence, because `get` ignores column 6 unless you ask. `--strand-aware` reads it and reverse-complements the minus rows:
 
-## Example with strand
-
-```bed
-chr1	0	5	forward	0	+
-chr1	0	5	reverse	0	-
+```console
+$ z-fasta get example.fa --bed genes.bed --strand-aware --annotate-rc
+>chr1:14-20
+CTTAAGG
+>chr1:14-20 (reverse complement)
+CCTTAAG
+>chr2:1-7
+GATTACA
 ```
 
-```bash
-z-fasta get genome.fa --bed regions.bed --strand-aware --annotate-rc
+- `+`, `.`, an empty column, and a missing column all mean the sequence as stored.
+- `-` means its reverse complement.
+- Anything else is an error under `--strand-aware`, and ignored without it.
+
+`--honor-strand` is the same option under another name. A minus row on a protein record is refused, as [`--rc`](Extracting-Sequences#the-other-strand) would be.
+
+## Strand and a transform
+
+`--strand-aware` can be combined with `--rc`, `--reverse-only`, or `--complement-only`. The row is turned to its own strand first, and the option is applied to the result. Reversing twice, or complementing twice, puts things back:
+
+| Option              | A `+` row          | A `-` row          |
+| ------------------- | ------------------ | ------------------ |
+| none                | as stored          | reverse complement |
+| `--rc`              | reverse complement | as stored          |
+| `--reverse-only`    | reversed           | complemented       |
+| `--complement-only` | complemented       | reversed           |
+
+So `--strand-aware --rc` gives the strand opposite each feature:
+
+```console
+$ z-fasta get example.fa --bed genes.bed --strand-aware --rc --annotate-rc
+>chr1:14-20 (reverse complement)
+CCTTAAG
+>chr1:14-20
+CTTAAGG
+>chr2:1-7 (reverse complement)
+TGTAATC
 ```
 
-The plus row has no suffix. The minus row ends with ` (reverse complement)`.
+## What a row needs
 
-## Compose strand and global orientation
+Columns are separated by tabs. The first three are a name, a start, and an end greater than the start; columns 4 and 5 are ignored. Empty lines, lines that start with `#`, and `track` and `browser` lines are skipped.
 
-BED strand is composed with the global transform. Reverse and complement each cancel when applied twice.
+Spaces instead of tabs are the usual mistake, because they look the same. The error gives the row, and calls the start missing, since the whole line was read as the name:
 
-For a minus-strand row:
-
-- no global flag produces reverse-complement;
-- `--rc` produces identity;
-- `--reverse-only` produces complement-only;
-- `--complement-only` produces reverse-only.
-
-Think of this as two steps: first orient the sequence to the BED feature, then apply the global transform you requested.
-
-## Read BED from stdin
-
-```bash
-awk -F '\t' '$5 >= 100 && $1 !~ /^#/' raw.bed | \
-  z-fasta get genome.fa --bed - --strand-aware \
-  > selected.fa
+```console
+$ printf 'chr1 13 20\n' | z-fasta get example.fa --bed -
+error [request.bed.field_missing] get: "stdin":1 column=11 offset=10 request=1: A required BED field is missing or empty. field=start column_number=2
+hint: Correct the reported request or select the intended index.
 ```
 
-BED streams in batches of at most 4096 requests. There is no whole-input row cap.
+An end past the record is cut to the record's length, and a start past it is an error, the same as [on the command line](Coordinates-and-Sequence-Names#open-and-overlong-ends).
 
-> [!WARNING]
-> A later malformed or missing BED request can fail after earlier records reached stdout. Write pipeline output to a temporary file when partial output must never become a final artifact.
+z-fasta reads the interval only. A BED12 row therefore gives its whole span, introns included, without a warning. z-fasta does not read GFF or VCF. `bedtools getfasta` reads both, and joins BED12 blocks with `-split`.
 
-## Protein input
+## From a pipe
 
-A minus-strand row is reverse-complemented, composed with any global transform. The request is rejected when the composed transform complements and the record is classified as protein; `--rc` on a minus row composes to the plain bases, and `--complement-only` to reversed bases, so both are allowed. If you need byte reversal for protein data, use a non-strand request with `--reverse-only` and confirm that reversal matches the biological workflow.
+`--bed -` reads rows from another command, so a filter needs no temporary file:
 
-## BED limits
+```console
+$ awk '$6 == "-"' genes.bed | z-fasta get example.fa --bed - --strand-aware
+>chr1:14-20
+CCTTAAG
+```
 
-- Chromosome or record name: at most 65535 bytes.
-- Interval values: unsigned `u64`. An end past the record is clamped to the record's end, and the header keeps the requested end (`s:6-100`); a start at or past the record's end fails with `request.start_after_sequence`.
-- Row buffering: a newline must appear within 69631 bytes.
-- Request order: preserved across batches.
+Rows are answered in batches of 4,096. A bad row late in the table stops the run when output from earlier batches is already written, possibly cut in the middle of a record, so check the exit status before you use it ([Recipes](Recipes#publish-only-a-complete-result)):
+
+<!-- file: late.bed -->
+```text
+chr1	0	4
+chr9	0	4
+```
+
+```console
+$ z-fasta get example.fa --bed late.bed > out.fa
+error [request.sequence_not_found] get: "late.bed":2 request=2: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier="chr9"
+hint: Correct the reported request or select the intended index.
+$ echo $?
+1
+```
 
 ## Related pages
 
-- [Extracting sequences](Extracting-Sequences)
-- [Coordinates and sequence names](Coordinates-and-Sequence-Names)
-- [Recipes](Recipes)
-- [Troubleshooting](Troubleshooting)
+- [Coordinates and sequence names](Coordinates-and-Sequence-Names): turning BED numbers into regions and back.
+- [Extracting sequences](Extracting-Sequences): line width, headers, and the other ways to ask.
+- [Limits and supported formats](Limits-and-Supported-Formats): the longest row and the largest batch.

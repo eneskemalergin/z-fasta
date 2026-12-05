@@ -1,105 +1,77 @@
 # Command Cheat Sheet
 
-Keep this page nearby once you know the basic workflow. It favors commands you can paste over explanations; each command page owns the details and edge cases.
+Every command, option, and exit status on one page. The command pages explain them.
 
-## General
-
-```bash
-z-fasta --help
-z-fasta --version
+```text
+z-fasta index    [--emit-fai] FASTA
+z-fasta get      FASTA [options] REGION...  |  --names FILE  |  --bed FILE
+z-fasta stats    FASTA
+z-fasta validate [options] FASTA
 ```
 
-## Index
+Options may come before or after the FASTA. `-` reads standard input as the FASTA of `validate` and as the file of `--names` and `--bed`.
 
-```bash
-# Default .zfi index
-z-fasta index genome.fa
+## index
 
-# Samtools-compatible .fai for uniform FASTA
-z-fasta index --emit-fai genome.fa > genome.fa.fai
-```
+[Indexing](Indexing) | [Index formats](Index-Formats)
 
-## Get
+- `z-fasta index genome.fa` writes `genome.fa.zfi`.
+- `--emit-fai` prints a `.fai` to standard output instead: `z-fasta index --emit-fai genome.fa > genome.fa.fai`.
 
-```bash
-# Complete record
-z-fasta get genome.fa chr1
+## get
 
-# 1-based inclusive region
-z-fasta get genome.fa chr1:1000-2000
+[Extracting sequences](Extracting-Sequences) | [BED and strand workflows](BED-and-Strand-Workflows)
 
-# Open-ended region
-z-fasta get genome.fa chr1:1000-
+| Request              | Means                                          |
+| -------------------- | ---------------------------------------------- |
+| `chr1`               | the whole record                               |
+| `chr1:1000-2000`     | bases 1000 to 2000, both included              |
+| `chr1:1000-`         | base 1000 to the end                           |
+| `--names FILE`       | one whole record per line of FILE              |
+| `--bed FILE`         | one interval per BED row, counted from 0       |
 
-# Several regions in request order
-z-fasta get genome.fa chr1:1-100 chr2:1-100
+| Option              | Effect                                          |
+| ------------------- | ----------------------------------------------- |
+| `--rc`              | reverse complement                              |
+| `--reverse-only`    | reverse the order                               |
+| `--complement-only` | complement each base                            |
+| `--annotate-rc`     | name the change in the header                   |
+| `--strand-aware`    | with `--bed`, turn `-` rows to their own strand |
+| `--honor-strand`    | the same as `--strand-aware`                    |
+| `--summary`         | counts and time on standard error               |
 
-# Literal full-record names from a file or stdin
-z-fasta get genome.fa --names ids.txt
-printf 'chr1\nchr2\n' | z-fasta get genome.fa --names -
+## validate
 
-# BED from a file or stdin
-z-fasta get genome.fa --bed regions.bed
-awk '$5 >= 100' regions.bed | z-fasta get genome.fa --bed -
+[Validation and repair](Validation-and-Repair)
 
-# BED strand
-z-fasta get genome.fa --bed regions.bed --strand-aware
+| Option                     | Effect                                             |
+| -------------------------- | -------------------------------------------------- |
+| `--strict`                 | warnings exit 1 instead of 2                       |
+| `--json`                   | one JSON object instead of text                    |
+| `--type TYPE`              | `auto` (default), `dna`, `rna`, `protein`, `any`   |
+| `--custom-alphabet CHARS`  | accept exactly these bytes, case included          |
+| `--schema NAME`            | `none` (default), `uniprot`, `refseq`              |
+| `--max-header-len N`       | warn above N bytes (default 1024)                  |
+| `--max-name-memory BYTES`  | cap the memory of the repeated-name check          |
+| `--index`, `--index=PATH`  | compare the file with its index                    |
+| `--fix -o FILE`            | write a repaired copy                              |
+| `--width N`                | with `--fix`, symbols per line (default 60)        |
 
-# Orientation
-z-fasta get genome.fa chr1:1-100 --rc
-z-fasta get genome.fa chr1:1-100 --reverse-only
-z-fasta get genome.fa chr1:1-100 --complement-only
-z-fasta get genome.fa chr1:1-100 --rc --annotate-rc
+## stats
 
-# Successful-run summary to stderr
-z-fasta get genome.fa --bed regions.bed --summary > regions.fa
-```
+[Statistics](Statistics)
 
-## Validate
+- `z-fasta stats genome.fa` prints one report. It has no options of its own.
 
-```bash
-# Human report
-z-fasta validate genome.fa
+## Every command
 
-# Fail a warnings-only quality gate
-z-fasta validate --strict genome.fa
+- `--error-format=text` (default) or `--error-format=json` sets how a failure is written to standard error. The `=` is required. [Error diagnostics](Error-Diagnostics) describes both.
+- `-h`, `--help` prints the built-in help.
+- `-V`, `--version` prints the version, and works only without a command or after `index`.
 
-# One JSON report
-z-fasta validate --json genome.fa
+## Exit status
 
-# Header policies
-z-fasta validate --schema refseq genome.fa
-z-fasta validate --max-header-len 200 genome.fa
-z-fasta validate --custom-alphabet ACGTN- aligned.fa
-
-# Read standard input; bound the duplicate check's memory
-zcat genome.fa.gz | z-fasta validate -
-z-fasta validate --max-name-memory 268435456 proteins.fa
-
-# Check that the index get loads still describes the FASTA
-z-fasta validate --index genome.fa
-z-fasta validate --index=genome.fa.fai genome.fa
-
-# Name the alphabet instead of sampling it
-z-fasta validate --type dna genome.fa
-z-fasta validate --type protein proteins.fa
-
-# Write a repaired copy, wrapped at 60 or at a chosen width
-z-fasta validate --fix -o genome.clean.fa genome.fa
-z-fasta validate --fix --width 80 -o genome.clean.fa genome.fa
-```
-
-## Stats
-
-```bash
-z-fasta stats genome.fa
-```
-
-## Coordinate reminder
-
-- Positional GET: 1-based inclusive.
-- BED input: 0-based half-open.
-- GET FASTA headers: 1-based inclusive.
-
-> [!WARNING]
-> A present `.zfi` is authoritative. If it is stale or corrupt, z-fasta fails instead of falling back to a valid `.fai`.
+- **0**: done, and for `validate`, nothing found.
+- **1**: failed, or for `validate`, errors were found. `--strict` adds warnings.
+- **2**: `validate` found only warnings.
+- **141**: the program reading the output stopped early, as `head` does. What it received is correct.

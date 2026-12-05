@@ -1,120 +1,169 @@
 # Statistics
 
-Run stats when you need to understand the indexed collection, not just count records. It combines index metadata with a complete bounded scan of the indexed sequence spans.
+`stats` answers what an assembly or a proteome looks like as a whole: how many sequences, how long, how evenly spread, and made of what. It reads the index for the lengths and every base for the composition.
 
-```bash
-z-fasta stats genome.fa
-```
-
-An existing `.zfi` or `.fai` is required.
-
-## Report sections
-
-### File
-
-- FASTA path.
-- Selected sidecar path.
-- FASTA size in bytes.
-
-### Lengths
-
-- Indexed record count.
-- Total symbols.
-- Shortest and longest length and identifier.
-- Integer mean.
-- Q1, median, and Q3.
-- Range.
-
-### Nx
-
-- N50 and L50.
-- N90 and L90.
-- auN with two decimal places.
-
-### Composition
-
-- Nucleotide or protein type.
-- Complete category counts and percentages.
-- Lowercase count.
-- Nucleotide GC and GC skew where defined.
-
-## Indexed population
-
-Stats describes the records in the selected index. z-fasta indexes every non-empty record, duplicate identifiers included. A `.fai` from samtools leaves out later duplicates, so compare reports built from the same kind of index.
-
-> [!IMPORTANT]
-> Run `validate` when you need source-header duplicate or empty-record reporting. Stats intentionally reports the indexed population.
-
-## Length definitions
-
-- Ties for shortest and longest keep the first indexed record.
-- The path and both names are printed escaped, as diagnostics print them: `"` and `\` get a backslash, and bytes outside printable ASCII become `\xHH`.
-- Mean uses integer division.
-- Even-count median uses the midpoint rounded down.
-- Q1 and Q3 are medians of the lower and upper halves. With an odd count, the middle value belongs to neither half; with one sequence, Q1 and Q3 equal its length.
-- Nx accumulation sorts lengths from longest to shortest and stops at the requested percentage of total symbols.
-- auN is `sum(length * length) / total_symbols`.
-
-The implementation uses checked `u64` totals and `u128` intermediate arithmetic for large assemblies.
-
-## Sequence classification
-
-Stats counts the complete indexed symbol population and classifies it as nucleotide when case-insensitive IUPAC nucleotide symbols are strictly more than 90 percent of all symbols other than gap (`-`) and stop (`*`) bytes.
-
-The nucleotide set includes:
-
+<!-- file: contigs.fa -->
 ```text
-A C G T U R Y S W K M B D H V N
+>ctg1
+ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT
+>ctg2
+GGCCATATGGCCATATGGCCATATG
+>ctg3
+ACGTNNNACGTacgt
+>ctg4
+TTTTCCCCGGGG
+>ctg5
+ATATA
+>ctg6
+GCG
 ```
 
-Empty samples classify as nucleotide, though a production index contains no empty records.
+```console
+$ z-fasta index contigs.fa
+wrote contigs.fa.zfi (6 sequences)
+$ z-fasta stats contigs.fa
+File:
+  path: contigs.fa
+  index: contigs.fa.zfi
+  size_bytes: 142
 
-## Nucleotide composition
+Lengths:
+  indexed_records: 6
+  total_symbols: 100
+  shortest_length: 3
+  shortest_name: ctg6
+  longest_length: 40
+  longest_name: ctg1
+  mean: 16
+  q1: 5
+  median: 13
+  q3: 25
+  range: 37
 
-Type labels distinguish:
+Nx:
+  n50: 25
+  l50: 2
+  n90: 12
+  l90: 4
+  aun: 26.28
 
-- `nucleotide_t`: T present, U absent.
-- `nucleotide_u`: U present, T absent.
-- `nucleotide_mixed_tu`: both T and U present.
-- `nucleotide`: neither T nor U present.
-
-Fields include A, C, G, T, U, N, combined IUPAC ambiguity, invalid symbols, and lowercase.
-
-Category percentages use `total_symbols` as denominator. GC percent uses canonical `A + C + G + T + U` as denominator. GC is `n/a` when that denominator is zero. GC skew is `(G - C) / (G + C)` and is `n/a` when `G + C` is zero.
-
-## Protein composition
-
-Protein output includes:
-
-- 20 standard residues;
-- B, Z, J, and X ambiguity or unknown codes;
-- U selenocysteine;
-- O pyrrolysine;
-- stop `*`;
-- invalid symbols;
-- lowercase symbols.
-
-Percentages use `total_symbols`.
-
-## Cross-format behavior
-
-`.zfi` and `.fai` report equal biological values when both represent the same retained uniform records. `.zfi` also supports non-uniform records through side tables.
-
-Stats validates that counted symbols equal the index-derived total. A mismatch fails instead of printing a plausible but inconsistent report.
-
-## Save and compare reports
-
-```bash
-z-fasta stats assembly-a.fa > assembly-a.stats.txt
-z-fasta stats assembly-b.fa > assembly-b.stats.txt
-diff -u assembly-a.stats.txt assembly-b.stats.txt
+Composition:
+  type: nucleotide_t
+  percent_denominator: total_symbols
+  a: 22 22.00%
+  c: 24 24.00%
+  g: 26 26.00%
+  t: 25 25.00%
+  u: 0 0.00%
+  n: 3 3.00%
+  iupac_ambiguous: 0 0.00%
+  invalid: 0 0.00%
+  gc: 51.55%
+  gc_skew: 0.040
+  lowercase: 4 4.00%
 ```
 
-Paths and file sizes differ by design. The text report is human-readable and does not yet define a stable machine schema. If you parse it in automation, pin the z-fasta version and treat label changes as compatibility work.
+[Which records count](#which-records-count) | [Lengths](#lengths) | [N50 and its relatives](#n50-and-its-relatives) | [Composition](#composition) | [Using the report](#using-the-report)
+
+## Which records count
+
+`stats` describes what is in the index: every record with bases, including records that repeat a name. An index made by samtools leaves the repeats out, so compare reports only when the same tool made both indexes. Records without bases are in neither, and [`validate`](Validation-and-Repair) is the command that counts those.
+
+## Lengths
+
+The mean is rounded down to a whole number, and so is a median that falls between two lengths. `q1` and `q3` are the medians of the shorter and the longer half; with an odd number of records, the middle one belongs to neither half. When two records tie for shortest or longest, the first in the index is named.
+
+## N50 and its relatives
+
+A mean says little about an assembly, because thousands of small fragments drag it down. N50 asks a better question: put the contigs end to end, longest first, and see which one you are standing in at the halfway point.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/nx-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/nx-light.png">
+    <img alt="Six contigs laid end to end, longest first: 40, 25, 15, 12, 5, and 3 bases, 100 in all. The 50 percent mark falls in the second contig, so N50 is 25 and L50 is 2. The 90 percent mark falls in the fourth, so N90 is 12 and L90 is 4." src="assets/nx-light.png" width="760">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 1.</b> The contigs of <code>contigs.fa</code>. N50 is the length of the contig at the halfway mark, and L50 its place in the line. N90 and L90 are the same at 90 percent.</sub></p>
+
+N50 jumps when one contig crosses the mark. `aun` does not: it averages over every point along the line, so it moves smoothly with every change. It is the area under the whole Nx curve:
+
+```math
+\mathrm{auN} = \frac{\sum_i \ell_i^2}{\sum_i \ell_i} = \frac{40^2 + 25^2 + 15^2 + 12^2 + 5^2 + 3^2}{100} = 26.28
+```
+
+## Composition
+
+The `type` line comes first, because it decides what follows. It is worked out from every symbol except gaps and stops, by the [90 percent rule](FASTA-Records#nucleotide-or-protein). For nucleotide sequence it also says which of `T` and `U` occur: `nucleotide_t`, `nucleotide_u`, `nucleotide_mixed_tu`, or plain `nucleotide` when neither does.
+
+- Counts ignore case. `lowercase` counts the soft-masked symbols among them.
+- Each percentage is a share of all symbols.
+- `gc` is a share of A, C, G, T, and U only, so runs of `N` do not dilute it. `ctg3` holds three N, and the report above counts them under `n`.
+- `gc_skew` is `(G - C) / (G + C)`.
+- `iupac_ambiguous` holds the other nucleotide codes, such as `R` and `Y`, and `invalid` everything that is no code at all, gaps included.
+
+For protein, the report lists the 20 standard residues, then the codes for ambiguous and rare ones, stops, and invalid symbols:
+
+<!-- file: protein.fa -->
+```text
+>insulin
+MALWMRLLPLLALLALWGPDPAAAFVNQHL
+```
+
+```console
+$ z-fasta index protein.fa
+wrote protein.fa.zfi (1 sequences)
+$ z-fasta stats protein.fa | sed -n '/^Composition/,$p'
+Composition:
+  type: protein
+  percent_denominator: total_symbols
+  a_alanine: 6 20.00%
+  r_arginine: 1 3.33%
+  n_asparagine: 1 3.33%
+  d_aspartate: 1 3.33%
+  c_cysteine: 0 0.00%
+  e_glutamate: 0 0.00%
+  q_glutamine: 1 3.33%
+  g_glycine: 1 3.33%
+  h_histidine: 1 3.33%
+  i_isoleucine: 0 0.00%
+  l_leucine: 9 30.00%
+  k_lysine: 0 0.00%
+  m_methionine: 2 6.67%
+  f_phenylalanine: 1 3.33%
+  p_proline: 3 10.00%
+  s_serine: 0 0.00%
+  t_threonine: 0 0.00%
+  w_tryptophan: 2 6.67%
+  y_tyrosine: 0 0.00%
+  v_valine: 1 3.33%
+  b_asx: 0 0.00%
+  z_glx: 0 0.00%
+  j_xle: 0 0.00%
+  x_unknown: 0 0.00%
+  u_selenocysteine: 0 0.00%
+  o_pyrrolysine: 0 0.00%
+  stop: 0 0.00%
+  invalid: 0 0.00%
+  lowercase: 0 0.00%
+```
+
+A file that mixes DNA and protein gets one report for the mixture, which is rarely what you want. Split it first.
+
+## Using the report
+
+The report is made for reading. Its labels may change between versions, so a script that parses it should pin the version of z-fasta it was written for. For comparing two assemblies by eye, `diff` is enough:
+
+<!-- run: skip needs two assemblies, which the wiki does not ship -->
+```console
+$ z-fasta stats assembly-a.fa > a.txt
+$ z-fasta stats assembly-b.fa > b.txt
+$ diff a.txt b.txt
+```
+
+Before it prints, `stats` checks that the symbols it counted add up to the lengths in the index. If they do not, the index does not fit the file, and it fails instead of reporting numbers that look right.
 
 ## Related pages
 
-- [Indexing](Indexing)
-- [Index formats](Index-Formats)
-- [Performance and correctness](Performance-and-Correctness)
-- [Troubleshooting](Troubleshooting)
+- [Indexing](Indexing): `stats` needs an index, and does not make one.
+- [Performance and correctness](Performance-and-Correctness): how long a human genome takes, and what the numbers are checked against.

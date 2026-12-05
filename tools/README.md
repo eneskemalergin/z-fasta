@@ -18,3 +18,5 @@ The Rust benchmark lanes are small CLI adapters, not renamed upstream programs. 
 The benchmark runner is [zebrac](https://github.com/eneskemalergin/zebrac), kept at `tools/zebrac`. It is separate from the peer installer and is not built by `tools/install.sh`. The local binary currently reports zebrac 0.6.2.
 
 The second command only verifies that the local bundle is complete and that the commands resolve to the expected versions. It does not silently fall back to tools installed elsewhere on the system.
+
+`wiki_figures.py` draws the figures in `wiki/assets/`, light and dark, from the examples on the wiki pages. It needs only Matplotlib and Pillow; its header has the command.

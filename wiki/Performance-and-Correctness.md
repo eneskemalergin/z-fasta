@@ -1,119 +1,65 @@
 # Performance and Correctness
 
-I care about correct output before timing. The benchmark harness keeps correctness checks separate from measured runs, and the Wiki shows only selected results from the owning reports.
+I care about correct output before timing. Every benchmark suite checks what the tools print first, and times nothing if a check fails.
 
-## Correctness coverage
+## How it is checked
 
-### Index
+- **Against samtools.** `.fai` rows and extracted regions are compared with `samtools faidx` on a human genome, a transcriptome, and a proteome, and on 19 small files made to be awkward.
+- **Against bedtools and seqtk.** BED extraction, strand, and reverse complement.
+- **Against a second implementation.** `stats` is compared with an exact calculation written separately in Python, and with noodles, rust-bio, and SeqKit where they report the same fields.
+- **Against damaged input.** Indexes are cut short, altered, and swapped in the tests, and each must be refused with the right code.
+- **Against itself.** `validate --index` must accept every index that `index` writes, and a repaired copy must yield the same sequences as its source.
 
-- Samtools-compatible `.fai` comparison on representable edge cases.
-- `.zfi` format golden bytes and corruption mutations.
-- Read-boundary, identifier-boundary, geometry, staleness, duplicate, empty-name, and cleanup tests.
-- Messy FASTA fixtures for side-table output.
+## How fast it is
 
-### GET
+Times are from the v0.4.1 benchmark run of 2026-11-22, on an AMD Ryzen 9 3950X with the files already in the disk cache. The middle column is the fastest other tool that does the same work.
 
-- Every correctness check runs before anything is timed, and one failure stops the run; the [GET report](https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/REPORT.md) holds the published timings.
-- Positional, multi-region, names, BED, stdin, strand, transform, summary, and messy-layout cases.
-- Peer comparison with samtools, bedtools, and seqtk where semantics overlap.
-- Exact CLI status, stdout, stderr, and valid-prefix behavior.
+| Task                              | Data                    | z-fasta | Next fastest       | samtools |
+| --------------------------------- | ----------------------- | ------: | -----------------: | -------: |
+| Write a `.fai`                    | human genome, 2.9 GiB   |  0.30 s |    SeqKit, 1.04 s  |   8.12 s |
+| Write a `.fai`                    | transcriptome, 459 MiB  |  0.12 s |   noodles, 0.39 s  |   1.69 s |
+| Get one 1,000-base region         | human genome            |  2.2 ms |   noodles, 2.5 ms  |   8.3 ms |
+| Get one 1,000-base region         | transcriptome           |  2.4 ms |  noodles, 87.5 ms  | 289.1 ms |
+| Full statistics                   | human genome            |  0.42 s |  rust-bio, 7.00 s  |          |
+| Full statistics                   | transcriptome           |  0.13 s |  rust-bio, 1.17 s  |          |
+| Validate                          | human genome            |  0.37 s |                    |          |
 
-### Stats
+- `get` here reads the `.zfi`. The transcriptome shows what that saves: with 254,070 records, the other tools first read the whole index.
+- samtools has no matching command for full statistics or validation. SeqKit's `stats -a` takes 7.85 s and 1.10 s on the same two files, for fewer fields.
+- On a file of 1 MiB, noodles indexes as fast as z-fasta does.
 
-- Independent exact composition oracle.
-- `.zfi` and `.fai` parity.
-- Layout twins and messy records.
-- Exact nucleotide and protein report tests.
-- Peer comparison where field sets overlap.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/eneskemalergin/z-fasta/blob/main/bench/summary/03-ranking-ribbons-dark.svg?raw=1">
+    <source media="(prefers-color-scheme: light)" srcset="https://github.com/eneskemalergin/z-fasta/blob/main/bench/summary/03-ranking-ribbons-light.svg?raw=1">
+    <img alt="Tools ranked by time and by peak memory for indexing, extraction, and statistics on three datasets, with a ribbon joining each tool's two ranks." src="https://github.com/eneskemalergin/z-fasta/blob/main/bench/summary/03-ranking-ribbons-light.svg?raw=1" width="100%">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 1.</b> Time and memory together. A ribbon that slopes down belongs to a tool that is fast and uses a lot of memory. Dashed lines are tools that do only part of the work, and they are not ranked.</sub></p>
 
-### Validate
+These numbers describe one machine and three files. Your disk, your files, and your number of requests matter more than the ranking, so time your own workload when it counts.
 
-- Every finding code, with hand-counted occurrences, records, and first locations.
-- Identical reports across read-buffer sizes, and vector checks that agree with the per-byte path.
-- Reversible identifier bytes in JSON.
-- Repair idempotence, refusals, and output-path safety.
-- Biological retrieval preservation after repair.
-- Validator and indexer agreement fixtures.
-- Index comparison: every `pair.*` code from same-size rewrites, through `.zfi` and `.fai`.
+## Many small requests
 
-## Why the hot paths are bounded
+Getting one region from the transcriptome takes 2.4 ms. Getting a thousand in one run takes 12 ms, so a region costs about a hundredth of a millisecond, and the rest is the price of starting. A thousand runs would take 2.4 seconds, so put the regions in one table:
 
-- Index reads sequence payload through a fixed 256 KiB buffer. Inputs above 32 MiB use compact name references and stream `.zfi` records to temporary output. Name, name-length, and side-table staging spill to disk after 1 MiB each. The `.zfi` name table is built in memory at the end, about 5 bytes per record. A non-uniform record's line table remains in memory while that record is parsed.
-- GET uses positional reads and fixed input/output buffers. Names and BED requests stream through bounded reusable workspaces.
-- GET resolves `.zfi` identifiers through the index's name table and checks only the records its requests use. With a `.fai`, positional requests and seekable names and BED files read the sidecar only until every requested name is found and check only the lines they keep; stdin and named FIFOs map every name and parse a line only when a request uses it.
-- Stats reads the index in file order through fixed buffers and keeps 4 bytes per record for its length (8 once a record is longer than 4,294,967,295 symbols). It reads sequence spans through one 256 KiB window; an index that lists records out of file order is loaded whole for that scan.
-- Validate reads through one 256 KiB buffer. Its duplicate check keeps a fingerprint and a file offset per distinct identifier and re-reads an earlier identifier only on a fingerprint match. With `--index` it reads the index in file order through fixed buffers.
+```bash
+z-fasta get genome.fa --bed regions.bed > regions.fa
+```
 
-## Representative published results
+## Why memory stays flat
 
-The selected v0.4.1 reports use an AMD Ryzen 9 3950X with warm cache, measured on 2026-11-22. These tables are snapshots from those reports; times and memory use depend on the machine and dataset.
+- **Sequence** passes through fixed buffers in every command, so a longer chromosome takes longer and no more memory. Only a record with uneven lines costs more, for the table of its lines.
+- **`get`** looks up only the names it was asked for. With a `.zfi` it goes straight to them; with a `.fai` it reads the index only until it has found them all. The exception is a list of names from a pipe with a `.fai`, which needs every name in memory, because a pipe cannot be read twice.
+- **`stats`** keeps one length per record.
+- **`index`** moves names and tables to temporary files when the FASTA is over 32 MiB.
+- **`validate`** remembers every name to find repeats, which makes it the command whose memory grows fastest with the number of records.
 
-Index `.fai` examples:
+[Limits and supported formats](Limits-and-Supported-Formats#memory) has the peaks, measured.
 
-| Dataset       |     Size |  z-fasta | samtools |
-| ------------- | -------: | -------: | -------: |
-| Human genome  | ~2.9 GiB | 0.3019 s | 8.1222 s |
-| Transcriptome | ~459 MiB | 0.1223 s | 1.6906 s |
-| Proteome      |  ~13 MiB | 0.0092 s | 0.0636 s |
+## The full reports
 
-GET 1 kbp examples through `.zfi`:
+Methods, every tool's version, all sizes and error bars, and what each comparison leaves out:
 
-| Dataset       | z-fasta | samtools |
-| ------------- | ------: | -------: |
-| Human genome  |  2.2 ms |   8.3 ms |
-| Transcriptome |  2.4 ms | 289.1 ms |
-| Proteome      |  2.1 ms |  17.1 ms |
-
-<details>
-<summary>View the full positional GET chart</summary>
-
-<p align="center"><img src="https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/results/figures/perf_pos_wall.png?raw=1" alt="Positional GET wall time across genome, transcriptome, and proteome datasets at four region sizes" width="100%"></p>
-
-The chart includes additional indexed peers, region sizes from 100 bp through a complete record, and repeated-run error bars. Read the labels as peer time divided by z-fasta `.zfi` time.
-
-</details>
-
-Complete stats examples through `.zfi`:
-
-| Dataset       |  z-fasta | SeqKit `stats -a` |
-| ------------- | -------: | ----------------: |
-| Human genome  |  0.421 s |           7.848 s |
-| Transcriptome | 131.5 ms |           1.101 s |
-| Proteome      |  10.5 ms |           44.1 ms |
-
-<details>
-<summary>View the full stats chart</summary>
-
-<p align="center"><img src="https://github.com/eneskemalergin/z-fasta/blob/main/bench/stats/results/figures/perf_full.png?raw=1" alt="Full stats wall time, peak memory, and minor page faults across genome, transcriptome, and proteome datasets" width="100%"></p>
-
-The stats figure shows time, peak RSS, and minor page faults together. Hatched peer lanes cover smaller field sets, so they remain context rather than equal-work comparisons.
-
-</details>
-
-> [!IMPORTANT]
-> SeqKit reports a smaller assembly and composition field set in this comparison. Its timing is an ecosystem reference, not equal-work equivalence.
-
-## Interpret small-region latency
-
-Below roughly 10 kbp on the benchmark host, end-to-end GET is dominated by process startup, sidecar resolution, and output setup. The byte-offset extraction itself is not the only measured cost.
-
-For many requests, one invocation normally beats one process per region because it loads the index once and can share reads across neighboring spans.
-
-Against v0.3.4 and v0.3.5, timed together in one batch, v0.4.0 indexes every real input faster: the transcriptome `.fai` in 123 ms against 143 ms and 157 ms. Transcriptome `.zfi` positional GET takes 2.2 ms against 8.2 ms in the v0.3.5 report, because GET checks only the index records and side tables its requests reach, and reads a `.fai` only until every requested name is found. The [benchmark framework page](https://github.com/eneskemalergin/z-fasta/blob/main/bench/README.md#v040-measurements) lists the release comparisons.
-
-## Reports and methodology
-
-The repository reports own the complete tables, peer definitions, dataset details, verification coverage, and measurement notes:
-
-- [Index report](https://github.com/eneskemalergin/z-fasta/blob/main/bench/index/REPORT.md)
-- [GET report](https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/REPORT.md)
-- [Stats report](https://github.com/eneskemalergin/z-fasta/blob/main/bench/stats/REPORT.md)
-- [Validate report](https://github.com/eneskemalergin/z-fasta/blob/main/bench/validate/REPORT.md)
-
-The Wiki intentionally keeps only representative tables and figures. The benchmark harness and its external tool setup will continue to evolve, so these pages do not promise a turnkey reproduction environment.
-
-## Related pages
-
-- [Choosing a FASTA tool](Choosing-a-FASTA-Tool)
-- [Index formats](Index-Formats)
-- [For contributors](For-Contributors)
+- [Index](https://github.com/eneskemalergin/z-fasta/blob/main/bench/index/REPORT.md), [GET](https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/REPORT.md), [stats](https://github.com/eneskemalergin/z-fasta/blob/main/bench/stats/REPORT.md), and [validate](https://github.com/eneskemalergin/z-fasta/blob/main/bench/validate/REPORT.md)
+- [How the benchmarks are run](https://github.com/eneskemalergin/z-fasta/blob/main/bench/README.md)

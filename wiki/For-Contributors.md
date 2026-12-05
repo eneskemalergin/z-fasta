@@ -1,130 +1,78 @@
 # For Contributors
 
-I prefer changes that start from observable behavior and then trace inward to the implementation. z-fasta shares contracts across commands, so a small parser change can reach farther than one source file.
+I prefer changes that start from something a user can see and then trace inward. The commands share their rules, so a small change to how a header is read can reach all four of them. This page maps the code, its tests, and these pages onto each other, so a change to one can find the others.
 
 ## Build and test
 
-Install Zig 0.16.0 from the [official Zig download page](https://ziglang.org/download/) and confirm the compiler before building:
+Install Zig 0.16.0 exactly, from the [Zig download page](https://ziglang.org/download/) or your version manager.
 
 ```bash
-zig version
-zig build
-zig build test --summary all
-zig build test -Doptimize=ReleaseFast --summary all
-zig build -Doptimize=ReleaseFast
+zig build test --summary all                              # safety checks on
+zig build test -Doptimize=ReleaseFast --summary all       # the mode that ships
+zig build -Doptimize=ReleaseFast                          # zig-out/bin/z-fasta
 ```
 
-The version command must print `0.16.0`. A compiler installed on your `PATH` is fine when it is that exact version. The repository does not provide a public Zig wrapper or compiler download.
-
-Tests select the executable compiled for their build mode and run with copied fixtures and generated indexes in the build cache. They do not install into `zig-out` or write sidecars beside source fixtures. Run `zig build -Doptimize=ReleaseFast` before installed smoke checks, the shell consumer, or local verification scripts.
-
-For a focused edit, select the owning suite and optionally filter test names:
+A change is finished when both test runs pass. While you work, one suite is quicker, and a filter quicker still:
 
 ```bash
-zig build test-index
 zig build test-get
-zig build test-stats
-zig build test-validate
-zig build test-cli -Dtest-filter=dispatch
+zig build test-validate -Dtest-filter=repair
 ```
 
-The filter applies to Zig tests. Separate native callers still run when selected through `test-diagnostics` or `test`. Finish code topics with both full test modes.
+The suites are `test-index`, `test-get`, `test-stats`, `test-validate`, `test-library`, `test-cli`, `test-reporting`, and `test-diagnostics`. Tests use copies of the fixtures inside the build cache, so they leave nothing beside the sources.
 
-## Source map
-
-- `src/main.zig`: CLI parsing, help, dispatch, diagnostics and checked final status.
-- `src/root.zig`: the Zig package: `IndexedReader`, `RecordReader`, and `validation`; [Zig package](Library) describes it.
-- `src/diagnostics.zig`: native codes, observed facts and caller-owned failure storage.
-- `src/reporting.zig`: text and JSON encoding without allocation or flushing.
-- `src/indexer.zig`: record scanning and index output.
-- `src/index_format.zig`: `.zfi` or `.fai` loading, validation, lookup, and ownership.
-- `src/getter.zig`: requests, coordinates, transforms, and bounded output.
-- `src/stats.zig`: length and composition reports.
-- `src/validator.zig`: the streaming validation scan, its report, and the repair written in the same pass.
-- `src/bed_parser.zig`: BED row conversion and strand parsing.
-- `src/fasta.zig`: bases, identifier ends, alphabet detection, the IUPAC complement, the record scanner, and the record reader.
-- `src/platform.zig`: portable read-only mapping and advice.
-
-The Wiki owns public behavior and workflow documentation. Source files and their tests own implementation details that are not part of the public contract.
-
-## Native diagnostic checks
+The tests do not need samtools. The suites in `bench/` do: they compare every command with other tools on real files, and should pass before a change to that command is done. [`bench/README.md`](https://github.com/eneskemalergin/z-fasta/blob/main/bench/README.md) says what they need.
 
 ```bash
-zig build test-diagnostics
-zig build test-reporting
-bash tests/consumer_json.sh
+bash bench/get/run.sh --skip-benchmarks --skip-report
 ```
 
-The separate caller in `tests/consumer_commands.zig` handles failures from the actual command functions and then calls them again successfully. It uses existing exports without running the CLI dispatcher. Preserve finite error unions, allocator cleanup, original causes and the primary failure when cleanup or reporting also fails. Reset `Failure` once at the owning operation entry; nested helpers retain facts before returning and must not reset them.
+## Where things are
 
-Borrowed source labels live through handling or reset. Retained preview views belong to their `Failure`. A validator `Report` copies the identifiers it keeps. Failure capture allocates no new message; preview exhaustion marks truncation and must not hide the original failure. See [Error diagnostics](Error-Diagnostics) for units, encoding and output states.
+| File                   | Owns                                                              | Pages                                          |
+| ---------------------- | ----------------------------------------------------------------- | ---------------------------------------------- |
+| `src/main.zig`         | command line, help, exit status                                   | [Cheat sheet](Command-Cheat-Sheet)             |
+| `src/root.zig`         | the Zig package                                                   | [Zig package](Library)                         |
+| `src/fasta.zig`        | bases, identifiers, alphabets, the record scanner and reader      | [FASTA records](FASTA-Records)                 |
+| `src/indexer.zig`      | `index`: scanning, writing, replacing                             | [Indexing](Indexing)                           |
+| `src/index_format.zig` | both index formats, loading, checking, lookup                     | [Index formats](Index-Formats)                 |
+| `src/getter.zig`       | `get`: requests, coordinates, transforms, output                  | [Extracting sequences](Extracting-Sequences)   |
+| `src/bed_parser.zig`   | BED rows                                                          | [BED and strand](BED-and-Strand-Workflows)     |
+| `src/stats.zig`        | `stats`                                                           | [Statistics](Statistics)                       |
+| `src/validator.zig`    | `validate` and `--fix`                                            | [Validation and repair](Validation-and-Repair) |
+| `src/diagnostics.zig`  | every code and its facts                                          | [Error diagnostics](Error-Diagnostics)         |
+| `src/reporting.zig`    | turning those facts into text and JSON                            | [Error diagnostics](Error-Diagnostics)         |
+| `src/platform.zig`     | memory maps and opening files                                     |                                                |
 
-## Local correctness gates
+Command modules do not import each other. What two of them need moves down into a format module or a shared one.
 
-```bash
-bash bench/index/run.sh --skip-benchmarks --skip-messy --skip-report
-bash bench/get/run.sh --skip-benchmarks --skip-messy --skip-report
-bash bench/stats/run.sh --skip-benchmarks --skip-messy --skip-report
-bash bench/validate/run.sh --skip-benchmarks --skip-report
-```
+## What must stay true
 
-Run every affected gate after code changes. Synthetic unit fixtures do not replace real-data and peer verification.
+- A `.zfi` that is present is the one used. There is no fallback past a bad one.
+- `--emit-fai` refuses a record it cannot describe, and never writes a row that points at the wrong base.
+- `get` returns the bases samtools returns, for the same region of the same file.
+- A repeated name means its first record.
+- A `.zfi` from another version is refused, not reinterpreted. A change to its bytes needs a new version number.
+- `--fix` keeps every symbol and the text of every header, and never writes over its input.
+- Memory does not grow with the length of an evenly wrapped sequence.
 
-## Contracts to preserve
+## Failures
 
-- A present `.zfi` is authoritative.
-- Positional GET stays byte-compatible with samtools on the verified path.
-- `.fai` emission fails instead of describing non-uniform layout incorrectly.
-- `.zfi` wire bytes remain versioned and backward-aware.
-- Duplicate lookup is first exact match.
-- Positional and BED coordinate systems remain distinct and explicit.
-- Shared type detection changes are checked in stats, GET, and validate.
-- GET and index hot paths stay bounded by fixed sequence payload buffers.
-- Validate fix preserves every header byte and every symbol, and never overwrites input.
+A command function takes a `diagnostics.Failure` from its caller, fills it, and returns an error. It does not print and does not exit; `main.zig` does both. Several codes share one Zig error, so tests check the code.
 
-## Documentation update map
+- Reset the `Failure` once, where the operation starts. Helpers add to it.
+- The first failure is the primary one. A cleanup that fails afterwards is recorded beside it and does not replace it.
+- Release files and memory before returning, so the caller can call again. `tests/consumer_commands.zig` does that with every command.
+- Names and paths kept in a `Failure` are borrowed. They must outlive the report.
 
-When CLI behavior changes, update:
+A new code needs an entry in `src/diagnostics.zig`, a message in `src/reporting.zig`, a test, and a line in [Error diagnostics](Error-Diagnostics#every-code).
 
-- the relevant command page;
-- [Command cheat sheet](Command-Cheat-Sheet);
-- affected [Recipes](Recipes);
-- [Troubleshooting](Troubleshooting) when diagnostics or recovery change;
-- [FAQ](FAQ) when the user decision changes;
-- [Limits and supported formats](Limits-and-Supported-Formats) when a boundary moves;
-- `_Sidebar.md` when pages or command names change;
-- the repository `README.md` for landing-page claims.
+## Changing these pages
 
-When format behavior changes, also update [Index formats](Index-Formats) and the internal `.zfi` wire contract.
+The pages live in `wiki/` in the repository and are published from `main`, so edit them there and not on GitHub's wiki tab. A fact belongs on one page; the others link to it.
 
-The authored Wiki pages live in `wiki/` in the main repository. Edit and review that directory first. Pull requests validate the tracked source. Pushes to `main` validate and publish it to the GitHub Wiki automatically. A manual workflow dispatch can also publish the selected `main` branch after validation. Do not leave a correction only in the live Wiki.
+- An example that can run is a `console` block: a `$` before each command and its real output below. A comment `<!-- file: NAME -->` above a block saves it under that name first, so the reader and the check use the same file. Run a changed example and paste what it prints.
+- Figures come from `tools/wiki_figures.py`, which draws them from the examples on the pages, light and dark. Change the script, not the PNG.
+- `bash .github/scripts/wiki_check.sh` finds broken links and images.
 
-> [!IMPORTANT]
-> Examples are product claims. Verify command, status, stdout, stderr, and filesystem effects before publishing them.
-
-## Writing rules
-
-- Use short direct sentences and active voice.
-- Keep prose unwrapped in Markdown source.
-- Use fenced code blocks with language tags.
-- Use tables only when comparison or repeated numeric structure earns one.
-- Use no more than one or two GitHub alerts per page.
-- Use alerts for user decisions, not decoration.
-- Use `<details>` for secondary output or advanced explanations.
-- Avoid emojis, decorative Unicode, and em-dashes.
-- Link to one owner instead of duplicating deep format or implementation detail.
-
-## Test documentation links
-
-Before publishing Wiki changes:
-
-1. Check every sidebar page exists.
-2. Check every internal page link uses the published filename.
-3. Preview alerts and collapsed sections on GitHub.
-4. Run representative commands for changed examples.
-5. Confirm the documented version.
-6. Search for removed flags and stale limits.
-
-## Report a code change honestly
-
-State what succeeded, what failed or was redone, what was skipped, and whether the work is complete. Include the exact gates run.
+When a command changes, look at its own page, the [cheat sheet](Command-Cheat-Sheet), [Recipes](Recipes), [Troubleshooting](Troubleshooting), [Limits](Limits-and-Supported-Formats), and the help text in `src/main.zig`.

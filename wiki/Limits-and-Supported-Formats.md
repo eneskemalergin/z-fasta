@@ -1,89 +1,63 @@
 # Limits and Supported Formats
 
-z-fasta has a deliberately narrow input contract. Check this page before building a pipeline around compressed data, another sequence format, or unusually large request fields.
+z-fasta has a deliberately narrow input contract. Check this page before you build a pipeline around compressed data, another format, or unusually large requests.
 
-## Supported today
+## What it reads and writes
 
-- Uncompressed FASTA input.
-- `.zfi` default indexes.
-- Five-column FASTA `.fai` compatibility indexes.
-- Linux and macOS.
-- x86_64 and arm64 release archives.
-- DNA, RNA, protein, lowercase, and IUPAC symbols.
-- LF, CRLF, missing final newline, and non-uniform layout through `.zfi` side tables.
+| Supported                                              | Not supported                                      |
+| ------------------------------------------------------ | -------------------------------------------------- |
+| uncompressed FASTA, any line layout                    | gzip and BGZF                                      |
+| DNA, RNA, and protein, in either case                  | FASTQ                                              |
+| `.zfi` and `.fai` indexes                              | `.gzi`, and indexes of compressed files            |
+| BED intervals and strand                               | GFF, VCF, and the blocks of a BED12 row            |
+| Linux and macOS, x86-64 and arm64                      | Windows, except through WSL                        |
+| local files; standard input for `validate`, `--names`, and `--bed` | URLs, and a pipe as the FASTA of `index`, `get`, or `stats` |
 
-## Not supported
+A gzip or BGZF file is refused with `input.unsupported_format`, even when samtools has put a `.fai` beside it: the offsets in that index are for the uncompressed text.
 
-- FASTQ.
-- gzip-compressed FASTA.
-- BGZF FASTA.
-- Native Windows releases. Use the Linux release through WSL.
-- Remote URLs as FASTA paths.
-- Automatic index creation during GET or stats.
-- BED12 block concatenation.
-- GFF or VCF interval input.
-- In-place validation repair.
+z-fasta never changes a file it reads, and never builds an index you did not ask for.
 
-> [!NOTE]
-> Use samtools, bedtools, SeqKit, or another suitable tool when a workflow needs compressed FASTA, FASTQ, BED12 blocks, GFF/VCF intervals, or broader format conversion. See [Choosing a FASTA tool](Choosing-a-FASTA-Tool).
+## Names and requests
 
-FASTQ has its own project, [z-fastq](https://github.com/eneskemalergin/z-fastq), built around the same priorities: speed, low memory use, and portability. z-fasta reads uncompressed FASTA only, and gzip or BGZF input has no release target yet. [Zipir](https://github.com/eneskemalergin/zipir), the gzip implementation z-fastq reads through, is where that work would start, and I would be happy to revisit it if enough people need it.
+| What                                         |           Limit | Past it                                  |
+| -------------------------------------------- | --------------: | ---------------------------------------- |
+| an identifier                                |    65,535 bytes | `index` stops; `validate` reports it     |
+| records in one index                         |   4,294,967,295 | `index` stops                            |
+| names or regions on the command line         |           1,024 | use `--names` or `--bed`                 |
+| rows in a names file or BED table            |            none |                                          |
+| one line of a names file or BED table        |    69,631 bytes | the run stops at that line               |
+| a FASTA indexed to `.zfi`                    |         256 TiB | `index` stops                            |
 
-## Input limits
+A names file is answered 65,536 names at a time and a BED table 4,096 rows at a time. Those are batches, not limits. They matter only when a later request fails, because earlier batches may already have been written ([Extracting sequences](Extracting-Sequences#when-a-request-fails)).
 
-- Indexed identifier: 65535 bytes.
-- Retained index records: 4294967295 per file, after skipping empty records.
-- Positional GET regions: 1024 per invocation.
-- Names file identifier: 65535 bytes.
-- BED chromosome or identifier: 65535 bytes.
-- BED or names line reader: 69631 bytes before newline is required.
-- Validate identifier: 65535 bytes; a longer one is reported as `fasta.identifier_too_long`.
-- Validate examples: the first occurrence of each finding code; counts are exact and uncapped.
-- Validate read buffer: 256 KiB.
-- Validate duplicate check: unbounded unless `--max-name-memory` sets a budget; on a file it reserves about 1 MiB before its first name. On a file it holds 8 to 16 bytes per identifier (1,000,000 records: 15 MiB); from standard input it also holds a copy of each identifier (the same records: 31 MiB; 254,070 identifiers of 29 MB in all: 29 MiB).
-- Default validate header warning threshold: 1024 bytes.
-- Validate type sample: first 100000 symbols across the file, unless `--type` names the alphabet.
-- GET complement type sample: the first 256 bases of each record.
+## Samples
 
-## Streaming batches
+Three decisions rest on a sample of the sequence, not on all of it:
 
-- Names: at most 65536 active requests per batch.
-- BED: at most 4096 active requests per batch.
-- Unique active request-name storage: 4 MiB plus the final name that crosses that target.
+- `validate` picks its alphabet from the first 100,000 symbols of the file, unless `--type` or `--custom-alphabet` names it.
+- `get` decides whether a record may be complemented from the record's first 256 symbols.
+- `validate` warns about headers over 1,024 bytes; `--max-header-len` moves the line.
 
-These are memory bounds, not whole-input row caps. Names and BED continue with a fresh reusable batch.
+[FASTA records](FASTA-Records#nucleotide-or-protein) gives the rule the first two use.
 
-A `.zfi` needs no lookup storage: identifiers resolve through its name table. With a `.fai`, seekable BED and names files retain one lookup entry per unique requested identifier, separate from the active output batch, and stdin and named FIFOs retain the complete `.fai` lookup.
+## Memory
 
-## Symbol treatment
+Sequence passes through buffers of a fixed size, so the length of a chromosome does not matter: every command handles one record of 30 million bases in under 4 MiB. Memory follows the number of records instead. These peaks were measured on Linux with z-fasta 0.4.2, on files whose records have four bases each, so that names outweigh sequence:
 
-Index and GET treat bytes greater than ASCII space as sequence symbols. GET side-table extraction ignores ASCII whitespace between symbol runs.
+| Command                        | 1 million records, 14 MB | 4 million records, 59 MB |
+| ------------------------------ | -----------------------: | -----------------------: |
+| `get`, one record              |                    4 MiB |                    4 MiB |
+| `index --emit-fai`             |                    4 MiB |                    4 MiB |
+| `stats`                        |                    5 MiB |                   16 MiB |
+| `validate`                     |                   19 MiB |                   71 MiB |
+| `validate`, from a pipe        |                   33 MiB |                  133 MiB |
+| `validate --index`             |                   28 MiB |                  109 MiB |
+| `index`                        |                   55 MiB |                   39 MiB |
 
-Validate uses the same rule: spaces and tabs in a sequence line are not symbols and are reported as `format.sequence_whitespace`; other bytes below space are reported as control bytes.
+- `validate` remembers every name to find repeats, at about 18 bytes each. From a pipe it keeps the names themselves too. `--max-name-memory` sets a cap ([Validation and repair](Validation-and-Repair#memory)).
+- `index` builds the index of a FASTA up to 32 MiB in memory, and works through temporary files above that, which is why the larger file needs less.
+- **An uneven record** costs memory for its lines. With 30 million bases on 500,000 lines of different widths, `index` peaks at 24 MiB, and `get` at 12 MiB when it reads from that record.
 
-## Sequence transforms
+## If you need more
 
-- Reverse-only: nucleotide and protein.
-- Complement-only: nucleotide-classified requests.
-- Reverse-complement: nucleotide-classified requests.
-- Strand-aware minus BED: nucleotide-classified requests.
-
-## Output
-
-- GET writes FASTA only.
-- GET wraps at 60 symbols per line.
-- Index `.fai` writes stdout only.
-- Stats writes one human-readable text report.
-- Validate writes a human-readable text report or one JSON object.
-
-## Index limits
-
-`.zfi` record counts are stored as `u32` and cannot be zero. Names use `u16` lengths. In a `.zfi` record, sequence offsets and lengths use 48 bits, name offsets 40 bits, and side-table offsets 39 bits. `.fai` offsets and lengths are `u64`. All are range-checked against the actual files.
-
-These format widths are implementation limits, not recommended operating targets.
-
-## Related pages
-
-- [Index formats](Index-Formats)
-- [Validation and repair](Validation-and-Repair)
-- [Troubleshooting](Troubleshooting)
+Compressed references, FASTQ, BED12, GFF, and VCF are all well served by other tools, and [Choosing a FASTA tool](Choosing-a-FASTA-Tool) says which. If compressed FASTA would change your day, tell me: I would be happy to revisit it if enough people need it.

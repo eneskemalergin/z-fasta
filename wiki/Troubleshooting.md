@@ -1,213 +1,143 @@
 # Troubleshooting
 
-Start with the exact stderr code and observed facts. See [Error diagnostics](Error-Diagnostics) for text and JSON reports. Do not delete sidecars or rewrite the FASTA yet: most failures identify one specific input or index contract, and the original files are useful evidence.
+Every failure prints a code in square brackets, the file it is about, and the facts behind it. Find the code or the symptom below. Leave the FASTA and its index as they are until you know the cause: they are the evidence.
 
-## No index found
-
-The code is `index.not_found`. GET and stats tried the named sidecars without finding an index.
-
-Create the default index:
-
-```bash
-z-fasta index genome.fa
+<!-- file: example.fa -->
+```text
+>chr1 chromosome one
+ACGTACGTAC
+GGCCTTAAGG
+TTGCA
+>chr2
+GATTACAGAT
+TACA
 ```
 
-GET and stats do not create indexes automatically.
-
-## Index is stale
-
-The code is `index.source_size_mismatch` or `index.source_mtime_mismatch` for a `.zfi`, and `index.older_than_source` for a `.fai`. The facts name the observed timestamps or sizes.
-
-The FASTA changed after indexing or source identity no longer matches. Rebuild:
-
-```bash
-z-fasta index genome.fa
+```console
+$ z-fasta get example.fa chr1
+error [index.not_found] get: "example.fa.fai": No index was found for the FASTA input. zfi_source=zfi fai_source=fai
+hint: Rebuild the index after confirming the intended FASTA input.
 ```
 
-A rebuilt `.fai` still fails while the FASTA's modification time is ahead of the clock. Correct the time with `touch genome.fa`, or index to `.zfi`.
+[Indexes](#indexes) | [Requests](#requests) | [Input files](#input-files) | [Output](#output) | [Validation](#validation) | [Reporting a problem](#reporting-a-problem)
 
-If you intentionally use `.fai`, remove or relocate the stale `.zfi` before retrying because `.zfi` is authoritative.
+## Indexes
 
-## Corrupt index despite a valid `.fai`
+### No index was found
 
-Read the specific `index.*` code, such as `index.truncated`, `index.invalid_magic` or `index.name_out_of_bounds`, and its original source location.
+`index.not_found`, as above. Make one with `z-fasta index example.fa`. `get` and `stats` never make one themselves, and look only beside the FASTA, for its full name plus `.zfi` or `.fai`.
 
-Check whether `genome.fa.zfi` exists. A present invalid `.zfi` blocks `.fai` fallback. Preserve it if you need forensic evidence, then regenerate or remove it deliberately.
+### The index no longer fits
 
-> [!WARNING]
-> Do not silently delete a sidecar in an automated pipeline without recording why. A corrupt authoritative index may indicate interrupted publication, storage damage, or a source/index mismatch.
+`index.source_size_mismatch` and `index.source_mtime_mismatch` come from a `.zfi`, and `index.older_than_source` from a `.fai`. The FASTA changed after it was indexed. Run `z-fasta index` again.
 
-## `.fai` emission rejects the FASTA
+If a new `.fai` still counts as too old, the FASTA is dated in the future. Set its date to now with `touch example.fa` and make the `.fai` again, or use a `.zfi`, which does not mind.
 
-The code is `index.nonuniform_fai`. The observed layout cannot be represented by a uniform FAI row.
+### The index is damaged
 
-Choose one:
+Any other `index.` code while reading, such as `index.truncated` or `index.invalid_magic`. `index.unsupported_version` means that another version of z-fasta wrote it. Either way, index the FASTA again. A `.zfi` that is present is always the one used, so a good `.fai` beside a damaged `.zfi` does not help until the `.zfi` is replaced or removed ([Index formats](Index-Formats#which-index-is-used)).
 
-```bash
-# Keep the original layout for z-fasta
-z-fasta index genome.fa
+`index` replaces its file only when the new one is complete, so an interrupted run is not the cause. A copy that was cut short, or a failing disk, is more likely.
 
-# Or normalize a separate copy for FAI tools
-z-fasta validate --fix -o genome.clean.fa genome.fa
-z-fasta validate --strict genome.clean.fa
-z-fasta index --emit-fai genome.clean.fa > genome.clean.fa.fai
-```
+### `--emit-fai` refuses the file
 
-## Sequence not found
+`index.nonuniform_fai`: a record has lines of different widths, and the message says where. Use a plain `z-fasta index`, or make an even copy first ([Indexing](Indexing#an-index-for-other-tools)).
 
-The code is `request.sequence_not_found`. Its identifier preview and original request position identify the rejected request.
+## Requests
 
-Work through these checks in order:
+### Sequence not found
 
-- Identifier spelling and case.
-- Header token before the first space or tab.
-- Duplicate identifiers, which resolve to the first record, and empty records, which are not indexed.
-- Names-file whitespace.
-- Whether a colon suffix was interpreted as coordinates.
-- Whether the chosen sidecar belongs to this FASTA.
+`request.sequence_not_found` prints the name it looked for. Compare that with the header, byte for byte:
 
-Validate duplicate or empty records with:
+- Upper and lower case differ: `Chr1` is not `chr1`.
+- Only the part before the first space or tab is the name. With `>chr1 chromosome one`, ask for `chr1`.
+- A region that could not be read as one becomes part of the name. If the message shows `chr1:1,000-2,000`, remove the commas.
+- A line in a names file may end in a space, which counts.
+- A record without any bases is not in the index.
 
-```bash
-z-fasta validate genome.fa
-```
+`z-fasta index --emit-fai example.fa | cut -f 1` lists every name.
 
-## Coordinate error
+### A region is refused
 
-The code names the rejected rule:
+- `request.start_before_one`: positions count from 1. A start of 0 usually means BED numbers.
+- `request.start_after_sequence`: the record is shorter than the start.
+- `request.end_before_start`: the two numbers are swapped.
 
-- `request.start_before_one`: positional start is zero. Positional regions are one-based; BED coordinates used as positional coordinates often cause this.
-- `request.start_after_sequence`: start exceeds the indexed sequence length.
-- `request.end_before_start`: end is less than start.
-- `request.bed.invalid_interval`: BED end is not greater than start.
-- `request.bed.field_missing`, `request.bed.invalid_coordinate`, `request.bed.coordinate_out_of_range`, `request.bed.invalid_strand`: a malformed BED row; the report gives its line and column.
+### A BED row is refused
 
-Review [Coordinates and sequence names](Coordinates-and-Sequence-Names).
+The message gives the row and the column.
 
-## Protein reverse-complement error
+- `request.bed.field_missing` with `field=start` nearly always means spaces where BED needs tabs.
+- `request.bed.invalid_interval`: the end must be greater than the start.
+- `request.bed.invalid_coordinate` and `request.bed.coordinate_out_of_range`: a position is not a plain number, or is too large.
+- `request.bed.invalid_strand`: under `--strand-aware`, column 6 must be `+`, `-`, `.`, or empty.
 
-The code is `transform.complement_on_protein`. The report retains the selected transform and the shared classifier's observed sample facts.
+### No regions
 
-Use `--reverse-only` only when simple byte reversal is the intended operation. Otherwise remove the complement-based flag or correct the source classification problem.
+`request.no_regions`: the names file or BED table held only blank lines and comments. If it came from a filter, look at what the filter printed.
 
-For unusual nucleotide alphabets, validate with an explicit alphabet and inspect the requested leading sample.
+### Complementing is refused
 
-## No regions provided
+`transform.complement_on_protein`: the record's first 256 symbols look like protein. If the record is a protein, there is nothing to complement. If it is a nucleotide sequence full of unusual codes, `z-fasta validate --type dna` shows which ones.
 
-The code is `request.no_regions`. The names or BED source contained only blank, comment, or directive lines. Confirm the input stream:
+## Input files
 
-```bash
-sed -n '1,20p' ids.txt
-sed -n '1,20p' regions.bed
-```
+### The file is compressed
 
-Names lines beginning with `#` are skipped. BED also skips `track` and `browser` directives.
+`input.unsupported_format`. Decompress it first. A `.fai` that samtools made for the compressed file does not help, because its offsets are for the uncompressed text.
 
-## GET wrote only a prefix
+### The file does not start with a header
 
-Names and BED stream in batches. Earlier valid records may reach stdout before a later request fails. The summary is suppressed on failure.
+`index.initial_header_required` prints the first byte that is not blank. `0xef` is the start of a byte-order mark, which some editors add. `z-fasta validate --fix -o clean.fa input.fa` writes a copy without it.
 
-Use the temporary-output recipe in [Recipes](Recipes) when a partial file must never be published.
+### The file has nothing to index
 
-## Output closed early
+`fasta.no_records`: the file is empty or blank. `index.no_indexable_records`: it has headers and no sequence.
 
-When the reader closes stdout before z-fasta finishes, for example `z-fasta get genome.fa chr1 | head`, z-fasta stops without a message and exits 141, as a program stopped by `SIGPIPE` does. Any other write failure on stdout, such as a full disk, is `io.write_failed` with exit status 1.
+### The path is not a file
 
-The data that reached the reader is correct. For a quick preview, request a smaller region instead of truncating the stream:
+`io.invalid_path`: the path is a folder, or a pipe where z-fasta needs a file. `index`, `get`, and `stats` jump around in the FASTA, which a pipe cannot do. Plain `validate` reads a pipe.
 
-```bash
-z-fasta get genome.fa chr1:1-1000
-```
+### The file changed while it was read
 
-In a pipeline with `set -o pipefail`, an early-closing reader makes the pipeline fail with status 141.
+`input.changed`. Something else is still writing it. Wait for that to finish, and run the command again.
 
-## Missing or unreadable file
+## Output
 
-- `io.file_not_found`: the named FASTA, sidecar, names, or BED file does not exist.
-- `io.access_denied`: the file exists but cannot be opened with the current permissions.
-- `io.invalid_path`: the path is too long, names a directory where a file is needed (the FASTA, a sidecar, the `.zfi` that `index` writes, or the `--fix` output), or names a pipe or FIFO where `index`, `get`, `stats`, or `validate --index` need a regular file (plain `validate` reads a FIFO as a stream, as it reads stdin); `reason` and `limit_bytes` say which. It is reported before any work.
+### The output is empty or cut short
 
-The report's source label says which input failed, and `cause` keeps the operating-system reason.
+Look at the exit status. A `--names` or `--bed` run that fails partway can leave a part of its output behind, and [Recipes](Recipes#publish-only-a-complete-result) shows how to avoid publishing it.
 
-## Input changed during work
+### Exit status 141
 
-The code is `input.changed`. Index, validate repair, and GET names or BED files compare the file's size and modification time during the work. A difference, or a file that disappeared, stops the command; index and repair do not publish their output.
+The program reading the output stopped before the end, as `head` does. What it received is correct. Under `set -o pipefail`, the whole pipeline then counts as failed.
 
-Wait until the writer finishes, then rerun. The check compares size and time only; it does not prove identical bytes.
+### The disk is full
 
-## Validate returned exit 2
+`io.write_failed` or `io.flush_failed`, with the system's reason, `NoSpaceLeft`, in `cause`.
 
-Exit 2 means warnings only. Read stdout for the exact warnings.
+## Validation
 
-Use `--strict` when warnings must fail automation:
+### Exit status 2
 
-```bash
-z-fasta validate --strict genome.fa
-```
+Only warnings were found. Use `--strict` if they should fail the job.
 
-## Validate reports an interrupted check
+### `INTERRUPTED` or `incomplete`
 
-`INTERRUPTED` (JSON `completion: interrupted`) means a read or memory failure stopped the scan. The report covers what was examined, whole-file findings such as a missing final newline are not decided, the failure is on stderr, and the exit status is 1. Fix the cause and rerun; a partial report is never a pass.
+The report covers part of the file, so it is not a pass, even with no findings. `INTERRUPTED` means the check had to stop: a read error, a lack of memory, a compressed file, or a damaged index. Standard error says which. `incomplete` means the repeated-name check reached `--max-name-memory`.
 
-## Validate --index reports differences
+### `--fix` refuses the file
 
-`pair.*` findings mean the index no longer describes the FASTA: a record is missing from one side, or its length, offset, line layout, or side table differs. GET would return wrong bytes for those records. Rebuild the index:
+`repair.blocked` names what a copy could not keep: text before the first header, a control byte, or a `>` inside a sequence line. It also refuses a file without records. A `>` inside a line often comes from two files joined without a newline between them. Correct it in the source, since only you can know what was meant ([Validation and repair](Validation-and-Repair#repair)).
 
-```bash
-z-fasta index genome.fa
-z-fasta validate --index genome.fa
-```
+### `--fix` refuses the output
 
-A missing or stale index stops validate before the scan, with the loader's code on stderr, such as `index.not_found` or `index.source_size_mismatch`. A damaged entry stops it where the scan reaches that entry: the report is `INTERRUPTED`, and the entry's code is on stderr.
+`repair.output_is_input`: the output is the input, perhaps by another path or through a symbolic link. Choose another.
 
-## Fix refuses the file
+### `--index` reports `pair.` errors
 
-`repair.blocked` names the first finding the copy could not keep: no records, content before the first header, a control byte in a header or sequence line, or a `>` inside a sequence line, which a rewrapped copy could turn into a header. The report on stdout lists every finding. Resolve those in the source; an existing destination is left unchanged.
+The index and the FASTA disagree. Index the FASTA again.
 
-Duplicate identifiers and symbols outside the alphabet do not block repair. The copy keeps them, and they still affect the exit status.
+## Reporting a problem
 
-## Fix refuses the output path
-
-`repair.output_is_input` rejects the same existing file, including alternate path spellings and symlinks. `repair.output_identity_unknown` refuses publication when the required comparison cannot be completed. Choose a destination whose identity can be checked.
-
-A separate hard-link destination can be atomically replaced without modifying the input inode. Refused repair preserves an existing destination. Observed source size or mtime changes before publication produce `input.changed`; this check does not prove byte-for-byte identity.
-
-## File is empty or not FASTA
-
-- `input.unsupported_format`: the input is gzip or BGZF. Decompress it first; a `.fai` that samtools wrote for the compressed file does not help, since its offsets are for the uncompressed text.
-- `fasta.no_records`: the input is empty, or holds only blank lines.
-- `index.initial_header_required`: the first line that holds more than spaces, tabs, or CR does not start with `>`. The report's `byte` shows the first such byte and `required_offset` the start of its line; `0xef` is the start of a UTF-8 BOM.
-- `index.no_indexable_records`: every record is empty.
-
-Index requires a non-empty input whose first line that is not blank starts with `>`; blank lines and lines of spaces, tabs, or CR before it are skipped, as validate allows them. Validate can report a BOM and write a clean copy:
-
-```bash
-z-fasta validate --fix -o clean.fa input.fa
-z-fasta index clean.fa
-```
-
-## Unknown option
-
-The code is `usage.unknown_option`; other `usage.*` codes report missing, repeated, or conflicting arguments. Flags are command-specific and unknown options are rejected anywhere. Confirm command placement with:
-
-```bash
-z-fasta --help
-z-fasta get --help
-```
-
-Subcommand help currently prints the combined command reference.
-
-## Still stuck?
-
-Collect the smallest useful report:
-
-- `z-fasta --version`;
-- operating system and architecture;
-- exact command;
-- exit status;
-- stdout and stderr separately;
-- FASTA size and line-ending style;
-- names of present `.zfi` and `.fai` sidecars;
-- a minimized reproducible FASTA when data policy permits.
-
-If the problem remains, [open a GitHub issue](https://github.com/eneskemalergin/z-fasta/issues) with the smallest safe reproducer. Do not publish private biological data.
+[Open an issue](https://github.com/eneskemalergin/z-fasta/issues) with the version (`z-fasta --version`), the exact command, the exit status, and what it printed. A small FASTA that shows the problem helps most. Never attach private biological data to a public report.

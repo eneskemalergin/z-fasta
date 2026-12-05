@@ -1,258 +1,235 @@
 # Validation and Repair
 
-I recommend running validate before using an unfamiliar FASTA. It reads the file once, front to back, through a fixed 256 KiB buffer, and counts every problem it finds. It never changes the file and needs no index; with `--index` it also checks the index `get` would use. It is a useful input gate, but it does not prove that every possible FASTA defect is absent. When the problems are layout only, validate can write a repaired copy in the same pass.
+A FASTA picks up damage on its way to you: two files joined without a newline between them, a table export that left spaces behind, the same contig added twice. Often nothing complains until much later. `validate` goes through the file in one pass and tells you what is there.
 
-## Validate a file
-
-```bash
-z-fasta validate genome.fa
+```console
+$ printf '>chr1 first copy\nACGTAC  \nGTACGTACGT\n\nACG?\n>chr1 second copy\nGGTTAA\n>empty' > messy.fa
 ```
 
-Clean input prints:
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/messy-file-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/messy-file-light.png">
+    <img alt="The eight lines of messy.fa with seven problems marked. In blue, layout: two spaces at the end of line 2, a wider line 3, a blank line 4, and no newline after line 8. In orange, errors: a question mark on line 5 and the identifier chr1 again on line 6. In violet, line 8, a record with no symbols." src="assets/messy-file-light.png" width="760">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 1.</b> Everything wrong with <code>messy.fa</code>. Orange marks errors, which make the file invalid. Blue marks layout and violet an empty record, which are warnings.</sub></p>
 
-```text
-OK genome.fa: no findings
-complete: examined 3151425851 bytes, 51662809 lines, 194 records, 3099750718 symbols; nucleotide alphabet chosen from 100000 symbols
+```console
+$ z-fasta validate messy.fa
+INVALID messy.fa: 2 errors in 2 codes, 5 warnings in 5 codes; 2 of 3 records with errors, 2 with warnings
+warning [fasta.empty_record] 1 record; first at line 8 column 1, record 3 "empty": FASTA record contains no sequence symbols.
+error [fasta.duplicate_identifier] 1 record; first at line 6 column 2, record 2 "chr1": Identifier duplicates an earlier record. First defined at line 1 column 2.
+error [sequence.invalid_symbol] 1 byte in 1 record; first at line 5 column 4, record 1 "chr1": Sequence byte is outside the selected alphabet. byte=0x3f
+warning [format.sequence_whitespace] 1 line in 1 record; first at line 2 column 7, record 1 "chr1": Sequence line contains whitespace. whitespace_bytes=2
+warning [format.blank_sequence_line] 1 line in 1 record; first at line 4 column 1, record 1 "chr1": Blank line occurs inside a FASTA record.
+warning [format.inconsistent_wrapping] 1 record; first at line 3 column 1, record 1 "chr1": Sequence line width differs from the record's wrap width. expected_width=6 actual_width=10
+warning [format.missing_terminal_newline] at line 8 column 7: Nonempty file has no terminal newline.
+complete: examined 74 bytes, 8 lines, 3 records, 26 symbols; nucleotide alphabet chosen from 26 symbols
+$ echo $?
+1
 ```
 
-A file with problems lists each finding code once, with its count, the records it affects, and its first occurrence:
+Each kind of problem gets one line: a code, how often it occurs, how many records it touches, and where to find the first. The counts are exact, however many there are. The last line says how much was read, and which alphabet the symbols were checked against.
 
+`validate` needs no index, never changes the file, and reads standard input when the name is `-`. It is a useful gate, though not a proof that a file is right: a sequence can be perfectly formed and still be the wrong one.
+
+[Exit status](#exit-status) | [What is an error](#what-is-an-error) | [Alphabets](#alphabets) | [Headers](#headers) | [Repair](#repair) | [For scripts](#for-scripts) | [Memory](#memory)
+
+## Exit status
+
+- **0**: nothing was found.
+- **2**: only warnings.
+- **1**: an error, or a check that could not finish.
+
+`--strict` turns 2 into 1, for a pipeline that should stop at any finding. The report itself stays the same.
+
+<!-- file: uneven.fa -->
 ```text
-INVALID sample.fa: 3 errors in 2 codes, 0 warnings in 0 codes; 2 of 3 records with errors, 0 with warnings
+>chr1 uneven lines
+ACGTAC
+GTACGTACGT
+ACG
+```
+
+```console
+$ z-fasta validate uneven.fa
+WARNINGS uneven.fa: 0 errors in 0 codes, 1 warning in 1 code; 0 of 1 record with errors, 1 with warnings
+warning [format.inconsistent_wrapping] 1 record; first at line 3 column 1, record 1 "chr1": Sequence line width differs from the record's wrap width. expected_width=6 actual_width=10
+complete: examined 41 bytes, 4 lines, 1 record, 19 symbols; nucleotide alphabet chosen from 19 symbols
+$ echo $?
+2
+$ z-fasta validate --strict uneven.fa > report.txt
+$ echo $?
+1
+```
+
+## What is an error
+
+An error means that a command, or another tool, will refuse the file or read it wrongly. A warning marks something unusual that z-fasta can still read.
+
+| Errors                         | What it means                                           |
+| ------------------------------ | ------------------------------------------------------- |
+| `fasta.no_records`             | the file holds no header                                |
+| `fasta.content_before_header`  | text before the first `>`                               |
+| `fasta.empty_identifier`       | nothing between `>` and the first space                 |
+| `fasta.duplicate_identifier`   | a name already used by an earlier record                |
+| `fasta.identifier_too_long`    | a name over 65,535 bytes, which no index can hold       |
+| `fasta.header_control_byte`    | a control byte in a header                              |
+| `fasta.sequence_control_byte`  | a control byte in a sequence line                       |
+| `sequence.invalid_symbol`      | a symbol outside the alphabet                           |
+
+| Warnings                          | What it means                                        |
+| --------------------------------- | ---------------------------------------------------- |
+| `fasta.empty_record`              | a header with no symbols after it                    |
+| `fasta.long_header`               | more than 1,024 bytes after the `>`                  |
+| `fasta.sequence_header_marker`    | a `>` in the middle of a sequence line               |
+| `header.convention_mismatch`      | a header that does not fit `--schema`                |
+| `format.inconsistent_wrapping`    | sequence lines of different widths in one record     |
+| `format.sequence_whitespace`      | spaces or tabs in a sequence line                    |
+| `format.blank_sequence_line`      | a blank line inside a record                         |
+| `format.mixed_line_endings`       | some lines end in LF and others in CRLF              |
+| `format.leading_bom`              | a byte-order mark at the start of the file           |
+| `format.missing_terminal_newline` | no newline at the end of the file                    |
+
+[FASTA records](FASTA-Records) gives the rules behind these. With `--index`, `validate` also compares the file with its index and can report six more codes ([Indexing](Indexing#check-an-index-against-its-fasta)).
+
+## Alphabets
+
+To decide what counts as a wrong symbol, `validate` first has to know what the file holds. It looks at the first 100,000 symbols and picks nucleotide or protein by the [90 percent rule](FASTA-Records#nucleotide-or-protein). The sample can mislead when a file opens with something unusual, so name the type when you know it:
+
+```console
+$ printf '>r1\nACGU\n' | z-fasta validate --type dna -
+INVALID stdin: 1 error in 1 code, 0 warnings in 0 codes; 1 of 1 record with errors, 0 with warnings
+error [sequence.invalid_symbol] 1 byte in 1 record; first at line 2 column 4, record 1 "r1": Sequence byte is outside the selected alphabet. byte=0x55
+complete: examined 9 bytes, 2 lines, 1 record, 4 symbols; dna alphabet
+```
+
+- `--type dna` accepts the IUPAC codes without `U`, and `--type rna` the same codes with `U` in place of `T`. The automatic nucleotide alphabet accepts both letters.
+- `--type protein` accepts the 26 letters, `*` for a stop, and `-` for a gap.
+- `--type any` accepts every symbol and still checks everything else.
+- `--custom-alphabet` takes the exact bytes to accept, and here case matters. An aligned DNA file is the usual reason. A gap is not a nucleotide code, so a few of them are reported as errors, and many of them make the file pass for protein:
+
+```console
+$ printf '>a\nACG--T\n>b\nACGTTT\n' | z-fasta validate --custom-alphabet ACGTN- -
+OK stdin: no findings
+complete: examined 20 bytes, 4 lines, 2 records, 12 symbols; custom alphabet
+```
+
+The other types accept both cases.
+
+## Headers
+
+`--max-header-len N` moves the 1,024-byte limit for a long header. `--schema uniprot` and `--schema refseq` check that each identifier looks like one from that database:
+
+```console
+$ printf '>NC_000001.11 human\nACGT\n>chr1\nACGT\n' | z-fasta validate --schema refseq -
+WARNINGS stdin: 0 errors in 0 codes, 1 warning in 1 code; 0 of 2 records with errors, 1 with warnings
+warning [header.convention_mismatch] 1 record; first at line 3 column 1, record 2 "chr1": Header does not match the selected convention. convention=refseq
+complete: examined 36 bytes, 4 lines, 2 records, 8 symbols; nucleotide alphabet chosen from 8 symbols
+```
+
+A RefSeq name must start with an accession prefix: `AC_`, `NC_`, `NG_`, `NT_`, `NW_`, `NZ_`, `NM_`, `XM_`, `NR_`, `XR_`, `AP_`, `NP_`, `WP_`, `XP_`, or `YP_`. For UniProt, the expected form is `sp|ACCESSION|NAME` or `tr|ACCESSION|NAME`. Neither option checks that the accession exists.
+
+## Repair
+
+`--fix` writes a copy with an even layout, in the same pass as the check. It changes how the sequence is laid out and never what it says:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/repair-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/repair-light.png">
+    <img alt="The lines of messy.fa beside the copy that fix writes. The trailing spaces, the uneven line, the blank line, and the missing final newline are gone: the first record is one line of 20 symbols. The question mark, the second chr1, and the empty record are still there." src="assets/repair-light.png" width="760">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 2.</b> <code>messy.fa</code> and its copy. The blue marks of Figure 1 are gone. The orange and violet ones are not, because fixing them would mean inventing or dropping data.</sub></p>
+
+```console
+$ z-fasta validate --fix -o clean.fa messy.fa > report.txt
+$ echo $?
+1
+$ cat clean.fa
+>chr1 first copy
+ACGTACGTACGTACGTACG?
+>chr1 second copy
+GGTTAA
+>empty
+$ z-fasta validate clean.fa
+INVALID clean.fa: 2 errors in 2 codes, 1 warning in 1 code; 2 of 3 records with errors, 1 with warnings
+warning [fasta.empty_record] 1 record; first at line 5 column 1, record 3 "empty": FASTA record contains no sequence symbols.
 error [fasta.duplicate_identifier] 1 record; first at line 3 column 2, record 2 "chr1": Identifier duplicates an earlier record. First defined at line 1 column 2.
-error [sequence.invalid_symbol] 2 bytes in 2 records; first at line 2 column 5, record 1 "chr1": Sequence byte is outside the selected alphabet. byte=0x3f
-complete: examined 35 bytes, 6 lines, 3 records, 14 symbols; protein alphabet chosen from 14 symbols
+error [sequence.invalid_symbol] 1 byte in 1 record; first at line 2 column 20, record 1 "chr1": Sequence byte is outside the selected alphabet. byte=0x3f
+complete: examined 70 bytes, 5 lines, 3 records, 26 symbols; nucleotide alphabet chosen from 26 symbols
 ```
 
-The report goes to stdout. Identifiers in the text report show printable ASCII as is and escape quotes, backslashes, and every other byte as `\xNN`, so a control byte in a header cannot drive the terminal. Operational failures, such as a missing file or a failed read, go to stderr in the format `--error-format` selects; see [Error diagnostics](Error-Diagnostics).
+The report describes the input. The exit status leaves out the layout warnings, since the copy no longer has them; here it is 1 because of the two errors, which the copy still holds. Check the copy before you use it. Headers are copied byte for byte, and sequence lines are wrapped at 60 symbols, or at the number `--width` gives.
 
-Use `-` to read standard input:
+The copy goes to the file named by `-o`, which cannot be the input, whether by another path or through a symbolic link. It appears only when it is complete; until then, a file already there stays as it was.
 
-```bash
-zcat genome.fa.gz | z-fasta validate -
+**Some files are refused**, with `repair.blocked`, because a copy could not keep what they hold:
+
+- text before the first header, which belongs to no record
+- a control byte in a header or a sequence line
+- a `>` in the middle of a sequence line, which new wrapping could turn into a header
+- no records at all
+
+```console
+$ printf 'stray text\n>a\nACGT\n' > stray.fa
+$ z-fasta validate --fix -o copy.fa stray.fa
+INVALID stray.fa: 1 error in 1 code, 0 warnings in 0 codes; 0 of 1 record with errors, 0 with warnings
+error [fasta.content_before_header] 1 line; first at line 1 column 1: Content appears before the first FASTA header. content_bytes=10
+complete: examined 19 bytes, 3 lines, 1 record, 4 symbols; nucleotide alphabet chosen from 4 symbols
+error [repair.blocked] validate: "stray.fa":1 column=1 offset=0: Rewrite is blocked by the reported data condition. reason_code=fasta.content_before_header content_bytes=10 repair_policy=preserve_symbols
+hint: Resolve the reported rewrite blocker before publishing output.
+$ ls copy.fa
+ls: cannot access 'copy.fa': No such file or directory
 ```
 
-From standard input, the duplicate check keeps copies of the identifiers instead of re-reading them from the file, and a duplicate's example does not name its first definition.
+## For scripts
 
-## What validate reads as FASTA
+`--json` prints the report as one JSON object, with the same facts in named fields:
 
-Validate reads FASTA the way `index` does, so the two agree on what a symbol and an identifier are.
-
-- A line ends with LF or CRLF. Any other CR is a control byte.
-- A header is a line that starts with `>`. Its identifier runs from `>` to the first space, tab, CR, or LF.
-- A symbol is any sequence byte above space. Spaces and tabs in a sequence line are skipped, as `index` and `get` skip them, and reported as whitespace.
-- Other bytes below 0x20 are control bytes. Tab is allowed in a header.
-- A record's lines are wrapped consistently when every line with symbols but the last has as many symbols as the first; the last may be shorter.
-
-## What validate reports
-
-- Errors:
-  - `fasta.no_records`, once per file;
-  - `fasta.content_before_header`, per line;
-  - `fasta.header_control_byte` and `fasta.sequence_control_byte`, per byte;
-  - `fasta.empty_identifier`, per record;
-  - `fasta.identifier_too_long`, per record: an identifier over 65,535 bytes, which no `.zfi` or `.fai` can hold; it takes no part in the duplicate check or the index comparison;
-  - `fasta.duplicate_identifier`, per record after the first;
-  - `sequence.invalid_symbol`, per byte.
-- Warnings:
-  - `fasta.empty_record` and `fasta.long_header`, per record;
-  - `fasta.sequence_header_marker`, per `>` byte inside a sequence line, which `index` and `get` read as a symbol but a rewrapped copy could place at a line start, where it starts a header;
-  - `header.convention_mismatch`, per record, with `--schema`;
-  - `format.sequence_whitespace` and `format.blank_sequence_line`, per line;
-  - `format.inconsistent_wrapping`, per record;
-  - `format.leading_bom`, `format.missing_terminal_newline`, and `format.mixed_line_endings`, once per file.
-- With `--index`, the six `pair.*` errors described under [Compare with the index](#compare-with-the-index).
-
-A line before the first header counts as content when it holds anything but spaces, tabs, or CR. An empty identifier (`>` or `> desc`) is an error and is not checked for duplicates. Duplicates are compared by exact bytes. Empty input reports `fasta.no_records` only.
-
-Counts are exact and nothing is capped: a file with a million findings reports a million, with the same exit status it would have with one. Each code keeps only its first occurrence as an example; the duplicate's example names where the identifier was first defined.
-
-## Exit codes
-
-- 0: no findings.
-- 2: warnings only.
-- 1: errors, warnings with `--strict`, or a report that could not finish.
-
-`--strict` changes the exit status, not the severities in the report.
-
-## Sequence type and alphabet
-
-By default (`--type auto`), validate classifies the first 100,000 symbols with the shared strict 90 percent rule, then checks every symbol against the chosen alphabet:
-
-- nucleotide: IUPAC codes with both T and U, in either case;
-- protein: the 26 letters, `*` for a stop, and `-` for a gap, in either case.
-
-A prefix sample cannot prove the whole file is one type, so name the type when you know it. The result then does not depend on which records come first:
-
-```bash
-z-fasta validate --type dna genome.fa
-z-fasta validate --type rna transcripts.fa
-z-fasta validate --type protein proteins.fa
-z-fasta validate --type any reads.fa
-```
-
-- `dna`: IUPAC DNA codes without U, in either case.
-- `rna`: IUPAC RNA codes, U instead of T, in either case.
-- `protein`: as above.
-- `any`: every symbol is accepted; structure, control-byte, identifier, and layout checks still run.
-
-Use an exact custom alphabet when other bytes are valid:
-
-```bash
-z-fasta validate --custom-alphabet 'ACGTN-.' aligned.fa
-```
-
-Matching is case-sensitive. Include lowercase letters explicitly when needed. `--custom-alphabet` cannot be combined with a `--type` other than `auto`.
-
-## Header policies
-
-```bash
-z-fasta validate --max-header-len 200 genome.fa
-z-fasta validate --schema refseq reference.fa
-z-fasta validate --schema uniprot proteins.fa
-```
-
-The default header warning threshold is 1024 bytes after `>`, including the description. It is separate from the index identifier limit. `--schema` checks the identifier's prefix and, for UniProt, its pipe-separated shape; it does not certify the full UniProt or RefSeq formats. `refseq` accepts `AC_`, `NC_`, `NG_`, `NT_`, `NW_`, `NZ_`, `NM_`, `XM_`, `NR_`, `XR_`, `AP_`, `NP_`, `WP_`, `XP_`, and `YP_`.
-
-## JSON report
-
-```bash
-z-fasta validate --json genome.fa
-```
-
-`--json` prints one JSON object on stdout: the envelope described in [Error diagnostics](Error-Diagnostics), with `validation` filled. It holds:
-
-- `outcome`: `clean`, `warnings`, `invalid`, or `incomplete`. Any error makes it `invalid`, even when the scan did not finish; otherwise an unfinished scan is `incomplete`;
-- `completion` and the selected `policy`;
-- `checks`: `passed`, `warnings`, `failed`, or `incomplete` for structure, identifiers, alphabet, and format;
-- what was `examined`, finding totals, totals by category, and the records with errors and with warnings;
-- with `--index`, an `index_match` check and category, and `index`: the `format`, the `entries` read (all of them unless the scan stopped early), how many `matched`, and the `omitted_duplicates`;
-- one entry per code that occurred, and the occurrences of each byte outside the alphabet.
-
-<details>
-<summary>One code entry</summary>
-
-```json
+```console
+$ z-fasta validate --json messy.fa | jq '.validation | {outcome, completion}'
 {
-  "code": "fasta.duplicate_identifier",
-  "category": "identifiers",
-  "severity": "error",
-  "unit": "record",
-  "occurrences": "1",
-  "records": "1",
-  "first": {
-    "offset": "13",
-    "line": "3",
-    "column": "2",
-    "record": "2",
-    "identifier": {
-      "encoding": "utf8",
-      "value": "chr1",
-      "truncated": false,
-      "original_bytes": "4"
-    },
-    "related": { "offset": "1", "line": "1", "column": "2", "record": "1" },
-    "data": {
-      "identifier": {
-        "encoding": "utf8",
-        "value": "chr1",
-        "truncated": false,
-        "original_bytes": "4"
-      }
-    }
-  }
+  "outcome": "invalid",
+  "completion": "complete"
 }
+$ z-fasta validate --json messy.fa | jq -c '.validation.codes[] | [.code, .severity, .occurrences]'
+["fasta.empty_record","warning","1"]
+["fasta.duplicate_identifier","error","1"]
+["sequence.invalid_symbol","error","1"]
+["format.sequence_whitespace","warning","1"]
+["format.blank_sequence_line","warning","1"]
+["format.inconsistent_wrapping","warning","1"]
+["format.missing_terminal_newline","warning","1"]
 ```
 
-</details>
+- `outcome` is `clean`, `warnings`, `invalid`, or `incomplete`.
+- `completion` is `complete`, or says that the scan stopped early. It is `interrupted` after a read error or when memory runs out: the report then covers what was read, and the failure is on standard error too.
+- Counts and positions are strings, so that no JSON reader rounds a large one.
 
-Identifiers are `encoding` (`utf8` or `base64`), `value`, `truncated`, and `original_bytes`; decoding a value gives the original bytes, so two identifiers that differ by one byte stay different. A truncated value is a prefix of at most 256 bytes, never an identifier to compare.
+[Error diagnostics](Error-Diagnostics) describes the object around `validation`, which every command shares.
 
-`completion` is `complete` when every check ran over the whole input. It is `incomplete` when the duplicate check reached its `--max-name-memory` budget: every other check still ran to the end, the identifiers check reads `incomplete`, `name_budget` names the record where it stopped, and the exit status is 1. It is `interrupted` when a read or memory failure stopped the scan: the report covers what was examined, whole-file findings are not decided, the failure goes to stderr, and the exit status is 1.
+## Memory
 
-## Compare with the index
+One part of the check grows with the file: finding repeated names means remembering every name. On a file, `validate` keeps about 18 bytes for each one and reads the name itself back when it has to. Reading from a pipe, it cannot go back, so it keeps the names too. Everything else passes through buffers of a fixed size.
 
-```bash
-z-fasta index genome.fa
-z-fasta validate --index genome.fa
-z-fasta validate --index=genome.fa.fai genome.fa
-z-fasta validate --index=backup/genome.fa.zfi genome.fa
+`--max-name-memory BYTES` caps that part. When the cap is reached, the search for repeated names stops, every other check still finishes, and the report says it is incomplete. A file needs a cap of at least 1 MiB, since most of that is set aside before the first name; a smaller one, like this, stops the search at once:
+
+```console
+$ z-fasta validate --max-name-memory 100 messy.fa > report.txt
+$ echo $?
+1
+$ head -1 report.txt
+INVALID messy.fa: 1 error in 1 code, 5 warnings in 5 codes; 1 of 3 records with errors, 2 with warnings
+$ tail -2 report.txt
+warning [format.missing_terminal_newline] at line 8 column 7: Nonempty file has no terminal newline.
+incomplete: examined 74 bytes, 8 lines, 3 records, 26 symbols; nucleotide alphabet chosen from 26 symbols; duplicate check stopped at record 1 at its 100-byte name budget
 ```
-
-`--index` loads the index `get` would use, `genome.fa.zfi` or else `genome.fa.fai`; `--index=PATH` loads the named file, whose `.zfi` or `.fai` suffix gives its format (any other suffix is refused). Validate then checks, in the same pass, that the index describes this FASTA. This catches an index whose recorded size and modification time still match but whose contents do not, such as one written by an older version with different rules. `index`'s own scanner runs over the same buffer, and each record it would write is matched with an index entry by exact identifier:
-
-- `pair.record_missing_from_index`: a record with symbols has no entry;
-- `pair.record_missing_from_fasta`: an entry matches no record;
-- `pair.sequence_length_mismatch`: the entry's length differs;
-- `pair.sequence_offset_mismatch`: the entry's offset of the first symbol differs;
-- `pair.line_geometry_mismatch`: the symbols or bytes per line differ, or one side uses the fixed-width formula and the other a side table;
-- `pair.side_table_mismatch`: both use a side table and the tables differ; `line` names the first line where they do.
-
-Each is an error, counted per record. A record without symbols is never indexed, and an index that leaves out later duplicates, as a samtools `.fai` does, is not missing them. The closing line counts the matches and the duplicates left out:
-
-```text
-OK genome.fa: no findings
-complete: examined 3151425851 bytes, 51662809 lines, 194 records, 3099750718 symbols; nucleotide alphabet chosen from 100000 symbols; zfi index: 194 of 194 entries matched
-```
-
-Validate checks the index with `get`'s rules. A missing or stale index, or a damaged header or name table, fails before the scan, on stderr and without a report; its code says why, for example `index.not_found` or `index.source_size_mismatch`. Each entry is checked as the scan reaches it, so a damaged entry stops validation there: the report is `interrupted` and covers what was examined, and the entry's code goes to stderr. `--index` needs a file and cannot read standard input.
-
-## Write a repaired copy
-
-```bash
-z-fasta validate --fix -o genome.clean.fa genome.fa
-z-fasta validate --fix --width 80 -o genome.clean.fa genome.fa
-```
-
-Repair writes in the same pass as validation:
-
-- headers exactly as they are, with LF;
-- every symbol in order, wrapped at `--width` symbols (default 60);
-- no BOM, no blank lines, no spaces or tabs in sequence lines, and a final newline.
-
-Duplicate identifiers, symbols outside the alphabet, and empty records are copied as they are and still reported. The report describes the input; after a published repair, the exit status leaves out the format warnings the copy no longer has.
-
-> [!WARNING]
-> Repair never overwrites the input, including an alternate path that resolves to the same existing file. It writes a separate destination through atomic replacement, which keeps an existing destination's permissions; `-o -` is refused, since `-` names stdin only as the input. Publication is refused if required output identity is unknown or an observed source size or mtime changes. Those observations do not prove byte-for-byte source identity. A refusal preserves the previous destination; replacing a separate hard-link path leaves the input inode intact.
-
-## What repair refuses
-
-Repair refuses, and leaves any existing destination unchanged, when the file has:
-
-- no records;
-- content before the first header, which the copy could not keep;
-- a control byte in a header or a sequence line;
-- a `>` byte inside a sequence line (`fasta.sequence_header_marker`), which wrapping could move to a line start.
-
-The report is still printed, and the refusal goes to stderr as `repair.blocked` with the first blocking finding.
-
-## Safe normalization workflow
-
-```bash
-z-fasta validate genome.fa
-z-fasta validate --fix -o genome.clean.fa genome.fa
-z-fasta validate --strict genome.clean.fa
-z-fasta index genome.clean.fa
-z-fasta stats genome.clean.fa
-```
-
-Treat the strict second validation as the gate. A successful write only means the rewrite completed; the copy keeps any duplicates, empty records, and invalid symbols.
-
-## Memory and speed
-
-Validate keeps the 256 KiB buffer, the current identifier, and one entry per distinct identifier for the duplicate check: a 32-bit fingerprint and the identifier's file offset. It reads an earlier identifier back from the file only when fingerprints match. From standard input, a pipe, or a FIFO it keeps the identifiers themselves, since it cannot read one back.
-
-Bound the duplicate check when a file may hold more identifiers than memory allows:
-
-```bash
-z-fasta validate --max-name-memory 268435456 proteins.fa
-```
-
-Past the budget the duplicate check stops and the report is `incomplete`; it never evicts names or guesses. `--index` reads the index in file order through three 64 KiB buffers and rebuilds the `.zfi` name table from the entries to compare with the stored one, so it adds about 5 bytes per record. Only when the index lists records in a different order from the FASTA does validate load the whole index to match the remaining records by name. On a file the check reserves about 1 MiB before its first name. Equally wrapped lines are checked in vector blocks; the first irregular byte drops to a per-byte check at that byte. The duplicate check is the only part that grows with the input: with the number of distinct identifiers, plus a copy of each identifier that repeats, never with sequence bytes.
 
 ## Related pages
 
-- [Indexing](Indexing)
-- [Limits and supported formats](Limits-and-Supported-Formats)
-- [Recipes](Recipes)
-- [Troubleshooting](Troubleshooting)
+- [Indexing](Indexing): the next step for a file that passed.
+- [Recipes](Recipes#check-files-in-ci): a gate for a pipeline or CI job.
+- [Troubleshooting](Troubleshooting): what to do about a refusal.

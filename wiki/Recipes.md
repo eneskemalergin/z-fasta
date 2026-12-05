@@ -1,179 +1,103 @@
 # Recipes
 
-These are copy-ready patterns I use for real jobs, not isolated flag examples. Read the linked command pages when you need to change a recipe or understand its failure boundary.
+Commands for jobs that come up again and again, ready to copy. The file names are placeholders, so these are shown and not run here; each option is explained on the page linked beside it.
 
 ## Prepare a new reference
 
 ```bash
-z-fasta validate --strict reference.fa
+z-fasta validate --strict genome.fa &&
+  z-fasta index genome.fa &&
+  z-fasta stats genome.fa > genome.stats.txt
 ```
 
-Continue only when validation exits 0:
+`&&` stops the chain at the first command that fails. With `--strict`, that includes a file with only warnings; drop it if uneven lines or long headers are fine for you ([Validation and repair](Validation-and-Repair#exit-status)).
+
+## Make a `.fai` from a file with uneven lines
 
 ```bash
-z-fasta index reference.fa
-z-fasta stats reference.fa > reference.stats.txt
+z-fasta validate --fix -o genome.even.fa genome.fa
+z-fasta validate --strict genome.even.fa &&
+  z-fasta index --emit-fai genome.even.fa > genome.even.fa.fai
 ```
 
-Do not let a clean-looking report hide a nonzero status. Treat strict validation as the approval gate.
+The first command exits 1 or 2 when the copy still has a problem that new line breaks cannot solve. The second is the gate. Every tool downstream must then read `genome.even.fa`, since the index describes that file ([Indexing](Indexing#an-index-for-other-tools)).
 
-## Normalize for strict FAI tools
+## Get features on their own strand
 
 ```bash
-z-fasta validate source.fa
-z-fasta validate --fix -o source.clean.fa source.fa
-z-fasta validate --strict source.clean.fa
+z-fasta get genome.fa --bed genes.bed --strand-aware --annotate-rc > genes.fa
 ```
 
-Emit the compatibility index only after strict validation exits 0:
+Minus rows come out reverse-complemented and say so in the header ([BED and strand workflows](BED-and-Strand-Workflows#strand)).
+
+## Get the sequence around each feature
+
+BED arithmetic is easiest in `awk`. This takes 100 bases before and after each row, and stops at the start of the chromosome:
 
 ```bash
-z-fasta index --emit-fai source.clean.fa > source.clean.fa.fai
+awk 'BEGIN { FS = OFS = "\t" } !/^#/ { $2 = ($2 > 100) ? $2 - 100 : 0; $3 += 100; print }' peaks.bed |
+  z-fasta get genome.fa --bed - > flanks.fa
 ```
 
-The strict post-fix validation is the quality gate.
+An end past the chromosome is cut to its length, and the header keeps the larger number ([Coordinates](Coordinates-and-Sequence-Names#open-and-overlong-ends)).
 
-## Extract more than 1024 intervals
-
-Convert or store the requests as BED:
+## Take records named in a spreadsheet
 
 ```bash
-z-fasta get reference.fa --bed regions.bed > regions.fa
+cut -f 1 hits.tsv | tail -n +2 | z-fasta get proteins.fa --names - > hits.fa
 ```
 
-BED streams without a whole-input row cap.
+`tail -n +2` drops the column title, which would otherwise be looked up as a name ([Extracting sequences](Extracting-Sequences#a-list-of-names)).
 
-## Extract complete records from a table
+## Drop records you do not want
 
-If the first tab-separated column contains identifiers:
+`get` has no option to exclude, but a list of the others is quick to make:
 
 ```bash
-cut -f1 selected.tsv | z-fasta get proteins.fa --names - > selected.fa
+z-fasta index --emit-fai genome.fa | cut -f 1 | grep -vxFf unwanted.txt |
+  z-fasta get genome.fa --names - > kept.fa
 ```
 
-Make sure the stream contains no header row unless it begins with `#`.
+The names come from the index, so this needs a FASTA with even lines, and each name only once.
 
-## Preserve BED feature orientation
+## Publish only a complete result
 
-```bash
-z-fasta get reference.fa \
-  --bed genes.bed \
-  --strand-aware \
-  --annotate-rc \
-  > genes.fa
-```
-
-Minus rows become reverse-complement. Plus, dot, empty, and missing strand remain forward.
-
-## Request the opposite of feature orientation
+A long `--names` or `--bed` run can fail after it has written part of its output. Write beside the final name, and move it there on success:
 
 ```bash
-z-fasta get reference.fa \
-  --bed genes.bed \
-  --strand-aware \
-  --rc \
-  --annotate-rc \
-  > genes.opposite.fa
-```
-
-On minus rows, BED reverse-complement and global reverse-complement cancel. On plus rows, the global transform remains.
-
-## Keep streamed output atomic
-
-GET can emit earlier records before a later names or BED request fails. Write to a temporary path and publish only after success:
-
-```bash
-output=regions.fa
-output_tmp=$(mktemp "${output}.tmp.XXXXXX")
-if z-fasta get reference.fa --bed regions.bed > "$output_tmp"; then
-  mv "$output_tmp" "$output"
+if z-fasta get genome.fa --bed regions.bed > regions.fa.tmp; then
+  mv regions.fa.tmp regions.fa
 else
-  rm -f "$output_tmp"
+  rm -f regions.fa.tmp
   exit 1
 fi
 ```
 
-The temporary file sits beside the final path, so the successful `mv` remains on one filesystem.
-
-## Capture data and summary separately
+## Check files in CI
 
 ```bash
-z-fasta get reference.fa --names ids.txt --summary \
-  > selected.fa \
-  2> selected.summary.txt
+z-fasta validate --strict --json incoming.fa > report.json || {
+  jq -r '.validation.codes[] | "\(.severity) \(.code) x\(.occurrences)"' report.json
+  exit 1
+}
 ```
 
-The summary appears only after successful output.
+The job fails on any finding and prints a short list. Keep `report.json` as an artifact for the details ([Validation and repair](Validation-and-Repair#for-scripts)).
 
-## Validate in CI
+## Check a RefSeq download
 
 ```bash
-z-fasta validate \
-  --strict \
-  --json \
-  incoming.fa \
-  > validation.json
+zcat GCF_000001405.40_GRCh38.p14_genomic.fna.gz | z-fasta validate --type dna --schema refseq -
 ```
 
-Warnings become exit 1 while the JSON severities remain unchanged. Read `validation.outcome` and the exit status together.
+`validate` reads the decompressed stream, so nothing needs to be unpacked first. The other commands need the file itself.
 
-## Validate RefSeq headers
+## Replace a reference in place
 
 ```bash
-z-fasta validate \
-  --strict \
-  --schema refseq \
-  --max-header-len 200 \
-  --json \
-  reference.fa \
-  > validation.json
+z-fasta validate --strict genome.next.fa &&
+  mv genome.next.fa genome.fa &&
+  z-fasta index genome.fa
 ```
 
-## Normalize an alignment alphabet
-
-```bash
-z-fasta validate --custom-alphabet 'ACGTN-.' aligned.fa
-z-fasta validate \
-  --custom-alphabet 'ACGTN-.' \
-  --fix \
-  -o aligned.clean.fa \
-  aligned.fa
-```
-
-Bytes outside the alphabet do not block repair; the copy keeps them and validation still reports them.
-
-## Compare two assemblies
-
-```bash
-z-fasta index assembly-a.fa
-z-fasta index assembly-b.fa
-z-fasta stats assembly-a.fa > assembly-a.stats.txt
-z-fasta stats assembly-b.fa > assembly-b.stats.txt
-diff -u assembly-a.stats.txt assembly-b.stats.txt
-```
-
-Build both indexes with the same tool before comparing the biological metrics; a samtools `.fai` leaves out later duplicates.
-
-The raw diff also includes the FASTA path and file size. Use it for human review, not as a stable machine comparison contract.
-
-## Rebuild after replacing a FASTA
-
-```bash
-z-fasta validate --strict reference.next.fa
-```
-
-Replace the source only after validation exits 0:
-
-```bash
-mv reference.next.fa reference.fa
-z-fasta index reference.fa
-z-fasta stats reference.fa > reference.stats.txt
-```
-
-Do not touch an old sidecar forward to hide staleness. Rebuild it against the new source.
-
-## Related pages
-
-- [Command cheat sheet](Command-Cheat-Sheet)
-- [Troubleshooting](Troubleshooting)
-- [Validation and repair](Validation-and-Repair)
+Between the last two commands the old index is stale, and any `get` that runs then stops with `index.source_size_mismatch` or `index.source_mtime_mismatch` instead of reading the wrong bases ([Index formats](Index-Formats#stale-indexes)).
