@@ -11,6 +11,10 @@ All notable changes to z-fasta will be documented in this file.
 - **Wiki.** The pages are rewritten so that each fact has one home. Examples are the tool's own output on files the pages show, and figures, light and dark, are drawn from the same files by `tools/wiki_figures.py`. A new page, FASTA Records, says what z-fasta takes for a name, a base, and a record.
 - **Memory figures** in the wiki are measured: `validate` keeps about 18 bytes per name, not 8 to 16.
 
+### Fixed
+
+- **`validate --schema uniprot`** no longer accepts names that start with `db|`, the placeholder in UniProt's format description. Real headers start with `sp|` or `tr|`.
+
 ## [0.4.2] - 2026-12-02
 
 A patch release: gzip input refused everywhere, `validate` on pipes, and release binaries built for a named CPU. `.zfi` files and the diagnostics catalog (`0.4.1-1`) are unchanged, so no re-index is needed.

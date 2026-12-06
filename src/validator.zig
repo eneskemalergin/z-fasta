@@ -1432,16 +1432,12 @@ fn matchesSchema(schema: Schema, identifier: []const u8) bool {
 }
 
 fn matchesUniprot(header: []const u8) bool {
-    if (!(std.mem.startsWith(u8, header, "sp|") or
-        std.mem.startsWith(u8, header, "tr|") or
-        std.mem.startsWith(u8, header, "db|")))
-    {
-        return false;
-    }
+    if (!std.mem.startsWith(u8, header, "sp|") and !std.mem.startsWith(u8, header, "tr|")) return false;
     const rest = header[3..];
     const first_pipe = std.mem.indexOfScalar(u8, rest, '|') orelse return false;
     return first_pipe > 0 and first_pipe + 1 < rest.len;
 }
+
 fn matchesRefseq(header: []const u8) bool {
     const prefixes = [_][]const u8{
         "AC_", "NC_", "NG_", "NT_", "NW_", "NZ_", "NM_", "XM_", "NR_", "XR_", "AP_", "NP_", "WP_", "XP_", "YP_",

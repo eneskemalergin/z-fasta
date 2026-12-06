@@ -245,7 +245,7 @@ check_real_flags() {
         Proteome)
             record flags "$ds" "--type protein (tr)" "$(outside_count "$file" "$protein")" "$(validate_value "$file" 'occ("sequence.invalid_symbol")' --type protein)"
             record flags "$ds" "--schema uniprot (awk)" \
-                "$(awk '/^>/ { id = substr($1, 2); if (id !~ /^(sp|tr|db)\|[^|]+\|./) n++ } END { print n + 0 }' "$file")" \
+                "$(awk '/^>/ { id = substr($1, 2); if (id !~ /^(sp|tr)\|[^|]+\|./) n++ } END { print n + 0 }' "$file")" \
                 "$(validate_value "$file" 'occ("header.convention_mismatch")' --schema uniprot)"
             record flags "$ds" "--max-header-len (awk)" \
                 "$(LC_ALL=C awk '/^>/ { if (length($0) - 1 > 100) n++ } END { print n + 0 }' "$file")" \
