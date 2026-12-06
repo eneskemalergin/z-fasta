@@ -29,7 +29,16 @@ $ echo $?
 1
 ```
 
-From left to right: the code, the command, the input the problem is in, its line and column, which request it was, the message, and the facts. The second line says what to do next. [Troubleshooting](Troubleshooting) goes from a code to its fix.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/error-line-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/error-line-light.png">
+    <img alt="The error line in four rows. The code, request.bed.invalid_interval in square brackets, is highlighted as what a script should test. The other parts are the command, the file with its line and column, the byte offset from 0, the request number, the message, and the facts behind it." src="assets/error-line-light.png" width="760">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 1.</b> The first line above, broken into rows to name its parts. Parts that do not apply to a failure are left out.</sub></p>
+
+The second line, `hint:`, says what to do next. [Troubleshooting](Troubleshooting) goes from a code to its fix.
 
 [Where things go](#where-things-go) | [As JSON](#as-json) | [Reading the object](#reading-the-object) | [In a script](#in-a-script) | [Every code](#every-code)
 

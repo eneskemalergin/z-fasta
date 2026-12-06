@@ -119,7 +119,16 @@ FASTA does not say which kind of sequence a file holds, so z-fasta counts. A sam
 
 `stats` and `get` leave gaps out, so a gapped alignment of DNA still reads as DNA. `validate` counts them because it is choosing the alphabet to check against, and only the protein alphabet holds `-` and `*`.
 
-Many amino acid letters are nucleotide codes as well, so a short peptide can pass for DNA:
+Fourteen of the twenty standard amino acids are written with a letter that is also a nucleotide code, so a short peptide can pass for DNA:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/letters-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/letters-light.png">
+    <img alt="The alphabet with the 16 nucleotide codes highlighted: A, B, C, D, G, H, K, M, N, R, S, T, U, V, W, and Y. Below, the peptide MSGKRTDACW is highlighted in all 10 letters and is read as nucleotide. The peptide MALWMRLLPL is highlighted in 5 of 10 and is read as protein." src="assets/letters-light.png" width="760">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 2.</b> The highlighted letters count toward nucleotide. The first peptide holds nothing else. In the second, L and P give it away; in a whole protein, such letters are too common to miss.</sub></p>
 
 ```console
 $ printf '>peptide\nMSGKRTDACW\n' | z-fasta validate -

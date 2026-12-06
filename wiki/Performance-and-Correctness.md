@@ -30,12 +30,12 @@ Times are from the v0.4.1 benchmark run of 2026-11-22, on an AMD Ryzen 9 3950X w
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/eneskemalergin/z-fasta/blob/main/bench/summary/03-ranking-ribbons-dark.svg?raw=1">
-    <source media="(prefers-color-scheme: light)" srcset="https://github.com/eneskemalergin/z-fasta/blob/main/bench/summary/03-ranking-ribbons-light.svg?raw=1">
-    <img alt="Tools ranked by time and by peak memory for indexing, extraction, and statistics on three datasets, with a ribbon joining each tool's two ranks." src="https://github.com/eneskemalergin/z-fasta/blob/main/bench/summary/03-ranking-ribbons-light.svg?raw=1" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/eneskemalergin/z-fasta/blob/main/bench/summary/04-headline-dark.svg?raw=1">
+    <source media="(prefers-color-scheme: light)" srcset="https://github.com/eneskemalergin/z-fasta/blob/main/bench/summary/04-headline-light.svg?raw=1">
+    <img alt="Bars of time for three jobs, for every tool that does all of the work. z-fasta has the shortest bar in each: 0.30 seconds to index a human genome, 2.4 milliseconds to get 1,000 bases from a transcriptome, and 0.42 seconds for full statistics of a human genome, using 4 MB each time." src="https://github.com/eneskemalergin/z-fasta/blob/main/bench/summary/04-headline-light.svg?raw=1" width="820">
   </picture>
 </p>
-<p align="center"><sub><b>Figure 1.</b> Time and memory together. A ribbon that slopes down belongs to a tool that is fast and uses a lot of memory. Dashed lines are tools that do only part of the work, and they are not ranked.</sub></p>
+<p align="center"><sub><b>Figure 1.</b> Three of the rows above, with every tool that finishes the job, and the memory each needed. With the <code>.fai</code> of a transcriptome, z-fasta takes four times as long as with its own <code>.zfi</code>, because it has to read the text to find the name.</sub></p>
 
 These numbers describe one machine and three files. Your disk, your files, and your number of requests matter more than the ranking, so time your own workload when it counts.
 

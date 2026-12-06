@@ -273,19 +273,30 @@ The release runs are index `20261122_081415`, GET `20261122_084205`, stats `2026
 
 The individual reports above are the source for methods, correctness checks, commands, uncertainty, and the larger benchmark sections. I still wanted a smaller set of figures that gives me a useful overview before I open those reports. A single chart was not enough: absolute measurements, relative differences, and speed-memory tradeoffs answer different questions and can contradict each other in important ways.
 
-These three views therefore use the same selected index, GET, and stats runs but organize them differently. Every view keeps wall time beside peak RSS, covers the same human genome, transcriptome, and proteome inputs, and identifies partial or reference work instead of quietly ranking it as equivalent. They are not three independent benchmark claims and they are not a combined winner score.
+These views therefore use the same selected index, GET, and stats runs but organize them differently. Every view keeps wall time beside peak RSS. The three detailed ones cover the same human genome, transcriptome, and proteome inputs, and identify partial or reference work instead of quietly ranking it as equivalent. They are not independent benchmark claims and they are not a combined winner score.
 
 The selected v0.4.1 runs are index `20261122_081415`, GET `20261122_084205`, and stats `20261122_084711`. Summary RSS uses decimal MB (1,000,000 bytes); the individual reports use MiB (1,048,576 bytes). GET summaries select a single 1 kbp positional request. The seekable BED and names changes in [#14](https://github.com/eneskemalergin/z-fasta/issues/14) affect batch lookup; their measurements are in the [GET report](get/REPORT.md#performance-bed-batch).
 
 GitHub selects the dark or light SVG to match the reader's color scheme.
 
-Regenerate the six SVGs from the selected raw runs configured in `summary/src/representation_common.py` with the existing local Python environment:
+Regenerate the eight SVGs from the selected raw runs configured in `summary/src/representation_common.py` with the existing local Python environment:
 
 ```bash
 tools/venv/bin/python bench/summary/src/render_01_absolute_matrix.py
 tools/venv/bin/python bench/summary/src/render_02_zfasta_reference.py
 tools/venv/bin/python bench/summary/src/render_03_ranking_ribbons.py
+tools/venv/bin/python bench/summary/src/render_04_headline.py
 ```
+
+### Headline
+
+Three of the nine cells below, with every tool that does all of the work: indexing the human genome, one 1 kbp region from the transcriptome, and full statistics of the human genome. It uses one linear scale per job and leaves out the partial and reference lanes, so it is the one to read first and not the one to argue from.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="summary/04-headline-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="summary/04-headline-light.svg">
+  <img src="summary/04-headline-light.svg" alt="Time as bars and peak memory as numbers for three jobs, for every tool that does all of the work" width="820">
+</picture>
 
 ### Absolute measurements
 
@@ -329,4 +340,5 @@ All six light and dark SVGs are generated from the benchmark results and version
 python3 bench/summary/src/render_01_absolute_matrix.py
 python3 bench/summary/src/render_02_zfasta_reference.py
 python3 bench/summary/src/render_03_ranking_ribbons.py
+python3 bench/summary/src/render_04_headline.py
 ```

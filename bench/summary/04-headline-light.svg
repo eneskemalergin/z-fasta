@@ -1,0 +1,383 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="590.4pt" height="437.04pt" viewBox="0 0 590.4 437.04" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>04-headline-light</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 437.04
+L 590.4 437.04
+L 590.4 0
+L 0 0
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 76.752 48.347134
+L 80.815002 48.347134
+L 80.815002 59.697016
+L 76.752 59.697016
+z
+" clip-path="url(#pd40c94f230)" style="fill: #f7a41d"/>
+   </g>
+   <g id="patch_3">
+    <path d="M 76.752 65.543925
+L 90.717336 65.543925
+L 90.717336 76.893807
+L 76.752 76.893807
+z
+" clip-path="url(#pd40c94f230)" style="fill: #59636e; opacity: 0.55"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 76.752 82.740716
+L 93.121546 82.740716
+L 93.121546 94.090598
+L 76.752 94.090598
+z
+" clip-path="url(#pd40c94f230)" style="fill: #59636e; opacity: 0.55"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 76.752 99.937507
+L 126.704444 99.937507
+L 126.704444 111.287389
+L 76.752 111.287389
+z
+" clip-path="url(#pd40c94f230)" style="fill: #59636e; opacity: 0.55"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 76.752 117.134298
+L 186.066165 117.134298
+L 186.066165 128.48418
+L 76.752 128.48418
+z
+" clip-path="url(#pd40c94f230)" style="fill: #59636e; opacity: 0.55"/>
+   </g>
+   <g id="patch_7">
+    <path d="M 76.752 134.331089
+L 359.399645 134.331089
+L 359.399645 145.680972
+L 76.752 145.680972
+z
+" clip-path="url(#pd40c94f230)" style="fill: #59636e; opacity: 0.55"/>
+   </g>
+   <g id="patch_8">
+    <path d="M 76.752 151.527881
+L 422.848552 151.527881
+L 422.848552 162.877763
+L 76.752 162.877763
+z
+" clip-path="url(#pd40c94f230)" style="fill: #59636e; opacity: 0.55"/>
+   </g>
+   <g id="text_1">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="56.490219" transform="rotate(-0 72.598841 56.490219)">z-fasta .fai</text>
+   </g>
+   <g id="text_2">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="84.968161" y="56.489848" transform="rotate(-0 84.968161 56.489848)">0.30 s</text>
+   </g>
+   <g id="text_3">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="56.489848" transform="rotate(-0 578.592 56.489848)">4 MB</text>
+   </g>
+   <g id="text_4">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="73.68701" transform="rotate(-0 72.598841 73.68701)">SeqKit faidx</text>
+   </g>
+   <g id="text_5">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="94.870495" y="73.686639" transform="rotate(-0 94.870495 73.686639)">1.0 s</text>
+   </g>
+   <g id="text_6">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="73.686639" transform="rotate(-0 500.8068 73.686639)">3.4x</text>
+   </g>
+   <g id="text_7">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="73.686639" transform="rotate(-0 578.592 73.686639)">19 MB</text>
+   </g>
+   <g id="text_8">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="90.883802" transform="rotate(-0 72.598841 90.883802)">noodles</text>
+   </g>
+   <g id="text_9">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="97.274705" y="90.88343" transform="rotate(-0 97.274705 90.88343)">1.2 s</text>
+   </g>
+   <g id="text_10">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="90.88343" transform="rotate(-0 500.8068 90.88343)">4.0x</text>
+   </g>
+   <g id="text_11">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="90.88343" transform="rotate(-0 578.592 90.88343)">4 MB</text>
+   </g>
+   <g id="text_12">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="108.080593" transform="rotate(-0 72.598841 108.080593)">rust-bio</text>
+   </g>
+   <g id="text_13">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="130.857602" y="108.080222" transform="rotate(-0 130.857602 108.080222)">3.7 s</text>
+   </g>
+   <g id="text_14">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="108.080222" transform="rotate(-0 500.8068 108.080222)">12x</text>
+   </g>
+   <g id="text_15">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="108.080222" transform="rotate(-0 578.592 108.080222)">4 MB</text>
+   </g>
+   <g id="text_16">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="125.277384" transform="rotate(-0 72.598841 125.277384)">samtools</text>
+   </g>
+   <g id="text_17">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="190.219323" y="125.277013" transform="rotate(-0 190.219323 125.277013)">8.1 s</text>
+   </g>
+   <g id="text_18">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="125.277013" transform="rotate(-0 500.8068 125.277013)">27x</text>
+   </g>
+   <g id="text_19">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="125.277013" transform="rotate(-0 578.592 125.277013)">9 MB</text>
+   </g>
+   <g id="text_20">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="142.474175" transform="rotate(-0 72.598841 142.474175)">fastahack</text>
+   </g>
+   <g id="text_21">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="363.552804" y="142.473804" transform="rotate(-0 363.552804 142.473804)">21.0 s</text>
+   </g>
+   <g id="text_22">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="142.473804" transform="rotate(-0 500.8068 142.473804)">70x</text>
+   </g>
+   <g id="text_23">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="142.473804" transform="rotate(-0 578.592 142.473804)">4 MB</text>
+   </g>
+   <g id="text_24">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="159.670966" transform="rotate(-0 72.598841 159.670966)">pyfaidx</text>
+   </g>
+   <g id="text_25">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="427.00171" y="159.670595" transform="rotate(-0 427.00171 159.670595)">25.7 s</text>
+   </g>
+   <g id="text_26">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="159.670595" transform="rotate(-0 500.8068 159.670595)">85x</text>
+   </g>
+   <g id="text_27">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="159.670595" transform="rotate(-0 578.592 159.670595)">526 MB</text>
+   </g>
+   <g id="text_28">
+    <text style="font-weight: 700; font-size: 11px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="76.752" y="32.544916" transform="rotate(-0 76.752 32.544916)">Index a human genome</text>
+   </g>
+   <g id="text_29">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="33.025385" transform="rotate(-0 500.8068 33.025385)">3.15 GB, 194 sequences</text>
+   </g>
+  </g>
+  <g id="axes_2">
+   <g id="patch_9">
+    <path d="M 76.752 223.998182
+L 78.334991 223.998182
+L 78.334991 235.22334
+L 76.752 235.22334
+z
+" clip-path="url(#pc877fd3f1c)" style="fill: #f7a41d"/>
+   </g>
+   <g id="patch_10">
+    <path d="M 76.752 241.005998
+L 82.907737 241.005998
+L 82.907737 252.231156
+L 76.752 252.231156
+z
+" clip-path="url(#pc877fd3f1c)" style="fill: #f7a41d"/>
+   </g>
+   <g id="patch_11">
+    <path d="M 76.752 258.013813
+L 133.418867 258.013813
+L 133.418867 269.238971
+L 76.752 269.238971
+z
+" clip-path="url(#pc877fd3f1c)" style="fill: #59636e; opacity: 0.55"/>
+   </g>
+   <g id="patch_12">
+    <path d="M 76.752 275.021628
+L 263.951332 275.021628
+L 263.951332 286.246787
+L 76.752 286.246787
+z
+" clip-path="url(#pc877fd3f1c)" style="fill: #59636e; opacity: 0.55"/>
+   </g>
+   <g id="patch_13">
+    <path d="M 76.752 292.029444
+L 422.848552 292.029444
+L 422.848552 303.254602
+L 76.752 303.254602
+z
+" clip-path="url(#pc877fd3f1c)" style="fill: #59636e; opacity: 0.55"/>
+   </g>
+   <g id="text_30">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="232.078906" transform="rotate(-0 72.598841 232.078906)">z-fasta .zfi</text>
+   </g>
+   <g id="text_31">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="82.488149" y="232.078535" transform="rotate(-0 82.488149 232.078535)">2.4 ms</text>
+   </g>
+   <g id="text_32">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="232.078535" transform="rotate(-0 578.592 232.078535)">4 MB</text>
+   </g>
+   <g id="text_33">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="249.086721" transform="rotate(-0 72.598841 249.086721)">z-fasta .fai</text>
+   </g>
+   <g id="text_34">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="87.060895" y="249.08635" transform="rotate(-0 87.060895 249.08635)">9.5 ms</text>
+   </g>
+   <g id="text_35">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="249.08635" transform="rotate(-0 500.8068 249.08635)">3.9x</text>
+   </g>
+   <g id="text_36">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="249.08635" transform="rotate(-0 578.592 249.08635)">4 MB</text>
+   </g>
+   <g id="text_37">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="266.094537" transform="rotate(-0 72.598841 266.094537)">noodles</text>
+   </g>
+   <g id="text_38">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="137.572025" y="266.094166" transform="rotate(-0 137.572025 266.094166)">87.5 ms</text>
+   </g>
+   <g id="text_39">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="266.094166" transform="rotate(-0 500.8068 266.094166)">36x</text>
+   </g>
+   <g id="text_40">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="266.094166" transform="rotate(-0 578.592 266.094166)">49 MB</text>
+   </g>
+   <g id="text_41">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="283.102352" transform="rotate(-0 72.598841 283.102352)">samtools</text>
+   </g>
+   <g id="text_42">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="268.104491" y="283.101981" transform="rotate(-0 268.104491 283.101981)">289 ms</text>
+   </g>
+   <g id="text_43">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="283.101981" transform="rotate(-0 500.8068 283.101981)">118x</text>
+   </g>
+   <g id="text_44">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="283.101981" transform="rotate(-0 578.592 283.101981)">69 MB</text>
+   </g>
+   <g id="text_45">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="300.110167" transform="rotate(-0 72.598841 300.110167)">rust-bio</text>
+   </g>
+   <g id="text_46">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="427.00171" y="300.109796" transform="rotate(-0 427.00171 300.109796)">535 ms</text>
+   </g>
+   <g id="text_47">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="300.109796" transform="rotate(-0 500.8068 300.109796)">219x</text>
+   </g>
+   <g id="text_48">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="300.109796" transform="rotate(-0 578.592 300.109796)">152 MB</text>
+   </g>
+   <g id="text_49">
+    <text style="font-weight: 700; font-size: 11px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="76.752" y="208.246988" transform="rotate(-0 76.752 208.246988)">Get 1,000 bases from a transcriptome</text>
+   </g>
+   <g id="text_50">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="208.727456" transform="rotate(-0 500.8068 208.727456)">481 MB, 254,070 sequences</text>
+   </g>
+  </g>
+  <g id="axes_3">
+   <g id="patch_14">
+    <path d="M 76.752 364.280264
+L 90.555529 364.280264
+L 90.555529 375.398516
+L 76.752 375.398516
+z
+" clip-path="url(#pd70f03aa93)" style="fill: #f7a41d"/>
+   </g>
+   <g id="patch_15">
+    <path d="M 76.752 381.1261
+L 90.776283 381.1261
+L 90.776283 392.244352
+L 76.752 392.244352
+z
+" clip-path="url(#pd70f03aa93)" style="fill: #f7a41d"/>
+   </g>
+   <g id="patch_16">
+    <path d="M 76.752 397.971936
+L 310.039428 397.971936
+L 310.039428 409.090188
+L 76.752 409.090188
+z
+" clip-path="url(#pd70f03aa93)" style="fill: #59636e; opacity: 0.55"/>
+   </g>
+   <g id="patch_17">
+    <path d="M 76.752 414.817772
+L 422.848552 414.817772
+L 422.848552 425.936024
+L 76.752 425.936024
+z
+" clip-path="url(#pd70f03aa93)" style="fill: #59636e; opacity: 0.55"/>
+   </g>
+   <g id="text_51">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="372.307534" transform="rotate(-0 72.598841 372.307534)">z-fasta .fai</text>
+   </g>
+   <g id="text_52">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="94.708687" y="372.307163" transform="rotate(-0 94.708687 372.307163)">0.41 s</text>
+   </g>
+   <g id="text_53">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="372.307163" transform="rotate(-0 578.592 372.307163)">4 MB</text>
+   </g>
+   <g id="text_54">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="389.15337" transform="rotate(-0 72.598841 389.15337)">z-fasta .zfi</text>
+   </g>
+   <g id="text_55">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="94.929441" y="389.152999" transform="rotate(-0 94.929441 389.152999)">0.42 s</text>
+   </g>
+   <g id="text_56">
+    <text style="font-weight: 700; font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="389.152999" transform="rotate(-0 578.592 389.152999)">4 MB</text>
+   </g>
+   <g id="text_57">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="405.999207" transform="rotate(-0 72.598841 405.999207)">rust-bio</text>
+   </g>
+   <g id="text_58">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="314.192586" y="405.998835" transform="rotate(-0 314.192586 405.998835)">7.0 s</text>
+   </g>
+   <g id="text_59">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="405.998835" transform="rotate(-0 500.8068 405.998835)">17x</text>
+   </g>
+   <g id="text_60">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="405.998835" transform="rotate(-0 578.592 405.998835)">251 MB</text>
+   </g>
+   <g id="text_61">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="72.598841" y="422.845043" transform="rotate(-0 72.598841 422.845043)">noodles</text>
+   </g>
+   <g id="text_62">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="427.00171" y="422.844672" transform="rotate(-0 427.00171 422.844672)">10.4 s</text>
+   </g>
+   <g id="text_63">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="422.844672" transform="rotate(-0 500.8068 422.844672)">25x</text>
+   </g>
+   <g id="text_64">
+    <text style="font-size: 9.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #1f2328" x="578.592" y="422.844672" transform="rotate(-0 578.592 422.844672)">251 MB</text>
+   </g>
+   <g id="text_65">
+    <text style="font-weight: 700; font-size: 11px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #1f2328" x="76.752" y="348.572804" transform="rotate(-0 76.752 348.572804)">Full statistics of a human genome</text>
+   </g>
+   <g id="text_66">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="349.053272" transform="rotate(-0 500.8068 349.053272)">3.15 GB, 194 sequences</text>
+   </g>
+  </g>
+  <g id="text_67">
+   <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #59636e" x="76.752" y="12.083074" transform="rotate(-0 76.752 12.083074)">time, shorter is better</text>
+  </g>
+  <g id="text_68">
+   <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="500.8068" y="12.083074" transform="rotate(-0 500.8068 12.083074)">against the best</text>
+  </g>
+  <g id="text_69">
+   <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #59636e" x="578.592" y="12.083074" transform="rotate(-0 578.592 12.083074)">peak memory</text>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="pd40c94f230">
+   <rect x="76.752" y="43.704" width="501.84" height="123.816896"/>
+  </clipPath>
+  <clipPath id="pc877fd3f1c">
+   <rect x="76.752" y="219.406072" width="501.84" height="88.44064"/>
+  </clipPath>
+  <clipPath id="pd70f03aa93">
+   <rect x="76.752" y="359.731888" width="501.84" height="70.752512"/>
+  </clipPath>
+ </defs>
+</svg>

@@ -83,6 +83,15 @@ samtools prints an empty record for the last one and exits 0. A script moved fro
 
 Ensembl names are full of colons and numbers, so `get` looks only at what follows the last colon. If that is a number, a dash, and optionally another number, it is a region; otherwise the whole word is the name.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/region-parse-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/region-parse-light.png">
+    <img alt="The word chromosome:GRCh38:1:1:12:1:3-6 has 3-6 highlighted after its last colon, because a number and a dash make a region. In chromosome:GRCh38:1:1:12:1, the last colon is followed by 1 with no dash, so all of it is the name." src="assets/region-parse-light.png" width="760">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 2.</b> Only the part after the last colon can be a region, so the colons and numbers inside an Ensembl name are safe.</sub></p>
+
 <!-- file: ensembl.fa -->
 ```text
 >chromosome:GRCh38:1:1:12:1 dna

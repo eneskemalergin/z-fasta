@@ -9,6 +9,7 @@ All notable changes to z-fasta will be documented in this file.
 ### Changed
 
 - **Wiki.** The pages are rewritten so that each fact has one home. Examples are the tool's own output on files the pages show, and figures, light and dark, are drawn from the same files by `tools/wiki_figures.py`. A new page, FASTA Records, says what z-fasta takes for a name, a base, and a record.
+- **Headline benchmark chart** in the README: time and peak memory for three jobs, for every tool that does all of the work.
 - **Memory figures** in the wiki are measured: `validate` keeps about 18 bytes per name, not 8 to 16.
 
 ### Fixed

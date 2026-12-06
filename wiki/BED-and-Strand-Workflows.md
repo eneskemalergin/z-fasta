@@ -33,13 +33,24 @@ CTTAAGG
 GATTACA
 ```
 
-BED counts from 0 and leaves the end out, so the row `13 20` comes out under the header `14-20` ([Figure 1 of Coordinates](Coordinates-and-Sequence-Names)). The header holds the place, not the name in column 4.
+BED counts from 0 and leaves the end out, so the row `13 20` comes out under the header `14-20` ([Coordinates and sequence names](Coordinates-and-Sequence-Names)). The header holds the place, not the name in column 4.
 
 [Strand](#strand) | [Strand and a transform](#strand-and-a-transform) | [What a row needs](#what-a-row-needs) | [From a pipe](#from-a-pipe)
 
 ## Strand
 
-geneA and geneB above cover the same bases on opposite strands, yet printed the same sequence, because `get` ignores column 6 unless you ask. `--strand-aware` reads it and reverse-complements the minus rows:
+geneA and geneB above cover the same bases on opposite strands, yet printed the same sequence, because `get` ignores column 6 unless you ask. A gene on the minus strand reads the other way, along the partner bases:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/strand-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/strand-light.png">
+    <img alt="Bases 11 to 25 of chr1 as stored, with their partners below. An arrow to the right marks geneA over bases 14 to 20, which read CTTAAGG. An arrow to the left marks geneB under the same bases, whose partners read from right to left are CCTTAAG." src="assets/strand-light.png" width="760">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 1.</b> One interval, two genes. geneB is read along the lower row, from right to left.</sub></p>
+
+`--strand-aware` reads column 6 and reverse-complements the minus rows:
 
 ```console
 $ z-fasta get example.fa --bed genes.bed --strand-aware --annotate-rc

@@ -40,6 +40,11 @@ UNEVEN = b">chr1 uneven lines\nACGTAC\nGTACGTACGT\nACG\n"
 MESSY = b">chr1 first copy\nACGTAC  \nGTACGTACGT\n\nACG?\n>chr1 second copy\nGGTTAA\n>empty"
 REPAIRED = b">chr1 first copy\nACGTACGTACGTACGTACG?\n>chr1 second copy\nGGTTAA\n>empty\n"
 CONTIGS = (40, 25, 15, 12, 5, 3)
+NUCLEOTIDE_CODES = "ACGTURYSWKMBDHVN"
+PEPTIDES = (("MSGKRTDACW", "nucleotide"), ("MALWMRLLPL", "protein"))
+ENSEMBL = "chromosome:GRCh38:1:1:12:1"
+ERROR = (("error", "[request.bed.invalid_interval]", "get:"), ('"rows.bed":2 column=6', "offset=14", "request=2:"),
+         ("BED end must be greater than start.",), ("start=9 end=5 coordinate_system=zero_based_half_open",))
 COMPLEMENT = str.maketrans("ACGT", "TGCA")
 
 
@@ -290,8 +295,93 @@ def nx(theme):
     return fig
 
 
+def letters(theme):
+    """Which letters are nucleotide codes, and why a short peptide can pass for DNA."""
+    t, fig, ax = canvas(theme, 7.6, 2.75, (-5.6, 32), (-4.9, 1.75))
+    label(ax, -5.5, 0.6, "A to Z", t["ink2"])
+    for i in range(26):
+        letter = chr(ord("A") + i)
+        hot = letter in NUCLEOTIDE_CODES
+        cell(ax, i, 0.6, letter, t, fill=t["orange"] if hot else None, ink=ON_ORANGE if hot else t["ink2"], height=1.0)
+    label(ax, 0.05, -0.55, "16 letters are nucleotide codes, and 14 of them are amino acids too", t["ink2"])
+    for row, (peptide, verdict) in enumerate(PEPTIDES):
+        y = -2.1 - row * 1.5
+        share = sum(letter in NUCLEOTIDE_CODES for letter in peptide)
+        assert (share * 10 > len(peptide) * 9) == (verdict == "nucleotide")
+        label(ax, -5.5, y, "peptide", t["ink2"])
+        for i, letter in enumerate(peptide):
+            hot = letter in NUCLEOTIDE_CODES
+            cell(ax, i, y, letter, t, fill=t["orange"] if hot else None, ink=ON_ORANGE if hot else t["ink"], height=1.0)
+        label(ax, 11.0, y, f"{share} of {len(peptide)}", t["ink"], fontweight="bold")
+        label(ax, 15.4, y, f"read as {verdict}", t["ink2"])
+    return fig
+
+
+def strand(theme):
+    """The same interval on both strands: a plus row reads the top, a minus row the bottom, from the right."""
+    t, fig, ax = canvas(theme, 7.6, 3.0, (-5.4, 26.5), (-3.5, 3.3))
+    whole = "".join(text for _, text in lines_of(EXAMPLE)[1:4])
+    first, start, end = 10, 13, 20
+    shown = whole[first:]
+    x0, x1 = start - first, end - first
+    for i, letter in enumerate(shown):
+        inside = x0 <= i < x1
+        cell(ax, i, 0.55, letter, t, fill=t["blue"] if inside else None, ink=ON["light"]["blue"] if inside else t["ink2"], height=0.95)
+        cell(ax, i, -0.55, letter.translate(COMPLEMENT), t, fill=t["orange"] if inside else None, ink=ON_ORANGE if inside else t["ink2"], height=0.95)
+    for y, text in ((0.55, "as stored"), (-0.55, "its partner")):
+        label(ax, -5.3, y, text, t["ink2"])
+    arrow = dict(arrowstyle="-|>", linewidth=2.2, mutation_scale=16, shrinkA=0, shrinkB=0)
+    ax.annotate("", xy=(x1, 1.6), xytext=(x0, 1.6), arrowprops=dict(color=t["blue"], **arrow))
+    ax.annotate("", xy=(x0, -1.6), xytext=(x1, -1.6), arrowprops=dict(color=t["orange"], **arrow))
+    region = whole[start:end]
+    label(ax, x0, 2.45, "geneA  +", t["ink"], fontfamily=MONO, fontweight="bold")
+    label(ax, x0, -2.45, "geneB  -", t["ink"], fontfamily=MONO, fontweight="bold")
+    label(ax, 16.0, 0.55, region, t["ink"], fontfamily=MONO, fontweight="bold", fontsize=11)
+    label(ax, 16.0, 1.6, "read left to right", t["ink2"])
+    label(ax, 16.0, -0.55, region.translate(COMPLEMENT)[::-1], t["orange_text"], fontfamily=MONO, fontweight="bold", fontsize=11)
+    label(ax, 16.0, -1.6, "read right to left", t["ink2"])
+    label(ax, -5.3, -3.2, f"both rows: chr1  {start}  {end}", t["ink2"])
+    return fig
+
+
+def region_parse(theme):
+    """How a name full of colons is split: only the part after the last colon can be a region."""
+    t, fig, ax = canvas(theme, 7.6, 2.15, (-0.2, 40.5), (-3.55, 1.65))
+    for row, (suffix, note) in enumerate(((":3-6", "a number, a dash:\na region"), ("", "no dash:\nall of it is the name"))):
+        y = 0.4 - row * 2.6
+        word = ENSEMBL + suffix
+        last = word.rindex(":")
+        for i, letter in enumerate(word):
+            region = bool(suffix) and i > last
+            cell(ax, i, y, letter, t, fill=t["orange"] if region else t["cell"] if i != last or not suffix else t["bg"], ink=ON_ORANGE if region else t["ink"], height=1.05)
+        bracket(ax, last + 0.05, last + 0.95, y - 0.95, t["muted"], drop=-0.16)
+        label(ax, last + 0.5, y - 1.4, "the last colon", t["ink2"], ha="center", fontsize=9)
+        label(ax, 31.2, y, note, t["ink2"], linespacing=1.2)
+    return fig
+
+
+def error_line(theme):
+    """The parts of one error line, broken into rows to fit."""
+    t, fig, ax = canvas(theme, 7.6, 3.75, (-0.5, 66.5), (-10.9, 1.1))
+    notes = {"[request.bed.invalid_interval]": "the code: what a script should test", "get:": "the command", '"rows.bed":2 column=6': "file, line, and column",
+             "offset=14": "byte, from 0", "request=2:": "which request", "BED end must be greater than start.": "the message, for people",
+             "start=9 end=5 coordinate_system=zero_based_half_open": "the facts behind it"}
+    for r, row in enumerate(ERROR):
+        y = -r * 3.1
+        for piece in row:
+            x = " ".join(row).index(piece)
+            hot = piece.startswith("[")
+            # 10.4 points makes one monospaced character one unit wide on this canvas.
+            ax.text(x, y, piece, color=t["orange_text"] if hot else t["ink"], fontfamily=MONO, fontsize=10.4, fontweight="bold" if hot else "normal", va="center")
+            if piece in notes:
+                bracket(ax, x + 0.1, x + len(piece) - 0.1, y - 0.95, t["orange"] if hot else t["muted"], drop=-0.22, width=1.9 if hot else 1.1)
+                label(ax, x, y - 1.65, notes[piece], t["orange_text"] if hot else t["ink2"], fontsize=9)
+    return fig
+
+
 FIGURES = (("fasta-record", fasta_record), ("byte-offset", byte_offset), ("side-table", side_table), ("coordinates", coordinates), ("orientations", orientations),
-           ("messy-file", messy_file), ("repair", repair), ("nx", nx))
+           ("messy-file", messy_file), ("repair", repair), ("nx", nx), ("letters", letters),
+           ("strand", strand), ("region-parse", region_parse), ("error-line", error_line))
 
 
 def main():

@@ -115,16 +115,14 @@ Complete z-fasta, noodles, and rust-bio reports, with SeqKit `stats -a` as a par
 
 ### Speed and memory together
 
-The command tables are useful when I need one concrete number. The ranking ribbons provide the complementary overview: complete lanes are ranked independently for wall time and peak RSS, then connected so that a fast but memory-heavy result, or a memory-efficient but slower result, remains visible instead of being flattened into one score. Partial and reference lanes are shown for context but are not included in the complete ranking.
+Three jobs, with every tool that does all of the work. The bars are time, and the numbers on the right are peak memory. Tools that report only part of the statistics are left out here and shown in the [other summary figures](bench/README.md#high-level-benchmark-summary-figures).
 
 <p align="center">
-  <a href="bench/README.md#high-level-benchmark-summary-figures">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="bench/summary/03-ranking-ribbons-dark.svg">
-      <source media="(prefers-color-scheme: light)" srcset="bench/summary/03-ranking-ribbons-light.svg">
-      <img src="bench/summary/03-ranking-ribbons-light.svg" alt="Wall-time and peak-RSS ranking ribbons for complete index, positional extraction, and statistics lanes, with partial and reference work shown separately" width="100%">
-    </picture>
-  </a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="bench/summary/04-headline-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="bench/summary/04-headline-light.svg">
+    <img src="bench/summary/04-headline-light.svg" alt="Bars of time for three jobs. Indexing a human genome takes z-fasta 0.30 seconds and the next tool 1.0. Getting 1,000 bases from a transcriptome takes 2.4 milliseconds against 87.5. Full statistics of a human genome take 0.42 seconds against 7.0. z-fasta uses 4 MB in each." width="820">
+  </picture>
 </p>
 <p align="center"><sub>Rank 1 is the best complete lane for each metric. Labels retain the absolute measurement and the multiple over the best complete result.</sub></p>
 
