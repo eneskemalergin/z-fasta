@@ -18,6 +18,13 @@ report_python() {
     fi
 }
 
+# Reports need more than the standard library, and a system upgrade can leave the venv without it.
+check_report_python() {
+    "$1" -c 'import matplotlib, pandas, tabulate' 2> /dev/null && return
+    echo "error: $1 cannot import matplotlib, pandas, and tabulate; run tools/install.sh" >&2
+    return 1
+}
+
 ensure_real_data() {
     declare -gA REAL_DATASETS=()
     [[ -f "$DATA_DIR/REAL_Genome.fa" ]] && REAL_DATASETS["Genome"]="$DATA_DIR/REAL_Genome.fa"

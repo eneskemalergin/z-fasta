@@ -915,6 +915,7 @@ run_report() {
         echo "================================================================"
     else
         local py; py="$(report_python)"
+        check_report_python "$py" || return 1
         local args=()
         $ALLOW_INCOMPLETE && args+=(--allow-incomplete)
         echo ""

@@ -2621,6 +2621,7 @@ run_perf() {
 
 run_report() {
     local py; py="$(report_python)"
+    check_report_python "$py" || return 1
     echo ""
     echo "================================================================"
     echo "  Generating REPORT.md"

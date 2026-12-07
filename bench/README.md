@@ -277,9 +277,9 @@ These views therefore use the same selected index, GET, and stats runs but organ
 
 The selected v0.4.1 runs are index `20261122_081415`, GET `20261122_084205`, and stats `20261122_084711`. Summary RSS uses decimal MB (1,000,000 bytes); the individual reports use MiB (1,048,576 bytes). GET summaries select a single 1 kbp positional request. The seekable BED and names changes in [#14](https://github.com/eneskemalergin/z-fasta/issues/14) affect batch lookup; their measurements are in the [GET report](get/REPORT.md#performance-bed-batch).
 
-GitHub selects the dark or light SVG to match the reader's color scheme.
+GitHub selects the dark or light PNG to match the reader's color scheme.
 
-Regenerate the eight SVGs from the selected raw runs configured in `summary/src/representation_common.py` with the existing local Python environment:
+Regenerate the eight PNGs from the selected raw runs configured in `summary/src/representation_common.py` with the local Python environment that `tools/install.sh` makes. Each script also writes an SVG of the same figure, which git ignores:
 
 ```bash
 tools/venv/bin/python bench/summary/src/render_01_absolute_matrix.py
@@ -293,9 +293,9 @@ tools/venv/bin/python bench/summary/src/render_04_headline.py
 Three of the nine cells below, with every tool that does all of the work: indexing the human genome, one 1 kbp region from the transcriptome, and full statistics of the human genome. It uses one linear scale per job and leaves out the partial and reference lanes, so it is the one to read first and not the one to argue from.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="summary/04-headline-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="summary/04-headline-light.svg">
-  <img src="summary/04-headline-light.svg" alt="Time as bars and peak memory as numbers for three jobs, for every tool that does all of the work" width="820">
+  <source media="(prefers-color-scheme: dark)" srcset="summary/04-headline-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="summary/04-headline-light.png">
+  <img src="summary/04-headline-light.png" alt="Time as bars and peak memory as numbers for three jobs, for every tool that does all of the work" width="820">
 </picture>
 
 ### Absolute measurements
@@ -305,9 +305,9 @@ I use this view when I want to know the practical cost of a command. It shows th
 This is the important counterweight to the ratio view: a large relative difference can still describe two very small absolute times, while similar runtimes can hide a large memory difference.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="summary/01-absolute-matrix-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="summary/01-absolute-matrix-light.svg">
-  <img src="summary/01-absolute-matrix-light.svg" alt="Absolute wall time and peak RSS for index, positional extraction, and statistics across human genome, transcriptome, and proteome FASTA datasets" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="summary/01-absolute-matrix-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="summary/01-absolute-matrix-light.png">
+  <img src="summary/01-absolute-matrix-light.png" alt="Absolute wall time and peak RSS for index, positional extraction, and statistics across human genome, transcriptome, and proteome FASTA datasets" width="100%">
 </picture>
 
 ### z-fasta reference ratios
@@ -317,9 +317,9 @@ This view asks how far each measured lane sits from the relevant z-fasta path fo
 Normalization makes the size of a difference easy to scan across workloads with very different absolute scales. It does not replace the absolute plot, and it does not turn partial stats or scan-based reference lanes into equivalent work; those lanes remain open and dashed.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="summary/02-zfasta-reference-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="summary/02-zfasta-reference-light.svg">
-  <img src="summary/02-zfasta-reference-light.svg" alt="Peer-to-z-fasta wall-time and peak-RSS ratios for index, positional extraction, and statistics" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="summary/02-zfasta-reference-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="summary/02-zfasta-reference-light.png">
+  <img src="summary/02-zfasta-reference-light.png" alt="Peer-to-z-fasta wall-time and peak-RSS ratios for index, positional extraction, and statistics" width="100%">
 </picture>
 
 ### Ranking ribbons
@@ -329,16 +329,7 @@ The ribbons show whether a tool's position changes between speed and memory. Com
 I find this useful when a tool is fast but memory-heavy, or memory-flat but slower, because that tradeoff is visible as a crossing ribbon instead of being flattened into one score. Partial and reference lanes are displayed for context but remain outside the complete ranking.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="summary/03-ranking-ribbons-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="summary/03-ranking-ribbons-light.svg">
-  <img src="summary/03-ranking-ribbons-light.svg" alt="Wall-time and peak-RSS ranking ribbons for complete benchmark lanes, with partial and reference lanes shown separately" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="summary/03-ranking-ribbons-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="summary/03-ranking-ribbons-light.png">
+  <img src="summary/03-ranking-ribbons-light.png" alt="Wall-time and peak-RSS ranking ribbons for complete benchmark lanes, with partial and reference lanes shown separately" width="100%">
 </picture>
-
-All six light and dark SVGs are generated from the benchmark results and version coordinates in this repository. Regenerate the editable outputs from the repository root:
-
-```bash
-python3 bench/summary/src/render_01_absolute_matrix.py
-python3 bench/summary/src/render_02_zfasta_reference.py
-python3 bench/summary/src/render_03_ranking_ribbons.py
-python3 bench/summary/src/render_04_headline.py
-```

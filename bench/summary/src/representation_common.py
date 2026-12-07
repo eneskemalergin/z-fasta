@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +22,7 @@ from matplotlib import colors as mcolors
 from matplotlib.lines import Line2D
 import numpy as np
 import pandas as pd
+from PIL import Image
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -143,13 +144,24 @@ class Provenance:
     benchmark_date: str
 
 
-def provenance() -> Provenance:
-    zon = (ROOT / "build.zig.zon").read_text()
-    version_match = re.search(r'\.version\s*=\s*"([^"]+)"', zon)
-    zig_match = re.search(r'\.minimum_zig_version\s*=\s*"([^"]+)"', zon)
-    if version_match is None or zig_match is None:
-        raise ValueError("build.zig.zon is missing version metadata")
+def run_manifests() -> list[dict]:
+    """The manifest each selected run wrote. Labels come from here, never from the checkout."""
+    return [load_json(section.parent / f"run_{section.name[-15:]}.json") for section in (INDEX, GET, STATS)]
 
+
+def agreed(what: str, values) -> str:
+    found = {value for value in values if value is not None}
+    if len(found) != 1:
+        raise ValueError(f"selected benchmark runs do not share one {what}: {sorted(found)}")
+    return found.pop()
+
+
+def version_number(text: str) -> str:
+    return re.search(r"\d+(?:\.\d+)+(?:-r\d+)?", text).group()
+
+
+def provenance() -> Provenance:
+    runs = run_manifests()
     manifests = [
         load_json(INDEX / "Genome.json"),
         load_json(GET / "Genome_1kbp_mid.json"),
@@ -163,9 +175,6 @@ def provenance() -> Provenance:
         for field in config_fields
     ):
         raise ValueError("selected benchmark runs do not share one sampling configuration")
-    zebrac_versions = {manifest["zebrac_version"] for manifest in manifests}
-    if len(zebrac_versions) != 1:
-        raise ValueError("selected benchmark runs do not share one zebrac version")
 
     config = configs[0]
     run_ids = {
@@ -173,48 +182,28 @@ def provenance() -> Provenance:
         "get": GET.name.removeprefix("perf_pos_"),
         "stats": STATS.name.removeprefix("perf_full_"),
     }
-    run_dates = {
-        datetime.strptime(run_id[:8], "%Y%m%d").strftime("%Y-%m-%d")
-        for run_id in run_ids.values()
-    }
-    if len(run_dates) != 1:
-        raise ValueError("selected benchmark runs do not share one benchmark date")
+    run_dates = [datetime.strptime(run_id[:8], "%Y%m%d").strftime("%Y-%m-%d") for run_id in run_ids.values()]
     return Provenance(
-        zfasta_version=version_match.group(1),
-        zig_version=zig_match.group(1),
-        zebrac_version=zebrac_versions.pop(),
+        zfasta_version=agreed("z-fasta version", (version_number(run["z_fasta"]) for run in runs)),
+        zig_version=agreed("Zig version", (run["z_fasta_build"]["declared_build"]["zig_version"] for run in runs)),
+        zebrac_version=agreed("zebrac version", (manifest["zebrac_version"] for manifest in manifests)),
         samples=config["max_samples"],
         warmups=config["warmup"],
         duration_ms=config["duration_ms"],
         index_run=run_ids["index"],
         get_run=run_ids["get"],
         stats_run=run_ids["stats"],
-        benchmark_date=run_dates.pop(),
+        benchmark_date=agreed("benchmark date", run_dates),
     )
 
 
 def tool_versions(zfasta_version: str) -> dict[str, str]:
-    source = (ROOT / "tools/versions.sh").read_text()
-    assignments = dict(re.findall(r'^([A-Z0-9_]+)="([^"]+)"$', source, re.MULTILINE))
-    required = {
-        "NOODLES_VERSION", "RUSTBIO_VERSION", "SAMTOOLS_VERSION",
-        "SEQKIT_VERSION", "SEQTK_DISPLAY_VERSION", "FASTAHACK_VERSION",
-        "PYFAIDX_VERSION",
-    }
-    missing = required - assignments.keys()
-    if missing:
-        raise ValueError(f"tools/versions.sh is missing: {', '.join(sorted(missing))}")
-    return {
-        "z-fasta .zfi": zfasta_version,
-        "z-fasta .fai": zfasta_version,
-        "noodles": assignments["NOODLES_VERSION"],
-        "rust-bio": assignments["RUSTBIO_VERSION"],
-        "samtools": assignments["SAMTOOLS_VERSION"],
-        "seqkit": assignments["SEQKIT_VERSION"],
-        "seqtk": assignments["SEQTK_DISPLAY_VERSION"],
-        "fastahack": assignments["FASTAHACK_VERSION"],
-        "pyfaidx": assignments["PYFAIDX_VERSION"],
-    }
+    runs = run_manifests()
+    peers = {"noodles": "noodles", "rust-bio": "rustbio", "samtools": "samtools", "seqkit": "seqkit",
+             "seqtk": "seqtk", "fastahack": "fastahack", "pyfaidx": "pyfaidx"}
+    versions = {name: agreed(f"{name} version", (version_number(run["tools"][key]) for run in runs if key in run["tools"]))
+                for name, key in peers.items()}
+    return {"z-fasta .zfi": zfasta_version, "z-fasta .fai": zfasta_version, **versions}
 
 
 def configure(name: str) -> Theme:
@@ -418,59 +407,24 @@ def format_multiple(value: float) -> str:
     return f"{value:.1f}×" if value < 10 else f"{value:.0f}×"
 
 
-def save(
-    fig: plt.Figure,
-    stem: str,
-    embedded_svg: Path | None = None,
-    embedded_box: tuple[float, float, float, float] | None = None,
-    render_png: bool = True,
-) -> None:
+def save(fig: plt.Figure, stem: str, dpi: int = 150) -> None:
+    """Write STEM.png, which the pages show, and STEM.svg, which stays local for a close look."""
     OUT.mkdir(parents=True, exist_ok=True)
-    svg_path = OUT / f"{stem}.svg"
-    png_path = OUT / f"{stem}.png"
-    fig.savefig(svg_path, metadata={"Creator": stem, "Date": None})
-    if embedded_svg is None and render_png:
-        fig.savefig(png_path, dpi=150)
-    elif embedded_svg is not None:
-        if embedded_box is None:
-            raise ValueError("embedded_box is required with embedded_svg")
-        x, y, width, height = embedded_box
-        icon_source = embedded_svg.read_text()
-        icon_source = re.sub(
-            r'font-family="ui-monospace[^"]*"',
-            'font-family="Liberation Mono"',
-            icon_source,
-        )
-        if render_png:
-            import cairosvg
-            icon_source = cairosvg.svg2svg(bytestring=icon_source.encode("utf-8"))
-        source = ET.fromstring(icon_source)
-        for element in source.iter():
-            if "id" in element.attrib:
-                element.attrib["id"] = f"zfasta-logo-{element.attrib['id']}"
-            for attribute, value in tuple(element.attrib.items()):
-                if attribute.endswith("href") and value.startswith("#"):
-                    element.attrib[attribute] = f"#zfasta-logo-{value[1:]}"
-        vector = "".join(ET.tostring(child, encoding="unicode") for child in source)
-        image = (
-            f'<svg id="zfasta-logo" x="{x:g}" y="{y:g}" '
-            f'width="{width:g}" height="{height:g}" viewBox="0 0 160 122" '
-            f'preserveAspectRatio="xMidYMid meet">{vector}</svg>\n'
-        )
-        document = svg_path.read_text()
-        svg_path.write_text(document.replace("</svg>", image + "</svg>"))
-        if render_png:
-            cairosvg.svg2png(
-                url=str(svg_path), write_to=str(png_path),
-                output_width=int(fig.get_figwidth() * 150),
-                output_height=int(fig.get_figheight() * 150),
-            )
-    document = svg_path.read_text()
-    svg_path.write_text("\n".join(line.rstrip() for line in document.splitlines()) + "\n")
+    fig.savefig(OUT / f"{stem}.svg", metadata={"Creator": stem, "Date": None})
+    buffer = io.BytesIO()
+    fig.savefig(buffer, format="png", dpi=dpi)
     plt.close(fig)
+    image = Image.open(buffer).convert("RGB").quantize(256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    image.save(OUT / f"{stem}.png", format="png", optimize=True)
 
 
 def draw_header(fig: plt.Figure, theme: Theme, meta: Provenance) -> None:
+    # The logo's box in points from the top left corner.
+    x, y, width, height = 51.84, 16.5, 88, 67.1
+    page_width, page_height = fig.get_size_inches() * 72
+    logo = fig.add_axes((x / page_width, 1 - (y + height) / page_height, width / page_width, height / page_height))
+    logo.imshow(Image.open(ROOT / "assets/icon.png"), interpolation="lanczos")
+    logo.axis("off")
     fig.text(
         0.145, 0.956, "Speed and memory across real FASTA shapes",
         ha="left", va="top", fontsize=22, fontweight="bold", color=theme.ink,
@@ -543,18 +497,9 @@ def draw_row_labels(labels: plt.Axes, y_map: dict[tuple[str, str], float], theme
             )
 
 
-
 def main(render, stem: str) -> None:
     data = extract()
     run_meta = provenance()
     peer_versions = tool_versions(run_meta.zfasta_version)
-    icon = ROOT / "assets/icon.svg"
     for theme_name in ("light", "dark"):
-        active_theme = configure(theme_name)
-        save(
-            render(data, active_theme, run_meta, peer_versions),
-            f"{stem}-{theme_name}",
-            embedded_svg=icon,
-            embedded_box=(51.84, 16.5, 88, 67.1),
-            render_png=False,
-        )
+        save(render(data, configure(theme_name), run_meta, peer_versions), f"{stem}-{theme_name}")

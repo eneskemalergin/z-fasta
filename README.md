@@ -34,9 +34,9 @@ z-fasta accepts uncompressed FASTA and writes FASTA or reports. It does not hand
 <p align="center">
   <a href="bench/README.md#high-level-benchmark-summary-figures">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="bench/summary/02-zfasta-reference-dark.svg">
-      <source media="(prefers-color-scheme: light)" srcset="bench/summary/02-zfasta-reference-light.svg">
-      <img src="bench/summary/02-zfasta-reference-light.svg" alt="Peer-to-z-fasta wall-time and peak-RSS ratios across indexing, positional extraction, and statistics on human genome, transcriptome, and proteome datasets" width="100%">
+      <source media="(prefers-color-scheme: dark)" srcset="bench/summary/02-zfasta-reference-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="bench/summary/02-zfasta-reference-light.png">
+      <img src="bench/summary/02-zfasta-reference-light.png" alt="Peer-to-z-fasta wall-time and peak-RSS ratios across indexing, positional extraction, and statistics on human genome, transcriptome, and proteome datasets" width="100%">
     </picture>
   </a>
 </p>
@@ -119,9 +119,9 @@ Three jobs, with every tool that does all of the work. The bars are time, and th
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="bench/summary/04-headline-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="bench/summary/04-headline-light.svg">
-    <img src="bench/summary/04-headline-light.svg" alt="Bars of time for three jobs. Indexing a human genome takes z-fasta 0.30 seconds and the next tool 1.0. Getting 1,000 bases from a transcriptome takes 2.4 milliseconds against 87.5. Full statistics of a human genome take 0.42 seconds against 7.0. z-fasta uses 4 MB in each." width="820">
+    <source media="(prefers-color-scheme: dark)" srcset="bench/summary/04-headline-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="bench/summary/04-headline-light.png">
+    <img src="bench/summary/04-headline-light.png" alt="Bars of time for three jobs. Indexing a human genome takes z-fasta 0.30 seconds and the next tool 1.0. Getting 1,000 bases from a transcriptome takes 2.4 milliseconds against 87.5. Full statistics of a human genome take 0.42 seconds against 7.0. z-fasta uses 4 MB in each." width="820">
   </picture>
 </p>
 <p align="center"><sub>Rank 1 is the best complete lane for each metric. Labels retain the absolute measurement and the multiple over the best complete result.</sub></p>

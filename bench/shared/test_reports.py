@@ -276,6 +276,20 @@ class ReportReaderTests(unittest.TestCase):
                 self.assertIn('"checkout_revision": "first"', text)
         self.assertEqual(self.index.md_build_identity({"z_fasta": "0.3.4"}), "")
 
+    def test_summary_labels_need_runs_that_agree(self):
+        spec = importlib.util.spec_from_file_location("summary", ROOT / "bench/summary/src/representation_common.py")
+        summary = importlib.util.module_from_spec(spec)
+        sys.modules["summary"] = summary
+        self.addCleanup(sys.modules.pop, "summary")
+        spec.loader.exec_module(summary)
+        for recorded, shown in (("z-fasta 0.4.1", "0.4.1"), ("seqtk 1.5-r133", "1.5-r133"), ("seqkit v2.14.0", "2.14.0"),
+                                ("noodles-fasta 0.69.0 (wrapper)", "0.69.0"), ("0.9.2.3", "0.9.2.3")):
+            self.assertEqual(summary.version_number(recorded), shown)
+        self.assertEqual(summary.agreed("version", ["0.4.1", None, "0.4.1"]), "0.4.1")
+        for values in (["0.4.1", "0.4.2"], [None], []):
+            with self.assertRaisesRegex(ValueError, "do not share one version"):
+                summary.agreed("version", values)
+
     def test_build_facts_show_no_absolute_executable_path(self):
         for path, shown in ((ROOT / "zig-out/bin/z-fasta", "zig-out/bin/z-fasta"), (Path("/elsewhere/bin/z-fasta"), "z-fasta")):
             with self.subTest(path=path):

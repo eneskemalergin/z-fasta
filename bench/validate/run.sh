@@ -510,6 +510,7 @@ run_perf() {
 }
 
 run_report() {
+    check_report_python "$PYTHON" || return 1
     echo ""
     echo "================================================================"
     echo "  Generating REPORT.md"

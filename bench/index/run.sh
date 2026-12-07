@@ -786,6 +786,7 @@ run_messy_zebrac() {
 run_report() {
     local py
     py="$(report_python)"
+    check_report_python "$py" || return 1
     local args=("$RESULTS_DIR")
     [[ -n "$RUN_MANIFEST" ]] && args+=(--manifest "$RUN_MANIFEST")
     echo ""
@@ -807,7 +808,7 @@ if $DO_TESTS; then
     run_tests || exit 1
 fi
 $DO_BENCHMARKS && run_benchmarks
-$DO_MESSY && run_messy_zebrac
+$DO_BENCHMARKS && $DO_MESSY && run_messy_zebrac
 if $DO_BENCHMARKS; then
     export_manifest_tool_versions
     write_run_manifest "$RUN_MANIFEST" "$TIMESTAMP" "$(basename "$METADATA_JSONL")"

@@ -1,3 +1,7 @@
+//! The report behind the adapters' `stats`: the library reads the records, this file counts them.
+//! Prints z-fasta's fields as `name<TAB>value` lines, with the same formulas.
+
+use std::collections::HashSet;
 use std::io::{self, Write};
 
 const IUPAC: &[u8] = b"ACGTURYSWKMBDHVN";
@@ -81,7 +85,36 @@ fn count_percent<W: Write>(out: &mut W, key: &str, count: u64, total: u64) -> io
     out.write_all(b"\n")
 }
 
-pub fn write_report<W: Write>(
+/// What a pass over the records leaves behind; a repeated name counts once, as in a `.fai`.
+#[derive(Default)]
+pub struct Tally {
+    seen: HashSet<String>,
+    names: Vec<String>,
+    lengths: Vec<u64>,
+    counts: Vec<u64>,
+}
+
+impl Tally {
+    pub fn add(&mut self, name: &str, sequence: &[u8]) {
+        if sequence.is_empty() || !self.seen.insert(name.to_string()) {
+            return;
+        }
+        self.counts.resize(256, 0);
+        self.names.push(name.to_string());
+        self.lengths.push(sequence.len() as u64);
+        for byte in sequence {
+            self.counts[*byte as usize] += 1;
+        }
+    }
+
+    pub fn report(self) -> io::Result<()> {
+        let counts: [u64; 256] = self.counts.try_into().unwrap_or([0; 256]);
+        let lowercase = counts[b'a' as usize..=b'z' as usize].iter().sum();
+        write_report(io::stdout().lock(), &self.names, &self.lengths, &counts, lowercase)
+    }
+}
+
+fn write_report<W: Write>(
     mut out: W,
     names: &[String],
     lengths: &[u64],

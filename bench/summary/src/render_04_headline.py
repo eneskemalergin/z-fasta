@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Three jobs, every tool that does all of the work, time as bars and peak memory as numbers."""
 
-from representation_common import configure, extract, save
+from representation_common import configure, extract, provenance, save
 
 import matplotlib.pyplot as plt
 
@@ -19,15 +19,15 @@ def duration(seconds, longest):
     return f"{value:.0f} {unit}" if value >= 100 else f"{value:.1f} {unit}" if value >= 1 else f"{value:.2f} {unit}"
 
 
-def render(frame, theme):
+def render(frame, theme, meta):
     panels = []
     for task, dataset, title, detail in PANELS:
         lanes = frame[(frame["task"] == task) & (frame["dataset"] == dataset) & (frame["comparison"] == "complete")]
         panels.append((title, detail, lanes.sort_values("wall")))
     heights = [len(lanes) for _, _, lanes in panels]
     fig, axes = plt.subplots(
-        len(panels), 1, figsize=(8.2, sum(heights) * ROW + 1.75),
-        gridspec_kw=dict(height_ratios=heights, hspace=0.55, left=0.13, right=0.98, top=0.9, bottom=0.015),
+        len(panels), 1, figsize=(8.2, sum(heights) * ROW + 1.95),
+        gridspec_kw=dict(height_ratios=heights, hspace=0.55, left=0.13, right=0.98, top=0.905, bottom=0.06),
     )
     for ax, (title, detail, lanes) in zip(axes, panels):
         longest, best = lanes["wall"].max(), lanes["wall"].min()
@@ -48,10 +48,11 @@ def render(frame, theme):
         ax.text(0.845, 1.0 + 0.13 / (len(lanes) * ROW), detail, transform=ax.transAxes, ha="right", va="bottom", fontsize=9, color=theme.muted)
     for x, align, text in ((0.13, "left", "time, shorter is better"), (0.13 + 0.85 * 0.845, "right", "against the best"), (0.98, "right", "peak memory")):
         fig.text(x, 0.988, text, ha=align, va="top", fontsize=9, color=theme.muted)
+    fig.text(0.98, 0.012, f"z-fasta {meta.zfasta_version}, measured {meta.benchmark_date} with files in the disk cache", ha="right", va="bottom", fontsize=8.5, color=theme.muted)
     return fig
 
 
 if __name__ == "__main__":
-    data = extract()
+    data, meta = extract(), provenance()
     for name in ("light", "dark"):
-        save(render(data, configure(name)), f"04-headline-{name}", render_png=False)
+        save(render(data, configure(name), meta), f"04-headline-{name}", dpi=200)
