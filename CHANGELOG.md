@@ -14,6 +14,7 @@ All notable changes to z-fasta will be documented in this file.
 - **rust-bio** is no longer listed as an indexer, since it has none: that lane timed code of this repository. Its `get` lane read the index twice, and no longer does.
 - **`tools/install.sh`** installs each benchmark tool on its own, the zebrac runner included, checks every download against a SHA-256, and can verify what is installed (`--check`). The runner's binary is no longer in the repository.
 - **Memory figures** in the wiki are measured: `validate` keeps about 18 bytes per name, not 8 to 16.
+- **Files with many short records** validate faster: on 1 million records of 100 bases, `validate` takes about 30% less time. Records whose header and last line are together as long as one full line no longer cost `validate` and `index` three times as much as others.
 
 ### Fixed
 
