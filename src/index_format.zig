@@ -200,14 +200,7 @@ pub const NameTable = struct {
             const blocks: [*]align(4) volatile @Vector(16, u32) = @ptrCast(slots.ptr);
             for (0..slots.len / 16) |i| blocks[i] = @splat(0);
             @memset(slots[slots.len / 16 * 16 ..], 0);
-            errdefer allocator.free(slots);
-            var next: ?[]u32 = null;
-            if (slots.len < std.math.maxInt(u32)) {
-                const links = try allocator.alloc(u32, slots.len);
-                @memset(links, 0);
-                next = links;
-            }
-            return .{ .slots = slots, .ordinal_bits = ordinalBits(record_count), .allocator = allocator, .next = next };
+            return .{ .slots = slots, .ordinal_bits = ordinalBits(record_count), .allocator = allocator };
         }
 
         pub fn deinit(self: *Builder, allocator: std.mem.Allocator) void {
@@ -245,6 +238,7 @@ pub const NameTable = struct {
         }
 
         const DIRECT_WINDOWS = 4;
+        const LINKED_WALK_SLOTS = 1024;
 
         fn place(self: *Builder, name_hash: u64) void {
             std.debug.assert(self.count + 1 < self.slots.len);
@@ -252,7 +246,8 @@ pub const NameTable = struct {
             const entry: u32 = @intCast(fingerprint(name_hash, self.ordinal_bits) << self.ordinal_bits | self.count);
             var slot: usize = @intCast(home(name_hash, self.slots.len));
             var windows: usize = 0;
-            while (slot + 16 <= self.slots.len and windows < DIRECT_WINDOWS) : (slot += 16) {
+            const direct_windows: usize = if (self.next == null) LINKED_WALK_SLOTS / 16 else DIRECT_WINDOWS;
+            while (slot + 16 <= self.slots.len and windows < direct_windows) : (slot += 16) {
                 const window: @Vector(16, u32) = self.slots[slot..][0..16].*;
                 const empty: u16 = @bitCast(window == @as(@Vector(16, u32), @splat(0)));
                 if (empty != 0) {
@@ -262,7 +257,7 @@ pub const NameTable = struct {
                 windows += 1;
             }
             if (slot == self.slots.len) slot = 0;
-            self.slots[self.firstEmpty(slot)] = entry;
+            self.slots[self.firstEmpty(slot, windows * 16)] = entry;
         }
 
         fn after(self: *const Builder, slot: usize) usize {
@@ -272,10 +267,19 @@ pub const NameTable = struct {
             return if (slot + 1 == self.slots.len) 0 else slot + 1;
         }
 
-        fn firstEmpty(self: *Builder, start: usize) usize {
+        fn links(self: *Builder) ?[]u32 {
+            if (self.slots.len >= std.math.maxInt(u32)) return null;
+            const next = self.allocator.alloc(u32, self.slots.len) catch return null;
+            @memset(next, 0);
+            return next;
+        }
+
+        fn firstEmpty(self: *Builder, start: usize, already_walked: usize) usize {
             @branchHint(.unlikely);
             var slot = start;
-            while (self.slots[slot] != 0) slot = self.after(slot);
+            var walked: usize = 0;
+            while (self.slots[slot] != 0) : (walked += 1) slot = self.after(slot);
+            if (already_walked + walked >= LINKED_WALK_SLOTS and self.next == null) self.next = self.links();
             const next = self.next orelse return slot;
             var walk = start;
             while (walk != slot) {
@@ -2282,16 +2286,46 @@ test "[property] - [zfi name table]: placement matches a plain first-empty-slot 
 test "[edge] - [zfi name table]: many records with one name place in near-linear time" {
     const allocator = std.testing.allocator;
     const count = 200_000;
-    var builder = try NameTable.Builder.init(allocator, count);
-    defer builder.deinit(allocator);
-    const started = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
-    for (0..count) |_| builder.insert("a");
-    const slots = builder.finish();
-    const elapsed = started.durationTo(std.Io.Clock.Timestamp.now(std.testing.io, .awake));
-    try std.testing.expect(elapsed.raw.toNanoseconds() < 5 * std.time.ns_per_s);
-    var filled: usize = 0;
-    for (slots) |slot| filled += @intFromBool(slot != 0);
-    try std.testing.expectEqual(@as(usize, count), filled);
+    for ([_]bool{ false, true }) |near_end| {
+        var builder = try NameTable.Builder.init(allocator, count);
+        defer builder.deinit(allocator);
+        const name_hash = for (0..1_000_000) |i| {
+            const candidate = NameTable.hash(std.mem.asBytes(&i));
+            const from_end = builder.slots.len - @as(usize, @intCast(NameTable.home(candidate, builder.slots.len)));
+            if ((from_end < 100) == near_end) break candidate;
+        } else unreachable;
+        const started = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+        for (0..count) |_| builder.insertHash(name_hash);
+        const slots = builder.finish();
+        const elapsed = started.durationTo(std.Io.Clock.Timestamp.now(std.testing.io, .awake));
+        try std.testing.expect(elapsed.raw.toNanoseconds() < 5 * std.time.ns_per_s);
+        var filled: usize = 0;
+        for (slots) |slot| filled += @intFromBool(slot != 0);
+        try std.testing.expectEqual(@as(usize, count), filled);
+    }
+}
+
+test "[edge] - [zfi name table]: only a long walk makes the links, and their absence keeps every slot" {
+    const allocator = std.testing.allocator;
+    var unique = try NameTable.Builder.init(allocator, 20_000);
+    defer unique.deinit(allocator);
+    var name_buf: [16]u8 = undefined;
+    for (0..20_000) |i| unique.insert(try std.fmt.bufPrint(&name_buf, "n{d}", .{i}));
+    try std.testing.expect(unique.next == null);
+
+    const count = 4000;
+    var linked = try NameTable.Builder.init(allocator, count);
+    defer linked.deinit(allocator);
+    var failing = std.testing.FailingAllocator.init(allocator, .{});
+    var unlinked = try NameTable.Builder.init(failing.allocator(), count);
+    defer unlinked.deinit(failing.allocator());
+    failing.fail_index = failing.alloc_index;
+    for (0..count) |_| {
+        linked.insert("a");
+        unlinked.insert("a");
+    }
+    try std.testing.expect(linked.next != null and unlinked.next == null and failing.has_induced_failure);
+    try std.testing.expectEqualSlices(u32, linked.finish(), unlinked.finish());
 }
 
 test "[edge] - [zfi name table]: a probe that fills the table's last window wraps to slot 0" {

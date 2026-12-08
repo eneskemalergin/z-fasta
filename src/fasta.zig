@@ -1354,6 +1354,7 @@ pub fn SourceDedupWith(comptime Diag: type) type {
                 pub const CACHE_FLAG: u64 = @as(u64, 1) << (@bitSizeOf(Offset) - 1);
                 const Key = struct { fingerprint: u32, offset: Offset };
                 const BLOCK_ENTRIES = 4096;
+                const GROW_LOOKAHEAD = 16;
                 const Vec = @Vector(16, u8);
                 allocator: std.mem.Allocator,
                 buckets: []u32 = &.{},
@@ -1407,6 +1408,11 @@ pub fn SourceDedupWith(comptime Diag: type) type {
                     @memset(metadata, 0);
                     const buckets = self.allocator.alloc(u32, capacity) catch return diag.oom(.dedup_table, capacity * @sizeOf(u32));
                     for (0..self.len) |entry_index| {
+                        if (entry_index + GROW_LOOKAHEAD < self.len) {
+                            const ahead = spread(self.keyAt(@intCast(entry_index + GROW_LOOKAHEAD)).fingerprint) & (capacity - 1);
+                            @prefetch(metadata.ptr + ahead, .{ .rw = .write });
+                            @prefetch(buckets.ptr + ahead, .{ .rw = .write });
+                        }
                         const key = self.keyAt(@intCast(entry_index));
                         const position = emptySlot(metadata, key.fingerprint);
                         buckets[position] = @intCast(entry_index + 1);

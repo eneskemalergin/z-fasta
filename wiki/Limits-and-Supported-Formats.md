@@ -42,7 +42,7 @@ Three decisions rest on a sample of the sequence, not on all of it:
 
 ## Memory
 
-Sequence passes through buffers of a fixed size, so the length of a chromosome does not matter: every command handles one record of 30 million bases in under 1 MiB. Memory follows the number of records instead. These peaks were measured on Linux with z-fasta 0.4.2, on files whose records have four bases each, so that names outweigh sequence:
+Sequence passes through buffers of a fixed size, so the length of a chromosome does not matter: every command handles one record of 30 million bases in under 1 MiB. Memory follows the number of records instead. These peaks were measured on Linux, on files whose records have four bases each, so that names outweigh sequence:
 
 | Command                        | 1 million records, 14 MB | 4 million records, 59 MB |
 | ------------------------------ | -----------------------: | -----------------------: |
@@ -52,7 +52,7 @@ Sequence passes through buffers of a fixed size, so the length of a chromosome d
 | `validate`                     |                   19 MiB |                   72 MiB |
 | `validate`, from a pipe        |                   33 MiB |                  133 MiB |
 | `validate --index`             |                   28 MiB |                  110 MiB |
-| `index`                        |                   55 MiB |                   39 MiB |
+| `index`                        |                   50 MiB |                   20 MiB |
 
 - `validate` remembers every name to find repeats, at about 18 bytes each. From a pipe it keeps the names themselves too. `--max-name-memory` sets a cap ([Validation and repair](Validation-and-Repair#memory)).
 - `index` builds the index of a FASTA up to 32 MiB in memory, and works through temporary files above that, which is why the larger file needs less.

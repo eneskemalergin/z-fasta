@@ -15,6 +15,7 @@ All notable changes to z-fasta will be documented in this file.
 - **`tools/install.sh`** installs each benchmark tool on its own, the zebrac runner included, checks every download against a SHA-256, and can verify what is installed (`--check`). The runner's binary is no longer in the repository.
 - **Memory figures** in the wiki are measured: `validate` keeps about 18 bytes per name, not 8 to 16.
 - **Files with many short records** validate faster: on 1 million records of 100 bases, `validate` takes about 30% less time. Records whose header and last line are together as long as one full line no longer cost `validate` and `index` three times as much as others.
+- **`index`** needs about half the memory to write a `.zfi` for a file with many records: 6 MiB instead of 10.6 for 1 million, 39 instead of 77 for 8 million. The files it writes are the same.
 
 ### Fixed
 
