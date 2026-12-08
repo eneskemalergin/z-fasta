@@ -9,16 +9,14 @@ All notable changes to z-fasta will be documented in this file.
 ### Changed
 
 - **Wiki.** The pages are rewritten so that each fact has one home. Examples are the tool's own output on files the pages show, and figures, light and dark, are drawn from the same files by `tools/wiki_figures.py`. A new page, FASTA Records, says what z-fasta takes for a name, a base, and a record.
-- **Headline benchmark chart** in the README: time and peak memory for three jobs, for every tool that does all of the work.
+- **Benchmarks** are rebuilt around what each command is for: a lookup against the number of records in the file, the cost of each further region, a whole chromosome, what each validator notices. Each command has a `README.md` in `bench/` with its tables and figures, light and dark, and [`bench/README.md`](bench/README.md) puts the four side by side. Answers are checked against programs that share no code with z-fasta, and every refusal and every defect against the code it must have. [`bench/HISTORY.md`](bench/HISTORY.md) keeps the measurements of 0.3.5 to 0.4.1.
+- **Benchmark memory** is now the tool's own. The earlier reports gave z-fasta about 3.5 MiB on every file, which was the runner's footprint; a lookup peaks below 1 MiB.
+- **rust-bio** is no longer listed as an indexer, since it has none: that lane timed code of this repository. Its `get` lane read the index twice, and no longer does.
+- **`tools/install.sh`** installs each benchmark tool on its own, the zebrac runner included, checks every download against a SHA-256, and can verify what is installed (`--check`). The runner's binary is no longer in the repository.
 - **Memory figures** in the wiki are measured: `validate` keeps about 18 bytes per name, not 8 to 16.
-
-- **Benchmark summary figures are PNGs.** The SVGs they are drawn with stay local, which takes 15,900 lines out of the repository.
 
 ### Fixed
 
-- **Benchmark summary figures** take every version they print from the recorded runs. They took them from the checkout, so drawing them again after a version bump gave old measurements a new label.
-- **`bench/index/run.sh --skip-benchmarks`** no longer times the messy files, so a report can be made from recorded runs without measuring anything.
-- **`tools/install.sh`** makes the Python environment again when a system upgrade has left it without its packages, and a report that cannot import them says so.
 - **`validate --schema uniprot`** no longer accepts names that start with `db|`, the placeholder in UniProt's format description. Real headers start with `sp|` or `tr|`.
 
 ## [0.4.2] - 2026-12-02

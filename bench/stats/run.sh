@@ -1,961 +1,191 @@
 #!/usr/bin/env bash
-# Stats benchmark: correctness against oracles and peers, then real and scaling performance.
-# Usage: bash bench/stats/run.sh [options]   (ZFASTA, ZEBRAC select the binaries)
-#   --runs N --warmup N --duration MS      sampling (defaults 5, 1, 5000)
-#   --skip-tests --skip-benchmarks --skip-report --skip-messy   (the last skips the messy-file checks)
-#   --skip-full --skip-scale --skip-size --skip-seqs   leave out a benchmark group
-#   --regenerate-fixtures   rebuild the fixtures; --allow-incomplete   draft report
-# STATS_RUN_TIMESTAMP resumes a run. Results go to results/, the report to REPORT.md.
+# Benchmark: statistics of a FASTA file.
+source "$(dirname -- "$0")/../lib/bench.sh"
 
-set -euo pipefail
+job "statistics of a FASTA file"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BENCH_ROOT="$(dirname "$SCRIPT_DIR")"
-PROJECT_ROOT="$(dirname "$BENCH_ROOT")"
-RESULTS_DIR="$SCRIPT_DIR/results"
-SCALING_DIR="$BENCH_ROOT/shared/cache/scaling"
-DATA_DIR="$BENCH_ROOT/shared/data"
+lane z-fasta subject
+lane z-fasta-fai subject "z-fasta with only a \`.fai\` beside the FASTA"
+lane noodles complete "noodles-fasta reads the records; the counting is this repository's, since the library has no such report"
+lane rust-bio complete "rust-bio reads the records; the counting is this repository's, since the library has no such report"
+lane seqkit partial "\`stats -a\`: lengths and GC, no base counts; its GC is a share of all symbols, N included, where the others leave out what is not a known base"
+lane seqtk partial "\`comp\`: a row of base counts for each record, no totals"
 
-source "$BENCH_ROOT/shared/runner_common.sh"
+family full "the statistics of one file"
+command z-fasta "{bin} stats {zfi}"
+command z-fasta-fai "{bin} stats {in}"
+command noodles "{bin} stats {in}"
+command rust-bio "{bin} stats {in}"
+command seqkit "{bin} stats -a -T -j 1 {in}"
+command seqtk "{bin} comp {in}"
+input "$REAL_SOURCES"
+input "$SIZE_SWEEP"
+input records-1k,records-10k,records-100k,records-1m
 
-SIZE_MBS=(1 5 10 25 50 100 250 500)
-SEQ_FIXED_COUNTS=(100000 250000 500000)
+family uneven "a file with uneven lines"
+command z-fasta "{bin} stats {zfi}"
+command noodles "{bin} stats {in}"
+command rust-bio "{bin} stats {in}"
+command seqkit "{bin} stats -a -T -j 1 {in}"
+command seqtk "{bin} comp {in}"
+input uneven
 
-RUNS=5
-WARMUP=1
-ZEBRAC_DURATION_MS="${ZEBRAC_DURATION_MS:-5000}"
-DO_TESTS=true
-DO_BENCHMARKS=true
-DO_FULL=true
-DO_SCALE=true
-DO_SCALE_SIZE=true
-DO_SCALE_SEQS=true
-DO_REPORT=true
-REGENERATE_FIXTURES=false
-ALLOW_INCOMPLETE=false
-
-SKIP_MESSY=false
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        --runs) RUNS="$2"; shift 2 ;;
-        --warmup) WARMUP="$2"; shift 2 ;;
-        --duration) ZEBRAC_DURATION_MS="$2"; shift 2 ;;
-        --skip-tests) DO_TESTS=false; shift ;;
-        --skip-benchmarks) DO_BENCHMARKS=false; shift ;;
-        --skip-full) DO_FULL=false; shift ;;
-        --skip-scale) DO_SCALE=false; shift ;;
-        --skip-size) DO_SCALE_SIZE=false; shift ;;
-        --skip-seqs) DO_SCALE_SEQS=false; shift ;;
-        --skip-messy) SKIP_MESSY=true; shift ;;
-        --skip-report) DO_REPORT=false; shift ;;
-        --regenerate-fixtures) REGENERATE_FIXTURES=true; shift ;;
-        --allow-incomplete) ALLOW_INCOMPLETE=true; shift ;;
-        -h|--help)
-            sed -n '2,/^set -euo pipefail$/{/^#/s/^# \{0,1\}//p}' "$0"
-            exit 0
-            ;;
-        *) echo "Unknown option: $1" >&2; exit 1 ;;
-    esac
-done
-
-stats_add_command() {
-    local section="$1" workload="$2" tool="$3" family="$4"
-    local json_out="$5" script="$6" input_bytes="$7"
-    zebrac_add_command "stats" "$section" "$workload" "$tool" "$family" \
-        "$input_bytes" "" "$json_out" "$(shell_command "$script")"
-}
-
-ensure_scaling_fixtures() {
-    local args=()
-    if $REGENERATE_FIXTURES; then
-        args+=(--force)
-    fi
-    if ! $DO_SCALE_SIZE && ! $DO_SCALE_SEQS; then
-        return 0
-    fi
-    echo "  Ensuring scaling fixtures under $SCALING_DIR ..."
-    if $DO_SCALE_SIZE; then
-        bench_ensure_scaling --mode size "${args[@]}"
-    fi
-    if $DO_SCALE_SEQS; then
-        bench_ensure_scaling --mode fixed "${args[@]}"
-    fi
-}
-
-preload_scaling_indexes() {
-    bench_require_tool z-fasta
-    echo "  Preloading scaling indexes (.zfi + .fai)..."
-    local fa
-    if $DO_SCALE_SIZE; then
-        local mb
-        for mb in "${SIZE_MBS[@]}"; do
-            fa="$SCALING_DIR/size_${mb}mb.fasta"
-            [[ -f "$fa" ]] || continue
-            preload_indexes_for_file "$fa"
-        done
-    fi
-    if $DO_SCALE_SEQS; then
-        local count
-        for count in "${SEQ_FIXED_COUNTS[@]}"; do
-            fa="$SCALING_DIR/seqs_fixed_${count}.fasta"
-            [[ -f "$fa" ]] || continue
-            preload_indexes_for_file "$fa"
-        done
-    fi
-}
-
-export_manifest_tool_versions() {
-    export_manifest_core_versions
-    export_manifest_required_tool_versions seqtk
-    export_manifest_optional_tool_versions seqkit noodles rustbio
-}
-
-stats_verification_identity() {
-    python3 "$BENCH_SHARED_DIR/verification_identity.py" "$PROJECT_ROOT" "$ZFASTA" \
-        "$SAMTOOLS" "$SEQTK" "$SEQKIT" "$NOODLES" "$RUSTBIO" "$PYTHON"
-}
-
-write_run_manifest() {
-    local manifest="$1" timestamp="$2" metadata="$3"
-    BENCH_ZFASTA_BUILD="$(bench_build_identity)" || return 1
-    export BENCH_ZFASTA_BUILD
-    BENCH_CURRENT_VERIFICATION="$(stats_verification_identity)" || return 1
-    export BENCH_CURRENT_VERIFICATION
-    export BENCH_VERIFICATION_MODULE_DIR="$BENCH_SHARED_DIR"
-    python3 - "$manifest" "$timestamp" "$metadata" "$RUNS" "$WARMUP" "$ZEBRAC_DURATION_MS" \
-        "$DO_TESTS" \
-        "${SECTION_FULL:-}" \
-        "${SECTION_SCALE_SIZE:-}" "${SECTION_SCALE_SEQS:-}" <<'PY'
-import json, os, sys
-from pathlib import Path
-sys.path.insert(0, os.environ["BENCH_VERIFICATION_MODULE_DIR"])
-from verification_identity import can_resume
-
-manifest, ts, metadata, runs, warmup, duration = sys.argv[1:7]
-do_verify = sys.argv[7] == "true"
-section_full, section_size, section_seqs = sys.argv[8:11]
-
-sections = {}
-for key, val in (
-    ("perf_full", section_full),
-    ("scale_size", section_size),
-    ("scale_seqs_fixed", section_seqs),
-):
-    if val:
-        sections[key] = val
-
-tools = {}
-for name in ("samtools", "seqkit", "seqtk", "noodles", "rustbio"):
-    val = os.environ.get(f"BENCH_VER_{name.upper()}")
-    if val:
-        tools[name] = val
-
-out = {
-    "schema_version": "stats-run.v1",
-    "timestamp": ts,
-    "runner": "zebrac",
-    "mode": "warm",
-    "zebrac": os.environ.get("BENCH_VER_ZEBRAC", ""),
-    "z_fasta": os.environ.get("BENCH_VER_ZFASTA", ""),
-    "z_fasta_build": json.loads(os.environ["BENCH_ZFASTA_BUILD"]),
-    "runs": int(runs),
-    "warmup": int(warmup),
-    "duration_ms": int(duration),
-    "verify_skipped": not do_verify,
-    "verify_pass": os.environ.get("BENCH_VERIFY_PASS"),
-    "index_preload": True,
-    "skip_full": "perf_full" not in sections,
-    "skip_scale_size": "scale_size" not in sections,
-    "skip_scale_seqs_fixed": "scale_seqs_fixed" not in sections,
-    "metadata": metadata,
-    "tools": tools,
-    "sections": sections,
-}
-
-current_identity = json.loads(os.environ["BENCH_CURRENT_VERIFICATION"])
-verified_identity = json.loads(os.environ.get("BENCH_VERIFY_IDENTITY", "null"))
-out["verification_identity"] = None
-if do_verify and verified_identity == current_identity:
-    out["verification_identity"] = verified_identity
-else:
-    out["verify_skipped"] = True
-    out["verify_pass"] = None
-    manifest_path = Path(manifest)
-    if not do_verify and manifest_path.is_file() and can_resume(current_identity):
-        try:
-            prior = json.loads(manifest_path.read_text())
-        except (OSError, ValueError):
-            prior = {}
-        if not isinstance(prior, dict):
-            prior = {}
-        if (prior.get("verification_identity") == current_identity
-                and prior.get("verify_pass") is not None
-                and not prior.get("verify_skipped", True)):
-            out["verification_identity"] = current_identity
-            out["verify_skipped"] = False
-            out["verify_pass"] = str(prior["verify_pass"])
-
-Path(manifest).write_text(json.dumps(out, indent=2) + "\n")
-PY
-}
-
-run_zebrac_tool() {
-    local section="$1" workload="$2" tool="$3" family="$4"
-    local json_out="$5" script="$6" input_bytes="$7"
-    local t0 t1 elapsed direct_error
-    echo "  >> $section $workload $tool  (runs=$RUNS warmup=$WARMUP)"
-    t0="$(date +%s)"
-    zebrac_clear_commands
-    stats_add_command "$section" "$workload" "$tool" "$family" "$json_out" "$script" "$input_bytes"
-    if ! bench_group "$json_out"; then
-        echo "error: zebrac failed for $section $workload $tool" >&2
-        echo "  command: $script" >&2
-        if direct_error="$(bash -c "$script" 2>&1 >/dev/null)"; then
-            echo "  diagnostic: direct command succeeded after zebrac failure" >&2
-        else
-            echo "  diagnostic: direct command failed" >&2
-            [[ -n "$direct_error" ]] && printf '%s\n' "$direct_error" >&2
+PYTHON="$REPO/tools/venv/bin/python"
+facts_of() { printf '%s/facts/%s\n' "$DATA" "${1#"$BENCH"/}.facts"; } # fasta
+# The indexes, and the counted statistics, which fact reads as the last path.
+case_paths() { printf '%s%s %s.zfi %s\n' "$2" "$([[ ! -f "$2.fai" ]] || echo " $2.fai")" "$(zfi_link "$2")" "$(facts_of "$2")"; } # family fasta
+feature_prepare() {
+    local src fasta facts key
+    for src in $(tr ' ' '\n' <<<"${FAM_INPUTS[*]}" | sort -u); do
+        fasta="$(fasta_of "$src")"
+        facts="$(facts_of "$fasta")" key="$(fileid "$fasta") $(cksum <"$BENCH/lib/facts.py")"
+        if [[ "$(cat "$facts.key" 2>/dev/null)" != "$key" ]]; then
+            mkdir -p -- "$(dirname -- "$facts")"
+            "$PYTHON" -I "$BENCH/lib/facts.py" "$fasta" >"$facts.part"
+            if cmp -s -- "$facts.part" "$facts"; then rm -- "$facts.part"; else mv -- "$facts.part" "$facts"; fi
+            printf '%s\n' "$key" >"$facts.key"
         fi
-        return 1
-    fi
-    t1="$(date +%s)"
-    elapsed=$((t1 - t0))
-    echo "  << $section $workload $tool  ${elapsed}s"
+        printf '%s\n' "$fasta"
+    done | make_zfi
+    make_stats_edges
 }
-
-# A private FAI-only view leaves shared sidecars untouched, including on signals.
-run_zebrac_tool_fai() (
-    local fa="$1" section="$2" workload="$3" tool="$4" family="$5"
-    local json_out="$6" input_bytes="$7"
-    if [[ ! -f "${fa}.fai" ]]; then
-        echo "  warn: missing ${fa}.fai; skip $tool for $workload" >&2
-        return 0
-    fi
-    local view_dir view fa_dir qz qf
-    fa_dir="$(cd -- "$(dirname -- "$fa")" && pwd)" || return 1
-    fa="$fa_dir/${fa##*/}"
-    view_dir="$(mktemp -d "${TMPDIR:-/tmp}/zfasta-stats-fai.XXXXXX")" || return 1
-    trap 'rm -rf -- "$view_dir"' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    view="$view_dir/${fa##*/}"
-    ln -s "$fa" "$view" || return 1
-    ln -s "${fa}.fai" "${view}.fai" || return 1
-    qz="$(quote_arg "$ZFASTA")"
-    qf="$(quote_arg "$view")"
-    run_zebrac_tool "$section" "$workload" "$tool" "$family" "$json_out" \
-        "$qz stats $qf > /dev/null" "$input_bytes"
-)
-
-run_stats_tools() {
-    local section="$1" workload="$2" fa="$3" out_dir="$4"
-    local include_fai="${5:-false}"
-    local include_complete_peers="${6:-true}"
-    local include_partial_references="${7:-false}"
-    local allow_seqtk="${8:-true}"
-
-    local qf qz qk qn qr qt nbytes json
-    qf="$(quote_arg "$fa")"
-    qz="$(quote_arg "$ZFASTA")"
-    qk="$(quote_arg "$SEQKIT")"
-    qn="$(quote_arg "$NOODLES")"
-    qr="$(quote_arg "$RUSTBIO")"
-    qt="$(quote_arg "$SEQTK")"
-    nbytes="$(file_size_bytes "$fa")"
-
-    json="$out_dir/${workload}__z-fasta-zfi.json"
-    run_zebrac_tool "$section" "$workload" z-fasta-zfi z-fasta "$json" \
-        "$qz stats $qf > /dev/null" "$nbytes"
-
-    if [[ "$include_fai" == "true" ]]; then
-        json="$out_dir/${workload}__z-fasta-fai.json"
-        run_zebrac_tool_fai "$fa" "$section" "$workload" z-fasta-fai z-fasta "$json" "$nbytes"
-    fi
-
-    if [[ "$include_complete_peers" == "true" ]] && bench_has_tool noodles; then
-        json="$out_dir/${workload}__noodles.json"
-        run_zebrac_tool "$section" "$workload" noodles noodles "$json" \
-            "$qn stats $qf > /dev/null" "$nbytes"
-    fi
-    if [[ "$include_complete_peers" == "true" ]] && bench_has_tool rustbio; then
-        json="$out_dir/${workload}__rustbio.json"
-        run_zebrac_tool "$section" "$workload" rustbio rustbio "$json" \
-            "$qr stats $qf > /dev/null" "$nbytes"
-    fi
-    if [[ "$include_partial_references" == "true" ]] && bench_has_tool seqkit; then
-        json="$out_dir/${workload}__seqkit.json"
-        run_zebrac_tool "$section" "$workload" seqkit seqkit "$json" \
-            "$qk stats -a -T $qf > /dev/null" "$nbytes"
-    fi
-    if [[ "$include_partial_references" == "true" && "$allow_seqtk" == "true" ]] && bench_has_tool seqtk; then
-        json="$out_dir/${workload}__seqtk.json"
-        run_zebrac_tool "$section" "$workload" seqtk seqtk "$json" \
-            "$qt comp $qf > /dev/null" "$nbytes"
-    fi
-}
-
-
-
-# --- Correctness ---
-
-ORACLE="$SCRIPT_DIR/oracle.py"
-TEST_DATA="$PROJECT_ROOT/tests/data"
-MESSY_DIR="$BENCH_ROOT/shared/cache/messy_fixtures"
-VERIFY_DATA="$SCRIPT_DIR/data/verify"
-LAYOUT_TWINS="$VERIFY_DATA/layout_twins"
-PYTHON="${PYTHON:-$PROJECT_ROOT/tools/venv/bin/python}"
-[[ -x "$PYTHON" ]] || PYTHON="$(command -v python3)"
-
-
-
-FIXTURES=(simple proteome single edge_cases mixed_widths)
-MESSY_FIXTURES=(mixed_widths trailing_whitespace blank_lines mixed_crlf)
-UNIFORM_MESSY=uniform
-# Partial references are checked only on fields they provide.
-# SeqKit counts raw FASTA records, so edge_cases is excluded.
-SEQKIT_FIXTURES=(simple proteome single mixed_widths)
-SEQTK_FIXTURES=(simple single mixed_widths)
-WRAPPER_FIXTURES=(simple proteome single edge_cases mixed_widths)
-LAYOUT_TWIN_VARIANTS=(mixed_widths trailing_whitespace blank_lines mixed_crlf)
-
-PASS=0 FAIL=0
-
-pass() { PASS=$((PASS + 1)); printf "  PASS: %s\n" "$1"; }
-
-fail() {
-    FAIL=$((FAIL + 1)); printf "  FAIL: %s\n" "$1"
-    if [[ -s "${2:-}" ]]; then sed 's/^/    /' "$2"; fi
-}
-
-section_hdr() { echo ""; echo "--- [$1] $2 ---"; }
-
-oracle() { "$PYTHON" "$ORACLE" "$@"; }
-
-check_oracle() {
-    local label="$1"; shift
-    local slug="${label//[^a-zA-Z0-9_]/_}"
-    local err="$TMPDIR/oracle_${slug}.err"
-    if oracle "$@" 2>"$err"; then
-        pass "$label"
-    else
-        fail "$label" "$err"
-    fi
-}
-
-expect_fail() {
-    local label="$1"; shift
-    local err="$TMPDIR/edge_${label//[^a-zA-Z0-9_]/_}.err"
-    local out="$TMPDIR/edge_${label//[^a-zA-Z0-9_]/_}.out"
-    local status=0
-    "$@" >"$out" 2>"$err" || status=$?
-    if [[ $status -eq 1 ]]; then
-        pass "$label"
-    else
-        echo "expected exit 1 (a z-fasta failure), got $status" >>"$err"
-        fail "$label" "$err"
-    fi
-}
-
-expect_fail_code() {
-    local label="$1" code="$2"; shift 2
-    local err="$TMPDIR/edge_${label//[^a-zA-Z0-9_]/_}.err"
-    local out="$TMPDIR/edge_${label//[^a-zA-Z0-9_]/_}.out"
-    local status=0
-    "$@" >"$out" 2>"$err" || status=$?
-    if [[ "$status" != 1 ]]; then
-        echo "expected exit 1, got $status" >>"$err"
-        fail "$label" "$err"
+fact() {
+    local tool="$LANE" facts="${IN##* }"
+    if [[ "$RC" != 0 ]]; then cat >/dev/null; reject_code; return; fi
+    [[ "$tool" != z-fasta* ]] || tool=z-fasta
+    if [[ "$EXPECTED" == reject ]]; then
+        if [[ -f "$facts" ]]; then "$PYTHON" -I "$BENCH/lib/facts.py" --check "$facts" "$tool" | sed '1s/^accept$/right anyway/'; else cat >/dev/null; echo accept; fi
         return
     fi
-    if grep -Fq "error [$code]" "$err"; then
-        pass "$label"
-    else
-        echo "stderr missing code: $code" >>"$err"
-        fail "$label" "$err"
-    fi
-}
-
-ensure_index() {
-    local f="$1"
-    if [[ ! -f "${f}.fai" ]]; then
-        if ! "$SAMTOOLS" faidx "$f" 2>"$TMPDIR/faidx.err"; then
-            echo "samtools faidx failed for ${f}" >>"$TMPDIR/faidx.err"
-            return 1
-        fi
-    fi
-    [[ -f "${f}.zfi" ]] || "$ZFASTA" index "$f" 2>/dev/null
-}
-
-prepare_messy() {
-    cp "$MESSY_DIR/${1}.fasta" "$2"
-    "$ZFASTA" index "$2" >/dev/null 2>&1
-}
-
-run_stats() {
-    local fasta="$1" out="$2" err="$3"
-    if ! "$ZFASTA" stats "$fasta" >"$out" 2>"$err"; then
-        printf 'z-fasta stats failed (see stderr)\n' >>"$err"
-        return 1
-    fi
-}
-
-generate_layout_twins() {
-    mkdir -p "$LAYOUT_TWINS"
-    "$PYTHON" - "$LAYOUT_TWINS" <<'PY'
-from pathlib import Path
-import sys
-
-out = Path(sys.argv[1])
-out.mkdir(parents=True, exist_ok=True)
-
-(out / "uniform.fasta").write_bytes(
-    b">layout_twin uniform wrap\n"
-    b"AAAACCCCGGGG\n"
-    b"ttttAAAANCCC\n"
-    b"G*GGGTTTT\n"
-)
-(out / "mixed_widths.fasta").write_bytes(
-    b">layout_twin mixed widths\n"
-    b"AAAACCCCGGGG\n"
-    b"ttttAA\n"
-    b"AANCCCG*GG\n"
-    b"GTTTT\n"
-)
-(out / "trailing_whitespace.fasta").write_bytes(
-    b">layout_twin trailing ws\n"
-    b"AAAACCCCGGGG    \n"
-    b"ttttAAAANCCC\t\n"
-    b"G*GGGTTTT  \n"
-)
-(out / "blank_lines.fasta").write_bytes(
-    b">layout_twin blank lines\n"
-    b"AAAACCCCGGGG\n"
-    b"\n"
-    b"ttttAAAANCCC\n"
-    b"\n"
-    b"G*GGGTTTT\n"
-)
-(out / "mixed_crlf.fasta").write_bytes(
-    b">layout_twin mixed crlf\r\n"
-    b"AAAACCCCGGGG\r\n"
-    b"ttttAA\n"
-    b"AANCCCG*GGGTTTT\r\n"
-)
-PY
-}
-
-prepare_fixtures() {
-    local name fasta
-    for name in "${FIXTURES[@]}"; do
-        fasta="$TMPDIR/$name.fasta"
-        cp "$TEST_DATA/$name.fasta" "$fasta"
-        [[ -f "$TEST_DATA/$name.fasta.fai" ]] && cp "$TEST_DATA/$name.fasta.fai" "${fasta}.fai"
-        ensure_index "$fasta" || { fail "[oracle] index setup failed for $name" "$TMPDIR/faidx.err"; exit 1; }
-        oracle expected "$fasta" >"$TMPDIR/$name.expected.json"
-    done
-}
-
-verify_formats() {
-    local tag="$1" name="$2" fasta="$3" exp="$4" zfi_only="${5:-}"
-    local err stash label zfi_txt fai_txt
-
-    section_hdr "$tag" "$name"
-
-    zfi_txt="$TMPDIR/$name.zfi.txt"
-    err="$TMPDIR/$name.zfi.err"
-    label="[oracle:$name:zfi] exact report"
-    run_stats "$fasta" "$zfi_txt" "$err" || { fail "$label" "$err"; return; }
-    check_oracle "$label" check zfi "$fasta" "$zfi_txt"
-    if [[ "$zfi_only" == zfi-only ]]; then
+    if [[ "$EXPECTED" == policy ]]; then
+        case "$tool" in
+            seqkit) awk -F'\t' 'NR == 2 { print $4, $5 }' ;;
+            seqtk) awk -F'\t' '{ n++; b += $2 } END { print n + 0, b + 0 }' ;;
+            *) awk '{ sub(/:$/, "", $1); v[$1] = $2 } END { print v["indexed_records"] + 0, v["total_symbols"] + 0 }' ;;
+        esac | awk '{ printf "%d record%s, %d bp\n", $1, ($1 == 1 ? "" : "s"), $2 }'
         return
     fi
-
-    stash="$TMPDIR/$name.zfi"
-    mv "${fasta}.zfi" "$stash"
-    fai_txt="$TMPDIR/$name.fai.txt"
-    err="$TMPDIR/$name.fai.err"
-    label="[oracle:$name:fai] exact report"
-    if ! run_stats "$fasta" "$fai_txt" "$err"; then
-        fail "$label" "$err"
-        mv "$stash" "${fasta}.zfi"
-        return
-    fi
-    check_oracle "$label" check fai "$fasta" "$fai_txt"
-    mv "$stash" "${fasta}.zfi"
-
-    if [[ "$("$PYTHON" -c "import json; print(json.load(open('$exp'))['duplicates'])")" -eq 0 ]]; then
-        check_oracle "[index:cross] $name .zfi == .fai" same "$zfi_txt" "$fai_txt"
-    fi
+    "$PYTHON" -I "$BENCH/lib/facts.py" --check "$facts" "$tool"
 }
 
-verify_parity() {
-    local name="$1" fasta="$2" exp="$3"
-    local stats_txt="$TMPDIR/$name.zfi.txt"
-    local tool bin out err label sk
-    local ran=0
-    local use_wrappers=false
-
-    if [[ ! -f "$stats_txt" ]]; then
-        err="$TMPDIR/$name.parity_setup.err"
-        echo "missing z-fasta stats output for $name (run format verification first)" >"$err"
-        fail "[parity:$name] setup" "$err"
-        return
-    fi
-
-    for sk in "${WRAPPER_FIXTURES[@]}"; do
-        [[ "$sk" == "$name" ]] && use_wrappers=true && break
-    done
-
-    if $use_wrappers; then
-        for pair in "noodles:$NOODLES" "rustbio:$RUSTBIO"; do
-            tool="${pair%%:*}"
-            bin="${pair#*:}"
-            label="[parity:$tool] $name assembly/composition"
-            if [[ ! -x "$bin" ]]; then
-                fail "$label (peer not installed: $bin)"
-                continue
-            fi
-            out="$TMPDIR/$name.$tool.stats"
-            err="$TMPDIR/$name.$tool.err"
-            if ! "$bin" stats "$fasta" >"$out" 2>"$err"; then
-                fail "$label (run)" "$err"
-                continue
-            fi
-            # A wrapper whose output lacks n50 and type is out of date.
-            if ! grep -q $'^n50\t' "$out" || ! grep -q $'^type\t' "$out"; then
-                echo "wrapper output missing n50/type; rebuild tools/${tool}_wrapper (clean-FASTA comparison peer, not messy)" >"$err"
-                fail "$label (stale binary)" "$err"
-                continue
-            fi
-            check_oracle "$label" parity "$fasta" "$tool" "$out"
-            ran=$((ran + 1))
-        done
-    fi
-
-    for sk in "${SEQKIT_FIXTURES[@]}"; do
-        [[ "$sk" == "$name" ]] || continue
-        label="[parity:seqkit] $name supported assembly fields"
-        out="$TMPDIR/$name.seqkit.txt"
-        err="$TMPDIR/$name.seqkit.err"
-        if ! "$SEQKIT" stats -a -T "$fasta" >"$out" 2>"$err"; then
-            fail "$label (run)" "$err"
-            break
-        fi
-        check_oracle "$label" parity "$fasta" seqkit "$out"
-        ran=$((ran + 1))
-        break
-    done
-
-    for sk in "${SEQTK_FIXTURES[@]}"; do
-        [[ "$sk" == "$name" ]] || continue
-        label="[parity:seqtk] $name supported nucleotide counts"
-        out="$TMPDIR/$name.seqtk.txt"
-        err="$TMPDIR/$name.seqtk.err"
-        if ! "$SEQTK" comp "$fasta" >"$out" 2>"$err"; then
-            fail "$label (run)" "$err"
-            break
-        fi
-        check_oracle "$label" parity "$fasta" seqtk "$out"
-        ran=$((ran + 1))
-        break
-    done
-
-    if [[ "$ran" -eq 0 ]]; then
-        err="$TMPDIR/$name.parity.err"
-        echo "no external tools available for $name" >"$err"
-        fail "[parity:$name] external tools" "$err"
-    fi
+# --- edge cases ---------------------------------------------------------------
+STATS_EDGES="$CACHE/edges/stats"
+edge_rows() {
+    cat <<'ROWS'
+dna	accept	>a\nACGTACGTGG\n>b\nTTGA\n	two DNA records
+rna	accept	>a\nACGUACGUGG\n>b\nUUGA\n	RNA
+protein	accept	>p\nMKVLLAGHWY\n>q\nMSTNPKPQRK\n	protein
+lower	accept	>a\nACGTacgtnnGG\n	lowercase bases and `n`
+iupac	accept	>a\nACGTRYSWKMACGTACGT\n	IUPAC codes
+crlf	accept	>a\r\nACGTACGT\r\nGG\r\n	CRLF line endings
+nofinal	accept	>a\nACGTACGT\nGGA	no final newline
+ties	accept	>a\nACGT\n>b\nTTTT\n>c\nGG\n>d\nCA\n	records of equal length
+gconly	accept	>a\nATATATAT\n	no G or C, so no GC skew
+uneven	accept	>a\nACGT\nACGTACGT\nAC\n	uneven lines
+gapsym	policy	>a\nACGT--ACGT*\n	gaps and a stop in DNA
+dupname	policy	>a\nACGT\n>a\nGG\n	the same name twice
+emptyrec	policy	>a\n>b\nACGT\n	an empty record before a full one
+trailsp	policy	>a\nACGT  \nACGT\n	spaces at line ends
+nohead	reject	ACGT\n>a\nACGT\n	sequence before the first header
+notfasta	reject	hello, world\n	not a FASTA file
+stale	reject	>a\nACGT\n>b\nGG\n	an index older than the FASTA
+ROWS
+}
+edge_codes() {
+    cat <<'CODES'
+nohead	index.not_found
+notfasta	index.not_found
+stale	index.source_size_mismatch
+z-fasta-fai:stale	index.older_than_source
+CODES
+}
+edge_list() { edge_rows | awk -F'\t' -v OFS='\t' '{ print $1, $2, $4 }'; }
+make_stats_edges() {
+    local key e="$STATS_EDGES" name expected text lane
+    key="$({ declare -f make_stats_edges edge_rows; cksum <"$BENCH/lib/facts.py"; zfasta_id; } | cksum)"
+    [[ "$(cat "$e/edges.key" 2>/dev/null)" != "$key" ]] || return 0
+    mkdir -p -- "$e"
+    rm -f -- "$e/edges.key"
+    while IFS=$'\t' read -r name expected text _; do
+        printf "$text" >"$e/$name.fa"
+        rm -f -- "$e/$name.fa.fai" "$e/$name.facts" "$(zfi_link "$e/$name.fa").key"
+        OUT="$e/$name.fa.fai" awk -f "$BENCH/lib/corpus/fai.awk" <"$e/$name.fa" >/dev/null 2>&1 || rm -f -- "$e/$name.fa.fai"
+        [[ "$expected" != accept ]] || "$PYTHON" -I "$BENCH/lib/facts.py" "$e/$name.fa" >"$e/$name.facts" || die "no statistics of edge case $name"
+        # A file z-fasta refuses to index leaves no .zfi, and stats then refuses too.
+        printf '%s\n' "$e/$name.fa" | (make_zfi) 2>/dev/null || true
+    done < <(edge_rows)
+    # The stale file gains a line after its indexes were made; a tool that reads only the FASTA is still right.
+    touch -d '1 hour ago' -- "$e/stale.fa.fai"
+    printf 'TTT\n' >>"$e/stale.fa"
+    # Its statistics come from a copy with no index beside it, which facts.py would read.
+    cp -- "$e/stale.fa" "$e/bare.fa"
+    "$PYTHON" -I "$BENCH/lib/facts.py" "$e/bare.fa" >"$e/stale.facts"
+    rm -- "$e/bare.fa"
+    printf '%s\n' "$key" >"$e/edges.key"
+}
+edge_case() { # lane edge
+    EDGE_FAM=full EDGE_PATHS="$STATS_EDGES/$2.fa $STATS_EDGES/$2.facts"
+    # Without a .fai there is nothing for this lane to read.
+    [[ "$1" != z-fasta-fai || -f "$STATS_EDGES/$2.fa.fai" || "$2" == nohead || "$2" == notfasta ]] || EDGE_FAM=""
 }
 
-verify_file() {
-    local name="$1"
-    verify_formats oracle "$name" "$TMPDIR/$name.fasta" "$TMPDIR/$name.expected.json"
-    verify_parity "$name" "$TMPDIR/$name.fasta" "$TMPDIR/$name.expected.json"
+# --- report -------------------------------------------------------------------
+figure isocost isocost "Time against memory, relative to z-fasta" "full/The full report"
+figure files files "Statistics of each real file" "full"
+figure sweep size "Statistics, by the size of the file" "full/bytes/size-1m+size-10m+size-100m+size-1g"
+figure sweep records "Statistics, by the number of records in the file" "full/records/size-100m+records-1k+records-10k+records-100k+records-1m"
+figure edges edges "What each tool does with awkward files" "-"
+
+feature_readme() {
+    local name
+    readme_head "Statistics" "\`z-fasta stats\` against $((${#LANES[@]} - 2)) other tools that summarize a FASTA."
+    cat <<MD
+A report on a FASTA has two halves. The lengths, and everything made from them such as N50, are already in the index. The composition is not: every base has to be read and counted once. So the time follows the size of the file, and the memory follows the number of records, since a median needs every length.
+
+## Findings
+
+- **A genome:** the full report on 3.1 billion bases takes $(rep value full human-genome z-fasta time). The fastest other tool with the same fields is $(rep lead full human-genome), and SeqKit, with fewer, takes $(rep value full human-genome seqkit time).
+- **Many records:** Swiss-Prot, 575,748 proteins, takes $(rep value full swissprot z-fasta time); the fastest full report by another tool is $(rep lead full swissprot).
+- **Memory:** $(rep range full z-fasta memory) over all files, growing with the number of records and not with the bases.
+- **The index format hardly matters here:** with a \`.fai\` the genome takes $(rep value full human-genome z-fasta-fai time).
+
+$(picture isocost "Time and peak memory of each tool relative to z-fasta")
+## What each tool reports
+
+A field counts only when it was in the report and right.
+
+$(rep fields human-transcripts human-proteome)
+
+MD
+    for name in "${LANES[@]}"; do [[ -z "${LANE_NOTE[$name]}" ]] || printf -- '- `%s %s`: *%s*\n' "${TOOL_LABEL[$name]}" "$(version_of "$name")" "${LANE_NOTE[$name]}"; done
+    printf '\n'
+    readme_right "Every field is compared with a separate count over the file's text that uses no index and none of these tools. A number a tool rounds may differ by half its last digit."
+    cat <<MD
+## The real files
+
+$(picture files "Time and memory of the statistics of each real file")
+$(rep times full)
+
+$(more full scan)
+
+## What a tool pays for
+
+First the size of the file, always with 100 records in it:
+
+$(picture size "Time and peak memory as the file grows from 1 MiB to 1 GiB")
+Then the number of records, always in 100 MiB:
+
+$(picture records "Time and peak memory as the number of records grows from 100 to 1,000,000")
+## With a \`.fai\` instead
+
+$(rep formats full)
+
+## Where z-fasta is not ahead
+
+$(rep behind full uneven)
+
+MD
+    readme_repro
 }
 
-verify_messy() {
-    local name fasta exp
-    for name in "${MESSY_FIXTURES[@]}"; do
-        fasta="$TMPDIR/messy_${name}.fasta"
-        [[ -f "$MESSY_DIR/${name}.fasta" ]] || { fail "[extended:messy] missing fixture $name"; continue; }
-        prepare_messy "$name" "$fasta" || { fail "[extended:messy] index failed $name"; continue; }
-        oracle expected "$fasta" >"$TMPDIR/messy_${name}.expected.json"
-        verify_formats "extended:messy" "messy_$name" "$fasta" "$TMPDIR/messy_${name}.expected.json" zfi-only
-    done
-
-    name="$UNIFORM_MESSY"
-    fasta="$TMPDIR/messy_${name}.fasta"
-    [[ -f "$MESSY_DIR/${name}.fasta" ]] || { fail "[extended:messy] missing fixture $name"; return; }
-    cp "$MESSY_DIR/${name}.fasta" "$fasta"
-    ensure_index "$fasta" || { fail "[extended:messy] index failed $name" "$TMPDIR/faidx.err"; return; }
-    oracle expected "$fasta" >"$TMPDIR/messy_${name}.expected.json"
-    verify_formats "extended:messy" "messy_$name" "$fasta" "$TMPDIR/messy_${name}.expected.json"
-}
-
-# samtools faidx keeps the first record of each name; z-fasta indexes every record.
-verify_duplicate_stats() {
-    local fasta="$TMPDIR/duplicates.fasta"
-    local exp="$TMPDIR/duplicates.expected.json"
-    local label="[extended:duplicates] .zfi counts every duplicate record"
-    local duplicates
-
-    cp "$TEST_DATA/edge_cases.fasta" "$fasta"
-    rm -f "${fasta}.zfi" "${fasta}.fai"
-    ensure_index "$fasta" || { fail "[extended:duplicates] index setup" "$TMPDIR/faidx.err"; return; }
-    oracle expected "$fasta" >"$exp"
-    verify_formats "extended:duplicates" "duplicates" "$fasta" "$exp"
-    duplicates="$("$PYTHON" -c "import json; print(json.load(open('$exp'))['duplicates'])")"
-    if [[ "$duplicates" -gt 0 ]]; then
-        pass "$label"
-    else
-        echo "fixture has no duplicate names" >"$TMPDIR/duplicates_cmp.err"
-        fail "$label" "$TMPDIR/duplicates_cmp.err"
-    fi
-}
-
-verify_layout_twins() {
-    section_hdr "extended:layout" "messy == uniform (same bases)"
-    local uniform="$TMPDIR/layout_uniform.fasta"
-    local variant name fasta err
-    local uniform_stats="$TMPDIR/layout_uniform.txt"
-
-    generate_layout_twins
-    [[ -f "$LAYOUT_TWINS/uniform.fasta" ]] || {
-        fail "[extended:layout] missing fixtures under bench/stats/data/verify/layout_twins"
-        return
-    }
-
-    cp "$LAYOUT_TWINS/uniform.fasta" "$uniform"
-    rm -f "${uniform}.zfi" "${uniform}.fai"
-    "$ZFASTA" index "$uniform" >/dev/null 2>&1 \
-        || { fail "[extended:layout] index uniform"; return; }
-    err="$TMPDIR/layout_uniform.err"
-    run_stats "$uniform" "$uniform_stats" "$err" \
-        || { fail "[extended:layout] uniform stats" "$err"; return; }
-
-    check_oracle "[extended:layout] uniform exact report" check zfi "$uniform" "$uniform_stats"
-
-    for variant in "${LAYOUT_TWIN_VARIANTS[@]}"; do
-        name="layout_$variant"
-        fasta="$TMPDIR/${name}.fasta"
-        [[ -f "$LAYOUT_TWINS/${variant}.fasta" ]] || {
-            fail "[extended:layout] missing $variant fixture"
-            continue
-        }
-        cp "$LAYOUT_TWINS/${variant}.fasta" "$fasta"
-        rm -f "${fasta}.zfi" "${fasta}.fai"
-        "$ZFASTA" index "$fasta" >/dev/null 2>&1 \
-            || { fail "[extended:layout] index $variant"; continue; }
-
-        err="$TMPDIR/${name}.err"
-        run_stats "$fasta" "$TMPDIR/${name}.txt" "$err" \
-            || { fail "[extended:layout] $variant stats" "$err"; continue; }
-        check_oracle "[extended:layout] $variant == uniform" same \
-            "$uniform_stats" "$TMPDIR/${name}.txt"
-
-        check_oracle "[extended:layout] $variant exact report" check zfi "$fasta" "$TMPDIR/${name}.txt"
-    done
-}
-
-verify_edge_paths() {
-    section_hdr "extended:edge" "CLI and error paths"
-    local bare="$TMPDIR/edge_noindex.fasta"
-    local empty="$TMPDIR/edge_empty.fasta"
-    local junk="$TMPDIR/edge_not_fasta.txt"
-
-    expect_fail_code "[extended:edge] usage (no file)" "usage.missing_argument" \
-        "$ZFASTA" stats
-
-    expect_fail_code "[extended:edge] missing file" "io.file_not_found" \
-        "$ZFASTA" stats "$TMPDIR/does_not_exist.fasta"
-
-    cp "$TEST_DATA/simple.fasta" "$bare"
-    rm -f "${bare}.zfi" "${bare}.fai"
-    expect_fail_code "[extended:edge] no index" "index.not_found" \
-        "$ZFASTA" stats "$bare"
-
-    cp "$TEST_DATA/empty.fasta" "$empty"
-    rm -f "${empty}.zfi" "${empty}.fai"
-    expect_fail_code "[extended:edge] empty fasta" "fasta.no_records" \
-        "$ZFASTA" stats "$empty"
-
-    printf 'this is not fasta\n' >"$junk"
-    rm -f "${junk}.zfi" "${junk}.fai"
-    expect_fail "[extended:edge] not_fasta (no index)" \
-        "$ZFASTA" stats "$junk"
-
-    local ok="$TMPDIR/edge_ok.fasta"
-    cp "$TEST_DATA/simple.fasta" "$ok"
-    ensure_index "$ok" || { fail "[extended:edge] index setup" "$TMPDIR/faidx.err"; return; }
-    local out="$TMPDIR/edge_ok.txt" err="$TMPDIR/edge_ok.err"
-    run_stats "$ok" "$out" "$err" || { fail "[extended:edge] stats run" "$err"; return; }
-    if grep -q "Composition:" "$out"; then
-        pass "[extended:edge] stats includes Composition"
-    else
-        echo "Composition missing" >"$err"
-        fail "[extended:edge] stats includes Composition" "$err"
-    fi
-}
-
-verify_real() {
-    section_hdr real "REAL datasets"
-    ensure_real_data
-    local ds source dir view code
-    for ds in Genome Transcriptome Proteome; do
-        source="${REAL_DATASETS[$ds]:-}"
-        [[ -n "$source" ]] || continue
-        dir="$TMPDIR/real_$ds"
-        mkdir -p "$dir"
-        view="$dir/${source##*/}"
-        ln -sfn "$source" "$view"
-        ensure_index "$view" || { fail "[real:$ds] index setup" "$TMPDIR/faidx.err"; continue; }
-        if [[ "$ds" == Genome ]]; then
-            run_stats "$view" "$dir/zfi.txt" "$dir/zfi.err" || fail "[real:$ds] stats through .zfi" "$dir/zfi.err"
-            mv "$view.zfi" "$dir/stash.zfi"
-            run_stats "$view" "$dir/fai.txt" "$dir/fai.err" || fail "[real:$ds] stats through .fai" "$dir/fai.err"
-            mv "$dir/stash.zfi" "$view.zfi"
-            check_oracle "[real:$ds] .zfi == .fai" same "$dir/zfi.txt" "$dir/fai.txt"
-        else
-            oracle expected "$view" > "$dir/expected.json"
-            verify_formats "real" "real_$ds" "$view" "$dir/expected.json"
-        fi
-        rm -f "$view.zfi"
-        touch -d '2000-01-01' "$view.fai"
-        code="$("$ZFASTA" stats --error-format=json "$view" 2>&1 > /dev/null | "$PYTHON" -c 'import json, sys; print(json.load(sys.stdin)["failure"]["primary"]["code"])')"
-        [[ "$code" == index.older_than_source ]] && pass "[real:$ds] an older index fails as JSON" || fail "[real:$ds] an older index fails as JSON ($code)" /dev/null
-    done
-}
-
-run_tests() {
-    PASS=0
-    FAIL=0
-    mkdir -p "$LAYOUT_TWINS"
-    local verify_tmp="$VERIFY_DATA/work"
-    local previous_tmpdir="${TMPDIR-}"
-    local had_tmpdir=false
-    [[ ${TMPDIR+x} ]] && had_tmpdir=true
-    rm -rf "$verify_tmp"
-    mkdir -p "$verify_tmp"
-    TMPDIR="$verify_tmp"
-
-
-    echo "z-fasta stats verification"
-    echo "  z-fasta:  $ZFASTA"
-    echo "  skip messy: $SKIP_MESSY"
-
-    cd "$PROJECT_ROOT"
-    if [[ ! -x "$ZFASTA" ]]; then
-        echo "Error: run zig build first"
-        rm -rf "$TMPDIR"
-        if $had_tmpdir; then TMPDIR="$previous_tmpdir"; else unset TMPDIR; fi
-        return 1
-    fi
-    if ! command -v "$SAMTOOLS" &>/dev/null; then
-        echo "Error: samtools not found"
-        rm -rf "$TMPDIR"
-        if $had_tmpdir; then TMPDIR="$previous_tmpdir"; else unset TMPDIR; fi
-        return 1
-    fi
-
-    prepare_fixtures
-    for name in "${FIXTURES[@]}"; do
-        verify_file "$name"
-    done
-
-    if ! $SKIP_MESSY; then
-        verify_messy
-    fi
-
-    verify_layout_twins
-    verify_duplicate_stats
-    verify_real
-    verify_edge_paths
-
-    echo ""
-    echo "Results: $PASS passed, $FAIL failed"
-    if [[ "$FAIL" -gt 0 ]]; then
-        echo "VERIFICATION FAILED"
-        rm -rf "$TMPDIR"
-        if $had_tmpdir; then TMPDIR="$previous_tmpdir"; else unset TMPDIR; fi
-        return 1
-    fi
-    echo "ALL PASSED"
-    rm -rf "$TMPDIR"
-    if $had_tmpdir; then TMPDIR="$previous_tmpdir"; else unset TMPDIR; fi
-    return 0
-}
-
-run_perf_full() {
-    local out_dir="$RESULTS_DIR/perf_full_${TIMESTAMP}"
-    mkdir -p "$out_dir"
-    SECTION_FULL="perf_full_${TIMESTAMP}"
-
-    echo "--------------------------------------------------"
-    echo " Stats tools on real data"
-    echo "--------------------------------------------------"
-    echo "  Note: each tool is timed alone. On Genome (~3 GB) peers re-parse"
-    echo "  the whole file every sample (warmup+runs). Expect long walls."
-    echo "  Complete lanes: z-fasta .zfi/.fai, noodles, rust-bio."
-    echo "  Partial references: seqkit stats -a; seqtk comp on nucleotide data."
-
-    local ds fa allow_seqtk
-    for ds in Genome Transcriptome Proteome; do
-        fa="${REAL_DATASETS[$ds]:-}"
-        [[ -n "$fa" ]] || continue
-        allow_seqtk=true
-        [[ "$ds" == "Proteome" ]] && allow_seqtk=false
-        echo "  -- dataset $ds ($(du -h "$fa" | cut -f1)) --"
-        run_stats_tools perf_full "$ds" "$fa" "$out_dir" true true true "$allow_seqtk"
-        echo "  done perf_full $ds"
-    done
-}
-
-run_perf_scale_size() {
-    local out_dir="$RESULTS_DIR/scale_size_${TIMESTAMP}"
-    mkdir -p "$out_dir"
-    SECTION_SCALE_SIZE="scale_size_${TIMESTAMP}"
-
-    echo "--------------------------------------------------"
-    echo " File-size scaling"
-    echo "--------------------------------------------------"
-
-    local mb fa
-    for mb in "${SIZE_MBS[@]}"; do
-        fa="$SCALING_DIR/size_${mb}mb.fasta"
-        [[ -f "$fa" ]] || { echo "error: missing $fa" >&2; exit 1; }
-        echo "  -- size ${mb}mb ($(du -h "$fa" | cut -f1)) --"
-        run_stats_tools scale_size "${mb}mb" "$fa" "$out_dir" true true false
-        echo "  done scale_size ${mb}mb"
-    done
-}
-
-run_perf_scale_seqs() {
-    local out_dir="$RESULTS_DIR/scale_seqs_fixed_${TIMESTAMP}"
-    mkdir -p "$out_dir"
-    SECTION_SCALE_SEQS="scale_seqs_fixed_${TIMESTAMP}"
-
-    echo "--------------------------------------------------"
-    echo " Sequence scaling (fixed 1024 bp)"
-    echo "--------------------------------------------------"
-
-    local count fa
-    for count in "${SEQ_FIXED_COUNTS[@]}"; do
-        fa="$SCALING_DIR/seqs_fixed_${count}.fasta"
-        [[ -f "$fa" ]] || { echo "error: missing $fa" >&2; exit 1; }
-        echo "  -- seqs $count ($(du -h "$fa" | cut -f1)) --"
-        run_stats_tools scale_seqs_fixed "$count" "$fa" "$out_dir" true true false
-        echo "  done scale_seqs_fixed $count"
-    done
-}
-
-run_perf() {
-    bench_require_tool zebrac
-    bench_require_tool z-fasta
-    METADATA_JSONL="$RESULTS_DIR/metadata_${TIMESTAMP}.jsonl"
-    RUN_MANIFEST="$RESULTS_DIR/run_${TIMESTAMP}.json"
-    if [[ -n "${STATS_RUN_TIMESTAMP:-}" ]] && [[ -f "$METADATA_JSONL" ]]; then
-        # Drop sections we are about to re-run so resume does not duplicate metadata rows.
-        python3 - "$METADATA_JSONL" "$DO_FULL" "$DO_SCALE" "$DO_SCALE_SIZE" "$DO_SCALE_SEQS" <<'PY'
-import json, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-do_full, do_scale, do_size, do_seqs = (a == "true" for a in sys.argv[2:6])
-drop = set()
-if do_full:
-    drop.add("perf_full")
-if do_scale and do_size:
-    drop.add("scale_size")
-if do_scale and do_seqs:
-    drop.add("scale_seqs_fixed")
-rows = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
-kept = [r for r in rows if r.get("section") not in drop]
-path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in kept))
-PY
-    else
-        : > "$METADATA_JSONL"
-    fi
-    ZEBRAC_MIN_SAMPLES="$RUNS"
-    ZEBRAC_MAX_SAMPLES="$RUNS"
-    ZEBRAC_WARMUP="$WARMUP"
-
-    echo ""
-    echo "================================================================"
-    echo "  Stats zebrac performance"
-    echo "================================================================"
-    echo "  Runs: $RUNS | Warmup: $WARMUP | Duration: ${ZEBRAC_DURATION_MS}ms"
-    echo "  metadata: $METADATA_JSONL"
-    echo ""
-
-    ensure_real_data
-    preload_real_indexes
-
-    $DO_FULL && run_perf_full
-    if $DO_SCALE; then
-        ensure_scaling_fixtures
-        preload_scaling_indexes
-        $DO_SCALE_SIZE && run_perf_scale_size
-        $DO_SCALE_SEQS && run_perf_scale_seqs
-    fi
-
-    : "${SECTION_FULL:=$(existing_section_dir perf_full)}"
-    : "${SECTION_SCALE_SIZE:=$(existing_section_dir scale_size)}"
-    : "${SECTION_SCALE_SEQS:=$(existing_section_dir scale_seqs_fixed)}"
-
-    export_manifest_tool_versions
-    write_run_manifest "$RUN_MANIFEST" "$TIMESTAMP" "$(basename "$METADATA_JSONL")"
-    printf '%s\n' "$TIMESTAMP" > "$RESULTS_DIR/LATEST"
-    echo "  manifest: $RUN_MANIFEST"
-}
-
-run_report() {
-    if [[ ! -f "$SCRIPT_DIR/generate_report.py" ]]; then
-        echo ""
-        echo "================================================================"
-        echo "  Report skipped (generate_report.py not present yet)"
-        echo "================================================================"
-    else
-        local py; py="$(report_python)"
-        check_report_python "$py" || return 1
-        local args=()
-        $ALLOW_INCOMPLETE && args+=(--allow-incomplete)
-        echo ""
-        echo "================================================================"
-        echo "  Generating REPORT.md"
-        echo "================================================================"
-        "$py" "$SCRIPT_DIR/generate_report.py" "${args[@]}"
-    fi
-}
-
-TIMESTAMP="${STATS_RUN_TIMESTAMP:-$(date +%Y%m%d_%H%M%S)}"
-if $DO_BENCHMARKS; then
-    bench_prepare_subject || exit 1
-fi
-mkdir -p "$RESULTS_DIR"
-
-if $DO_TESTS; then
-    echo ""
-    echo "================================================================"
-    echo "  run_tests (correctness)"
-    echo "================================================================"
-    bench_ensure_messy --fixtures
-    BENCH_VERIFY_IDENTITY="$(stats_verification_identity)"
-    export BENCH_VERIFY_IDENTITY
-    _verify_log="$RESULTS_DIR/verify_${TIMESTAMP}.log"
-    mkdir -p "$RESULTS_DIR"
-    # pipefail: tee must not mask run_tests failure
-    if run_tests | tee "$_verify_log"; then
-        _verify_n="$(awk '/^Results:/{print $2; exit}' "$_verify_log")"
-        export BENCH_VERIFY_PASS="${_verify_n:-unknown}"
-    else
-        export BENCH_VERIFY_PASS=0
-        echo "error: run_tests failed" >&2
-        exit 1
-    fi
-fi
-$DO_BENCHMARKS && run_perf
-$DO_REPORT && run_report
-
-echo ""
-echo "================================================================"
-echo "  Stats suite complete"
-echo "================================================================"
+bench_main "$@"

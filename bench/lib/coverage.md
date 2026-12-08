@@ -1,0 +1,28 @@
+Every option of the command line and every call of the package, with the Zig tests that cover it and the check that runs it on real files. The Zig tests are in `tests/` and run on every push. The checks belong to the features' `run.sh check`, and each compares with an answer that does not come from z-fasta.
+
+- **Every command**
+  - `--help`, `--version`: `test_diagnostics.zig`. They print fixed text, so there is nothing to check on a file.
+  - `--error-format=json`: `test_diagnostics.zig`, each command's own tests, and `consumer_json.sh`. On a real file: `validate`, for `--fix` onto its own input. The code of every refusal in the four matrices is checked in the text form.
+- **`index`**
+  - The default `.zfi`: `test_index.zig`. Real files: each record and line is read back from its bytes by `bench/lib/zfi.py` and held against the FASTA.
+  - `--emit-fai`: `test_index.zig`. Real files: every row equals one computed from the text, and samtools' own.
+  - Repeated names: `test_index.zig`, `test_library.zig`. The matrices of `index`, `get`, and `stats` each have a file with one.
+- **`get`**
+  - Regions, open ranges, `--names`, `--bed`, and each of them from standard input: `test_get.zig`. Real files: every timed list, byte for byte what samtools prints. Random commands: `bench/lib/options.py`.
+  - `--strand-aware`, `--honor-strand`, `--rc`, `--complement-only`, `--reverse-only`, and their combinations: `test_get.zig`. Real files: 1,000,000 bases turned each way. Random commands: all of them, on every line layout and both index formats.
+  - `--annotate-rc`, `--summary`: `test_get.zig`. Random commands: half of them.
+- **`stats`**
+  - The report: `test_stats.zig`. Real files: every field, through a `.zfi` and a `.fai`, against `bench/lib/facts.py`.
+- **`validate`**, all on the four real files by `bench/lib/findings.py`, except where a file is too large for a second pass
+  - The report, its codes, and the exit status: `test_validate.zig`. Copies with one defect each: 13 made for the exact set of codes, and 600 in the defect sweep.
+  - `--strict`, `--json`: `test_validate.zig`. One copy with a warning, which has to become an error, and every check reads the JSON.
+  - `--type`, `--custom-alphabet`: `test_validate.zig`. The bytes outside each alphabet, counted with `grep` and `tr`.
+  - `--schema`, `--max-header-len`: `test_validate.zig`. Names and headers counted with a regular expression.
+  - `--max-name-memory`: `test_validate.zig`. The report has to say that it is incomplete.
+  - `--fix`, `-o`, `--width`: `test_validate.zig`. The copy holds the same records, no line is wider than asked, and it passes `--strict`. Repair sweep: each kind of defect.
+  - `--index`, `--index=PATH`: `test_validate.zig`. Both formats have to match, and an index with one length changed must not.
+  - Standard input: `test_validate.zig`. The same codes and exit status as from the file.
+- **The Zig package**
+  - `IndexedReader`: `test_library.zig`. Real files: the lists it is timed on, byte for byte.
+  - `RecordReader`: `test_library.zig`. Real files: every record of three files, against `get --names`.
+  - `validation.validate`, `validation.repair`: `test_library.zig`. `validate` runs the same scan, so its checks cover both.

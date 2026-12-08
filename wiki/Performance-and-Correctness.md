@@ -4,44 +4,67 @@ I care about correct output before timing. Every benchmark suite checks what the
 
 ## How it is checked
 
-- **Against samtools.** `.fai` rows and extracted regions are compared with `samtools faidx` on a human genome, a transcriptome, and a proteome, and on 19 small files made to be awkward.
-- **Against bedtools and seqtk.** BED extraction, strand, and reverse complement.
-- **Against a second implementation.** `stats` is compared with an exact calculation written separately in Python, and with noodles, rust-bio, and SeqKit where they report the same fields.
-- **Against damaged input.** Indexes are cut short, altered, and swapped in the tests, and each must be refused with the right code.
-- **Against itself.** `validate --index` must accept every index that `index` writes, and a repaired copy must yield the same sequences as its source.
+The expected answer never comes from z-fasta or from a tool it is compared with. Small separate programs work it out from the FASTA itself:
+
+- **`index`:** every `.fai` row is compared with one computed from the text of the file, which matches `samtools faidx` on all four real files. A `.zfi` is decoded from its bytes, and each record and line in it is held against the FASTA.
+- **`get`:** the bases of every region are cut from the FASTA beforehand. Another check sends about 4,000 random requests through every source, transform, line layout, and index format.
+- **`stats`:** every field is compared with a separate count, on files up to the human genome.
+- **`validate`:** real records get one defect each, in fifteen ways, and every one has to be noticed. Repaired copies must hold the same bases.
+- **Damaged input:** indexes that are cut short, stale, or point past the end of the file must be refused, by z-fasta and as a comparison by the others.
 
 ## How fast it is
 
-Times are from the v0.4.1 benchmark run of 2026-11-22, on an AMD Ryzen 9 3950X with the files already in the disk cache. The middle column is the fastest other tool that does the same work.
+One run of each job on one CPU, with the file already in the disk cache. The other tool is the fastest one that does the whole job, and its time and memory are given as multiples of z-fasta's. *(part)* marks a job no other tool here does whole.
 
-| Task                              | Data                    | z-fasta | Next fastest       | samtools |
-| --------------------------------- | ----------------------- | ------: | -----------------: | -------: |
-| Write a `.fai`                    | human genome, 2.9 GiB   |  0.30 s |    SeqKit, 1.04 s  |   8.12 s |
-| Write a `.fai`                    | transcriptome, 459 MiB  |  0.12 s |   noodles, 0.39 s  |   1.69 s |
-| Get one 1,000-base region         | human genome            |  2.2 ms |   noodles, 2.5 ms  |   8.3 ms |
-| Get one 1,000-base region         | transcriptome           |  2.4 ms |  noodles, 87.5 ms  | 289.1 ms |
-| Full statistics                   | human genome            |  0.42 s |  rust-bio, 7.00 s  |          |
-| Full statistics                   | transcriptome           |  0.13 s |  rust-bio, 1.17 s  |          |
-| Validate                          | human genome            |  0.37 s |                    |          |
+<!-- benchmarks: jobs -->
 
-- `get` here reads the `.zfi`. The transcriptome shows what that saves: with 254,070 records, the other tools first read the whole index.
-- samtools has no matching command for full statistics or validation. SeqKit's `stats -a` takes 7.85 s and 1.10 s on the same two files, for fewer fields.
-- On a file of 1 MiB, noodles indexes as fast as z-fasta does.
+| Job                           | z-fasta time | z-fasta memory | Fastest other tool | Its time | Its memory |
+| ----------------------------- | -----------: | -------------: | ------------------ | -------: | ---------: |
+| Index a genome                |       298 ms |        0.9 MiB | SeqKit             |    3.52x |      22.4x |
+| Index transcripts             |       126 ms |        0.9 MiB | noodles            |    2.74x |      54.3x |
+| One region of a genome        |       0.4 ms |        0.6 MiB | noodles            |    2.20x |      3.52x |
+| One region of transcripts     |       0.5 ms |        0.6 MiB | noodles            |     259x |      76.5x |
+| 10,000 regions of transcripts |      22.9 ms |        2.3 MiB | rust-bio           |    16.7x |      41.6x |
+| 1,000 proteins by name        |       3.6 ms |        0.9 MiB | samtools           |    99.9x |      85.1x |
+| A whole chromosome            |      22.7 ms |        0.9 MiB | rust-bio           |    11.0x |       277x |
+| Statistics of a genome        |       500 ms |        0.9 MiB | rust-bio           |    17.1x |       277x |
+| Statistics of proteins        |       178 ms |        2.8 MiB | noodles            |    4.89x |      30.6x |
+| Validate a genome             |       362 ms |        0.8 MiB | SeqKit (part)      |    19.5x |     1,181x |
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/eneskemalergin/z-fasta/blob/main/bench/summary/04-headline-dark.png?raw=1">
-    <source media="(prefers-color-scheme: light)" srcset="https://github.com/eneskemalergin/z-fasta/blob/main/bench/summary/04-headline-light.png?raw=1">
-    <img alt="Bars of time for three jobs, for every tool that does all of the work. z-fasta has the shortest bar in each: 0.30 seconds to index a human genome, 2.4 milliseconds to get 1,000 bases from a transcriptome, and 0.42 seconds for full statistics of a human genome, using 4 MB each time." src="https://github.com/eneskemalergin/z-fasta/blob/main/bench/summary/04-headline-light.png?raw=1" width="820">
-  </picture>
+  <a href="https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/results/figures/lookup-dark.png?raw=1">
+      <source media="(prefers-color-scheme: light)" srcset="https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/results/figures/lookup-light.png?raw=1">
+      <img src="https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/results/figures/lookup-light.png?raw=1" alt="Time and peak memory of getting one region from a FASTA, for ten tools, as the number of records in the file grows from 100 to 1,000,000. Every other indexed tool climbs; z-fasta stays level." width="100%">
+    </picture>
+  </a>
 </p>
-<p align="center"><sub><b>Figure 1.</b> Three of the rows above, with every tool that finishes the job, and the memory each needed. With the <code>.fai</code> of a transcriptome, z-fasta takes four times as long as with its own <code>.zfi</code>, because it has to read the text to find the name.</sub></p>
+<p align="center"><sub><b>Figure 1.</b> One region from 100 MiB of sequence, cut into more and more records. The other indexed tools read their whole index before they answer, so they climb. With a <code>.fai</code>, z-fasta reads it only up to the name it needs; with a <code>.zfi</code> it goes straight there.</sub></p>
+<!-- end of jobs -->
 
-These numbers describe one machine and three files. Your disk, your files, and your number of requests matter more than the ranking, so time your own workload when it counts.
+These numbers describe one machine and a few files. Your disk, your files, and your number of requests matter more than the ranking, so time your own workload when it counts.
 
 ## Many small requests
 
-Getting one region from the transcriptome takes 2.4 ms. Getting a thousand in one run takes 12 ms, so a region costs about a hundredth of a millisecond, and the rest is the price of starting. A thousand runs would take 2.4 seconds, so put the regions in one table:
+Every call pays for starting up and finding the index before the first base arrives. After that, a region costs next to nothing:
+
+<!-- benchmarks: regions -->
+
+| Tool           | Human genome: first region | each more | Human transcripts: first region | each more | Human proteome: first region | each more |
+| -------------- | -------------------------: | --------: | ------------------------------: | --------: | ---------------------------: | --------: |
+| z-fasta        |                     0.5 ms |   1.32 us |                          0.5 ms |   2.24 us |                       0.5 ms |   1.40 us |
+| z-fasta (.fai) |                     0.5 ms |   1.28 us |                          8.0 ms |   2.25 us |                       0.7 ms |   1.50 us |
+| noodles        |                     1.0 ms |   2.41 us |                         83.3 ms | 461.76 us |                       5.5 ms |  47.68 us |
+| rust-bio       |                     0.9 ms |   1.99 us |                          303 ms |   7.91 us |                       9.7 ms |   2.27 us |
+| samtools       |                     1.1 ms |   6.11 us |                          297 ms |   9.88 us |                      10.6 ms |   6.23 us |
+| seqtk          |                     1.36 s |   2.03 us |                          218 ms |   7.61 us |                       7.7 ms |   1.31 us |
+| bedtools       |                     2.1 ms |   8.30 us |                          628 ms |  14.89 us |                      24.6 ms |  10.00 us |
+| SeqKit         |                    16.4 ms |   3.53 us |                          419 ms |  18.41 us |                      31.2 ms |   4.31 us |
+| pyfaidx        |                    60.6 ms |  55.59 us |                          1.28 s |  59.96 us |                       130 ms |  59.38 us |
+<!-- end of regions -->
+
+So ask for regions together. A thousand calls for one region each cost a thousand starts; one call with a table costs one:
 
 ```bash
 z-fasta get genome.fa --bed regions.bed > regions.fa
@@ -59,7 +82,5 @@ z-fasta get genome.fa --bed regions.bed > regions.fa
 
 ## The full reports
 
-Methods, every tool's version, all sizes and error bars, and what each comparison leaves out:
-
-- [Index](https://github.com/eneskemalergin/z-fasta/blob/main/bench/index/REPORT.md), [GET](https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/REPORT.md), [stats](https://github.com/eneskemalergin/z-fasta/blob/main/bench/stats/REPORT.md), and [validate](https://github.com/eneskemalergin/z-fasta/blob/main/bench/validate/REPORT.md)
-- [How the benchmarks are run](https://github.com/eneskemalergin/z-fasta/blob/main/bench/README.md)
+- [All four commands side by side](https://github.com/eneskemalergin/z-fasta/blob/main/bench/README.md): the method, what each tool does with broken input, and where z-fasta is not ahead.
+- [get](https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/README.md), [index](https://github.com/eneskemalergin/z-fasta/blob/main/bench/index/README.md), [stats](https://github.com/eneskemalergin/z-fasta/blob/main/bench/stats/README.md), and [validate](https://github.com/eneskemalergin/z-fasta/blob/main/bench/validate/README.md): every file and tool, with the figures and commands.

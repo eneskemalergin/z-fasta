@@ -24,7 +24,8 @@ The suites are `test-index`, `test-get`, `test-stats`, `test-validate`, `test-li
 The tests do not need samtools. The suites in `bench/` do: they compare every command with other tools on real files, and should pass before a change to that command is done. [`bench/README.md`](https://github.com/eneskemalergin/z-fasta/blob/main/bench/README.md) says what they need.
 
 ```bash
-bash bench/get/run.sh --skip-benchmarks --skip-report
+bench/get/run.sh check          # answers only, no timing; fails when z-fasta is wrong
+bench/get/run.sh ab HEAD        # your change against the last commit, on every case
 ```
 
 ## Where things are
