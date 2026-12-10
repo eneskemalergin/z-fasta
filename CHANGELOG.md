@@ -6,6 +6,8 @@ All notable changes to z-fasta are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-09
+
 `index` needs less memory for files with many records, and `validate` is faster on short sequence lines. The wiki is rewritten, and the benchmarks are built anew. Index files stay valid, and the output of every command is the same as in 0.4.2, except for one prefix of UniProt names.
 
 ### Changed
@@ -453,6 +455,7 @@ This is the first release of z-fasta. It has one command, `index`, which writes 
 - **Help and version** (`--help`, `--version`): `z-fasta --help` explains the command and its options.
 - **Building from source**: z-fasta needs Zig 0.14.0 and nothing else.
 
+[0.4.3]: https://github.com/eneskemalergin/z-fasta/releases/tag/v0.4.3
 [0.4.2]: https://github.com/eneskemalergin/z-fasta/releases/tag/v0.4.2
 [0.4.1]: https://github.com/eneskemalergin/z-fasta/releases/tag/v0.4.1
 [0.4.0]: https://github.com/eneskemalergin/z-fasta/releases/tag/v0.4.0

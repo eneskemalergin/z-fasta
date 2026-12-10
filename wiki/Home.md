@@ -38,7 +38,7 @@ z-fasta stats genome.fa
 ```
 
 > [!NOTE]
-> This Wiki documents z-fasta v0.4.2. `z-fasta --version` prints yours.
+> This Wiki documents z-fasta v0.4.3. `z-fasta --version` prints yours.
 
 ## Where to start
 
