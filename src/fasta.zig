@@ -122,8 +122,10 @@ fn isDenseLineGeometry(line_bases: u32, line_bytes: u32) bool {
     return sep_len == 1 or sep_len == 2;
 }
 
-pub fn countDenseLines(comptime Symbols: type, data: []const u8, start: usize, line_bases: u32, line_bytes: u32) usize {
-    return countDenseLinesWith(DENSE_VECTOR_LEN, Symbols, data, start, line_bases, line_bytes);
+pub const DenseRun = struct { lines: usize, block_lines: u16 };
+
+pub fn countDenseLines(comptime Symbols: type, data: []const u8, start: usize, line_bases: u32, line_bytes: u32, block_lines: u16) DenseRun {
+    return countDenseLinesWith(DENSE_VECTOR_LEN, Symbols, data, start, line_bases, line_bytes, block_lines);
 }
 
 pub fn detectType(counts: *const [256]u64, total: u64) SequenceType {
@@ -479,6 +481,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
         seq_offset: u64 = 0,
         seq_offset_set: bool = false,
         line_builder: LineMetricsBuilder = .{},
+        dense_block_lines: u16 = DENSE_BLOCK_LINES,
         in_pending_line: bool = false,
         pending_line_bases: u32 = 0,
         pending_line_bytes: u32 = 0,
@@ -880,7 +883,9 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                 if (state.at_line_start and state.strideEligible()) {
                     const line_bases = state.line_builder.metrics.line_bases;
                     const line_bytes = state.line_builder.metrics.line_bytes;
-                    const run_lines = countDenseLines(Bases, data, i, line_bases, line_bytes);
+                    const run = countDenseLines(Bases, data, i, line_bases, line_bytes, state.dense_block_lines);
+                    state.dense_block_lines = run.block_lines;
+                    const run_lines = run.lines;
                     if (run_lines > 0) {
                         state.ingestStrideRun(run_lines);
                         i += run_lines * @as(usize, line_bytes);
@@ -1349,6 +1354,7 @@ pub fn SourceDedupWith(comptime Diag: type) type {
                 pub const CACHE_FLAG: u64 = @as(u64, 1) << (@bitSizeOf(Offset) - 1);
                 const Key = struct { fingerprint: u32, offset: Offset };
                 const BLOCK_ENTRIES = 4096;
+                const GROW_LOOKAHEAD = 16;
                 const Vec = @Vector(16, u8);
                 allocator: std.mem.Allocator,
                 buckets: []u32 = &.{},
@@ -1402,6 +1408,11 @@ pub fn SourceDedupWith(comptime Diag: type) type {
                     @memset(metadata, 0);
                     const buckets = self.allocator.alloc(u32, capacity) catch return diag.oom(.dedup_table, capacity * @sizeOf(u32));
                     for (0..self.len) |entry_index| {
+                        if (entry_index + GROW_LOOKAHEAD < self.len) {
+                            const ahead = spread(self.keyAt(@intCast(entry_index + GROW_LOOKAHEAD)).fingerprint) & (capacity - 1);
+                            @prefetch(metadata.ptr + ahead, .{ .rw = .write });
+                            @prefetch(buckets.ptr + ahead, .{ .rw = .write });
+                        }
                         const key = self.keyAt(@intCast(entry_index));
                         const position = emptySlot(metadata, key.fingerprint);
                         buckets[position] = @intCast(entry_index + 1);
@@ -1504,38 +1515,39 @@ const SIMD_CHUNK_SIZE = 32;
 const SimdVec = @Vector(SIMD_CHUNK_SIZE, u8);
 
 pub const DENSE_VECTOR_LEN = std.simd.suggestVectorLength(u8) orelse 1;
-const DENSE_BLOCK_LINES = 256;
+pub const DENSE_BLOCK_LINES = 256;
 
-fn countDenseLinesWith(comptime vector_len: usize, comptime Symbols: type, data: []const u8, start: usize, line_bases_u32: u32, line_bytes_u32: u32) usize {
+fn countDenseLinesWith(comptime vector_len: usize, comptime Symbols: type, data: []const u8, start: usize, line_bases_u32: u32, line_bytes_u32: u32, first_block_lines: u16) DenseRun {
     const line_bases: usize = line_bases_u32;
     const line_bytes: usize = line_bytes_u32;
-    if (!isDenseLineGeometry(line_bases_u32, line_bytes_u32)) return 0;
+    var run: DenseRun = .{ .lines = 0, .block_lines = first_block_lines };
+    if (!isDenseLineGeometry(line_bases_u32, line_bytes_u32)) return run;
     var cursor = start;
-    var accepted_lines: usize = 0;
     while (data.len - cursor >= line_bytes) {
-        const block_lines = @min((data.len - cursor) / line_bytes, DENSE_BLOCK_LINES);
-        const valid_lines = denseBlockLines(vector_len, Symbols, data, cursor, block_lines, line_bases, line_bytes);
-        accepted_lines += valid_lines;
-        if (valid_lines != block_lines) return accepted_lines;
+        const block_lines: usize = @min((data.len - cursor) / line_bytes, run.block_lines);
+        const block = data[cursor..][0 .. block_lines * line_bytes];
+        const separated_lines = switch (line_bytes - line_bases) {
+            1 => separatedLines("\n", block, line_bases, line_bytes),
+            2 => separatedLines("\r\n", block, line_bases, line_bytes),
+            else => unreachable,
+        };
+        if (separated_lines == 0) return run;
+        if (Symbols.countOutside(vector_len, block[0 .. separated_lines * line_bytes]) != separated_lines * (line_bytes - line_bases)) {
+            run.lines += denseLinesBeforeOutside(vector_len, Symbols, block, separated_lines, line_bases, line_bytes);
+            run.block_lines = 1;
+            return run;
+        }
+        run.lines += separated_lines;
+        if (separated_lines != block_lines) return run;
         cursor += block_lines * line_bytes;
+        if (run.block_lines < DENSE_BLOCK_LINES and run.lines >= 2 * @as(usize, run.block_lines)) run.block_lines *= 2;
     }
-    return accepted_lines;
+    return run;
 }
 
-fn denseBlockLines(comptime vector_len: usize, comptime Symbols: type, data: []const u8, start: usize, line_count: usize, line_bases: usize, line_bytes: usize) usize {
-    const sep_len = line_bytes - line_bases;
-    const candidate_lines = switch (sep_len) {
-        1 => separatedLines("\n", data[start..][0 .. line_count * line_bytes], line_bases, line_bytes),
-        2 => separatedLines("\r\n", data[start..][0 .. line_count * line_bytes], line_bases, line_bytes),
-        else => unreachable,
-    };
-    if (candidate_lines == 0) return 0;
-    const block_end = start + candidate_lines * line_bytes;
-    if (Symbols.countOutside(vector_len, data[start..block_end]) == candidate_lines * sep_len) return candidate_lines;
-    var line_index: usize = 0;
-    while (line_index < candidate_lines) : (line_index += 1) {
-        const line_start = start + line_index * line_bytes;
-        if (Symbols.countOutside(vector_len, data[line_start .. line_start + line_bases]) != 0) return line_index;
+fn denseLinesBeforeOutside(comptime vector_len: usize, comptime Symbols: type, block: []const u8, line_count: usize, line_bases: usize, line_bytes: usize) usize {
+    for (0..line_count) |line_index| {
+        if (Symbols.countOutside(vector_len, block[line_index * line_bytes ..][0..line_bases]) != 0) return line_index;
     }
     return 0;
 }
@@ -1583,6 +1595,13 @@ fn anyOutsideWith(comptime vector_len: usize, data: []const u8, comptime inside:
 fn anyVectorized(comptime vector_len: usize, data: []const u8, comptime matches: anytype) bool {
     const Vec = @Vector(vector_len, u8);
     if (data.len < vector_len) {
+        comptime var half = vector_len / 2;
+        inline while (half >= 4) : (half /= 2) {
+            if (data.len >= half) {
+                const Half = @Vector(half, u8);
+                return @reduce(.Or, matches(Half, data[0..half].*) | matches(Half, data[data.len - half ..][0..half].*));
+            }
+        }
         for (data) |byte| {
             if (matches(@Vector(1, u8), .{byte})[0]) return true;
         }
@@ -1709,7 +1728,6 @@ test "[property] - [fasta scanner]: name delimiters match scalar scanning" {
 test "[property] - [fasta scanner]: matches scalar structural boundaries" {
     const line_bases: u32 = 4;
     const line_count = 520;
-    const target_line = 256;
     const cases = [_][]const u8{
         "AAAA\n",
         "AAAA\r\n",
@@ -1724,13 +1742,14 @@ test "[property] - [fasta scanner]: matches scalar structural boundaries" {
             @memcpy(block[line_index * line.len ..][0..line.len], line);
         }
 
-        for (0..line.len + 1) |line_offset| {
+        for ([_]usize{ 0, 1, 2, 7, 255, 256 }) |target_line| for (0..line.len + 1) |line_offset| {
             const mutation_offset = target_line * line.len + line_offset;
             const original = block[mutation_offset];
             for (mutations) |mutation| {
                 block[mutation_offset] = mutation;
 
-                const native = countDenseLines(Bases, block, 0, line_bases, line_bytes);
+                const native = countDenseLines(Bases, block, 0, line_bases, line_bytes, DENSE_BLOCK_LINES).lines;
+                try std.testing.expectEqual(native, countDenseLines(Bases, block, 0, line_bases, line_bytes, 1).lines);
                 const scalar = reference: {
                     for (0..line_count) |line_index| {
                         const row = block[line_index * line.len ..][0..line.len];
@@ -1755,8 +1774,22 @@ test "[property] - [fasta scanner]: matches scalar structural boundaries" {
                 try std.testing.expectEqual(if (invalid) stop_line else line_count, native);
             }
             block[mutation_offset] = original;
-        }
+        };
     }
+}
+
+test "[edge] - [fasta scanner]: a header that ends where a full line would ends the run" {
+    const record = ">r1 text\nACGTACGTACGTACGT\nACGTACG\n";
+    const data = record ** 100;
+    const header = ">r1 text\n".len;
+    var block_lines: u16 = DENSE_BLOCK_LINES;
+    for (0..99) |index| {
+        const run = countDenseLines(Bases, data, index * record.len + header, 16, 17, block_lines);
+        try std.testing.expectEqual(DenseRun{ .lines = 1, .block_lines = 1 }, run);
+        block_lines = run.block_lines;
+    }
+    const long = "ACGTACGTACGTACGT\n" ** 1000;
+    try std.testing.expectEqual(DenseRun{ .lines = 1000, .block_lines = DENSE_BLOCK_LINES }, countDenseLines(Bases, long, 0, 16, 17, 1));
 }
 
 test "[regression] - [fasta scanner]: checks whitespace before a later structural stop" {
@@ -1768,8 +1801,8 @@ test "[regression] - [fasta scanner]: checks whitespace before a later structura
     };
     for (cases) |data| {
         const line_bytes: u32 = if (data[4] == '\r') 6 else 5;
-        try std.testing.expectEqual(@as(usize, 1), countDenseLinesWith(1, Bases, data, 0, 4, line_bytes));
-        try std.testing.expectEqual(@as(usize, 1), countDenseLines(Bases, data, 0, 4, line_bytes));
+        try std.testing.expectEqual(@as(usize, 1), countDenseLinesWith(1, Bases, data, 0, 4, line_bytes, DENSE_BLOCK_LINES).lines);
+        try std.testing.expectEqual(@as(usize, 1), countDenseLines(Bases, data, 0, 4, line_bytes, DENSE_BLOCK_LINES).lines);
     }
 }
 

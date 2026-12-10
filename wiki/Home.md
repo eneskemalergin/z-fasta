@@ -14,60 +14,62 @@
 
 <p align="center"><a href="Installation">Install</a> | <a href="Getting-Started">Five-minute start</a> | <a href="Command-Cheat-Sheet">Cheat sheet</a> | <a href="Troubleshooting">Troubleshooting</a></p>
 
-I built z-fasta to keep four common FASTA jobs in one place: check a file, index it, pull out the records you need, and understand what is inside. When exact behavior matters, this Wiki gets specific about coordinates, sidecars, output, and failure modes.
+I built z-fasta to keep four common FASTA jobs in one place: check a file, index it, pull out the records you need, and understand what is inside. It is a single executable with nothing to install around it.
 
-> [!NOTE]
-> This Wiki documents z-fasta v0.4.2. Run `z-fasta --version` before following version-specific behavior.
+```mermaid
+flowchart LR
+    F[genome.fa] --> V[validate<br/>is the file sound?]
+    F --> I[index<br/>where is each record?]
+    V -. "--fix" .-> C[a repaired copy]
+    I --> X[(genome.fa.zfi)]
+    X --> G[get<br/>records and regions]
+    X --> S[stats<br/>lengths and<br/>composition]
+    classDef idx fill:#f7a41d,stroke:#f7a41d,color:#1f2328
+    class X idx
+```
 
-## Start with this workflow
+<p align="center"><sub><b>Figure 1.</b> The four commands. <code>validate</code> needs only the FASTA. <code>get</code> and <code>stats</code> read the FASTA too, and need the index in the middle to find their way in it.</sub></p>
 
 ```bash
-z-fasta validate reference.fa
-z-fasta index reference.fa
-z-fasta get reference.fa chr1:1000-2000
-z-fasta stats reference.fa
+z-fasta validate genome.fa
+z-fasta index genome.fa
+z-fasta get genome.fa chr1:1000-2000
+z-fasta stats genome.fa
 ```
 
-Four commands take you from an unfamiliar reference to a checked, indexed, queryable file. The extraction uses 1-based inclusive coordinates.
+> [!NOTE]
+> This Wiki documents z-fasta v0.4.3. `z-fasta --version` prints yours.
 
-```text
-reference.fa
-    |
-    +-> validate
-    |
-    +-> index -> reference.fa.zfi
-                       |
-                       +-> get   -> selected FASTA
-                       |
-                       +-> stats -> sequence report
-```
+## Where to start
 
-## What are you here to do?
+New here? [Install z-fasta](Installation), then follow [Getting started](Getting-Started), which runs all four commands on one small file.
 
-- **Try z-fasta for the first time:** [Install it](Installation), then work through the [five-minute example](Getting-Started).
-- **Extract a sequence or interval:** Start with [Extracting sequences](Extracting-Sequences) for records, regions, names files, and transforms.
-- **Use BED or preserve feature strand:** Go to [BED and strand workflows](BED-and-Strand-Workflows). It keeps the two coordinate systems explicit.
-- **Understand or clean up an odd FASTA:** Read [Validation and repair](Validation-and-Repair) before changing the source.
-- **Share an index with FAI-based tools:** Read [Index formats](Index-Formats) before choosing `--emit-fai`.
-- **Recover from an error:** Match the stderr message in [Troubleshooting](Troubleshooting).
+**Use it**
 
-## Why use z-fasta?
+- [Validation and repair](Validation-and-Repair): what is wrong with a file, and a copy with a clean layout.
+- [Indexing](Indexing): the index `get` and `stats` need, and one for other tools.
+- [Extracting sequences](Extracting-Sequences): records, regions, lists of names, and the other strand.
+- [BED and strand workflows](BED-and-Strand-Workflows): intervals from a table.
+- [Statistics](Statistics): N50, GC, and the rest of the report.
+- [Zig package](Library): the same rules inside a Zig program.
 
-- One dependency-free executable for Linux and macOS on x86_64 and arm64.
-- Default `.zfi` indexes embed names, source identity, and side tables for messy records.
-- Positional GET behavior is checked for byte equality with `samtools faidx` on the verified path.
-- BED, names, reverse-complement, and messy-layout extraction have dedicated correctness coverage.
-- Stats scans indexed sequence spans and reports nucleotide or protein composition, Nx, auN, quartiles, and extrema.
-- Validate counts every documented structure, identifier, alphabet, and layout problem in one streaming pass, then can write a repaired copy to a separate file.
+**Understand it**
 
-## Know the boundary
+- [FASTA records](FASTA-Records): what z-fasta takes for a name, a base, and a record.
+- [Index formats](Index-Formats): how a base is found without reading the file.
+- [Coordinates and sequence names](Coordinates-and-Sequence-Names): counting from 1, counting from 0, and names full of colons.
+- [Performance and correctness](Performance-and-Correctness): how fast, how much memory, and how it is checked.
+- [Limits and supported formats](Limits-and-Supported-Formats): the edges, with their numbers.
+- [Choosing a FASTA tool](Choosing-a-FASTA-Tool): when samtools, bedtools, or SeqKit is the better choice.
 
-I intentionally keep z-fasta focused on uncompressed FASTA. FASTQ has its own project, [z-fastq](https://github.com/eneskemalergin/z-fastq), with the same focus on speed, low memory use, and portability. gzip and BGZF input have no release target yet; [Zipir](https://github.com/eneskemalergin/zipir), the gzip implementation z-fastq reads through, is where that work would start. If your workflow starts outside that boundary, [Choosing a FASTA tool](Choosing-a-FASTA-Tool) will save you time.
+**Look it up**
 
-## The reading path I recommend
+- [Command cheat sheet](Command-Cheat-Sheet): every option and exit status.
+- [Recipes](Recipes): commands for common jobs.
+- [Troubleshooting](Troubleshooting): from an error to its fix.
+- [Error diagnostics](Error-Diagnostics): the JSON report and every error code.
+- [FAQ](FAQ): short answers.
 
-1. [Install the binary](Installation).
-2. [Run the first workflow](Getting-Started).
-3. Keep the [command cheat sheet](Command-Cheat-Sheet) nearby.
-4. Open a command page when the basic workflow needs more control.
-5. Use the concept pages when index choice, coordinates, identifiers, or classification affect correctness.
+## What it leaves out
+
+I intentionally keep z-fasta focused on uncompressed FASTA. FASTQ has its own project, [z-fastq](https://github.com/eneskemalergin/z-fastq), with the same focus on speed, low memory use, and portability. gzip and BGZF input have no release target yet; [Zipir](https://github.com/eneskemalergin/zipir), the gzip implementation z-fastq reads through, is where that work would start.

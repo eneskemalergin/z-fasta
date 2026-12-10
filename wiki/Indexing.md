@@ -1,127 +1,131 @@
 # Indexing
 
-Index once, then GET and stats can jump to the sequence bytes they need. I recommend the default `.zfi` when z-fasta is the only consumer. Validate does not need an index; `validate --index` checks that an existing one still describes its FASTA.
+`index` reads a FASTA from start to finish and writes down where every record is, so `get` and `stats` never have to go looking. It runs once per file, and again whenever the file changes.
 
-## Build the default `.zfi`
-
-```bash
-z-fasta index genome.fa
-```
-
-The command writes `genome.fa.zfi` and reports the retained sequence count to stderr.
-
+<!-- file: example.fa -->
 ```text
-wrote genome.fa.zfi (N sequences)
-```
-
-Use `.zfi` unless another program explicitly asks for `.fai`. It embeds identifiers, stores source size and mtime, and adds per-line side tables when fixed byte geometry is unsafe.
-
-## Emit a compatible `.fai`
-
-```bash
-z-fasta index --emit-fai genome.fa > genome.fa.fai
-```
-
-`.fai` is written to stdout. Name the redirected file `<fasta>.fai` so z-fasta can find it when `.zfi` is absent.
-
-> [!IMPORTANT]
-> `.fai` succeeds only when every retained record has fixed line geometry. Use default `.zfi` indexing for mixed widths, interior blank lines, trailing sequence whitespace, or mixed line endings.
-
-Before writing stdout, z-fasta scans into an exclusive temporary spool. A scan failure does not replay a partial index. Shell redirection may still create an empty destination file.
-
-For an ordinary FASTA the rows match `samtools faidx`. They differ where the two tools apply different rules:
-
-- duplicate identifiers: z-fasta writes a row for every record, samtools keeps the first and warns;
-- identifiers: z-fasta's starts right after `>` and ends at a space, tab, CR, or LF, so `>\tseq` gives an empty identifier; samtools skips leading whitespace and ends at any whitespace byte;
-- a file with no record that has bases: z-fasta fails with `index.no_indexable_records`, samtools writes an empty `.fai`;
-- layouts: z-fasta accepts a header at the end of the file without a newline and a blank line before a record's first bases, which samtools refuses, and refuses a CRLF record whose last line holds one base more than the others, which samtools accepts by reading that base where the CR would be.
-
-## What counts as a sequence name
-
-Given this header:
-
-```fasta
 >chr1 chromosome one
+ACGTACGTAC
+GGCCTTAAGG
+TTGCA
+>chr2
+GATTACAGAT
+TACA
 ```
 
-The indexed identifier is `chr1`. Parsing stops at the first space, tab, CR, LF, or end of file. Header descriptions are not lookup keys.
-
-Identifiers are byte strings and do not need to be valid UTF-8. The maximum identifier length is 65535 bytes.
-
-## Empty records
-
-Records with no sequence symbols are skipped:
-
-```fasta
->empty
->kept
-ACGT
+```console
+$ z-fasta index example.fa
+wrote example.fa.zfi (2 sequences)
+$ ls example.fa*
+example.fa
+example.fa.zfi
 ```
 
-The index contains only `kept`. Validate still reports `empty` as a `fasta.empty_record` warning.
+The new file sits beside the FASTA and carries its whole name, `example.fa.zfi`. The message goes to standard error, so standard output stays empty. A record with no bases is skipped and a repeated name is kept ([FASTA records](FASTA-Records#empty-and-repeated-records)).
 
-## Duplicate identifiers
+[An index for other tools](#an-index-for-other-tools) | [Differences from samtools](#differences-from-samtools) | [Safe to run again](#safe-to-run-again) | [Check an index](#check-an-index-against-its-fasta)
 
-Indexing keeps every non-empty record in file order, duplicate identifiers included, so stats counts them all. GET resolves a duplicate identifier to its first record; the [Zig package](Library) reaches later ones by ordinal. `validate` reports each duplicate as `fasta.duplicate_identifier`. If every record needs retrieval by name, rename the duplicates in the FASTA.
+## An index for other tools
 
-## Uniform and non-uniform records
+samtools, bedtools, pyfaidx, and IGV read the `.fai` format. `--emit-fai` prints one to standard output, so you choose where it goes. Name it after the FASTA and every tool, z-fasta included, will find it:
 
-A record is uniform when byte offsets can use one line formula. These ordinary cases stay uniform:
-
-- equal-width sequence lines;
-- a shorter final line;
-- a final line without a newline;
-- a final CRLF line after an LF body when base width remains valid.
-
-These cases require a `.zfi` side table:
-
-- an interior line with a different base width;
-- a final line wider than the established width;
-- trailing spaces or tabs on sequence lines;
-- an interior blank line;
-- an interior LF and CRLF width change.
-
-Read [Index formats](Index-Formats) for the operational difference.
-
-## Publication safety
-
-The default path builds `.zfi` in an independent temporary file beside the destination. It checks that the source path still has the original size and mtime before replacing `<fasta>.zfi` with the completed file. A handled scan or output failure preserves an existing index and removes temporary output.
-
-The `.fai` path also checks source size and mtime before replaying its spool to stdout. If the source changes during either workflow, indexing fails.
-
-Large `.zfi` inputs may also use temporary files for names and side tables. Spool files use the first writable directory from `TMPDIR`, `TEMP`, or `TMP`, then `/tmp` on Linux and macOS, then the current directory. Temporary disk use grows with the staged index data.
-
-## Duplicate sidecars
-
-You may keep both `genome.fa.zfi` and `genome.fa.fai`. GET and stats always choose `.zfi` when it exists. `.fai` is considered only when `.zfi` is absent.
-
-## Recommended workflows
-
-### z-fasta only
-
-```bash
-z-fasta validate genome.fa
-z-fasta index genome.fa
+```console
+$ z-fasta index --emit-fai example.fa > example.fa.fai
+$ cat example.fa.fai
+chr1	25	21	10	11
+chr2	14	55	10	11
 ```
 
-### Shared with FAI-based tools
+[Index formats](Index-Formats#how-an-index-finds-a-base) explains the columns.
 
-```bash
-z-fasta validate --strict genome.fa
-z-fasta index --emit-fai genome.fa > genome.fa.fai
+A `.fai` can only describe a record whose lines all have the same width, apart from a shorter last one. When one does not, `index` says which record and why, and prints nothing:
+
+<!-- file: uneven.fa -->
+```text
+>chr1 uneven lines
+ACGTAC
+GTACGTACGT
+ACG
 ```
 
-If `.fai` emission rejects the layout, normalize a separate copy:
-
-```bash
-z-fasta validate --fix -o genome.clean.fa genome.fa
-z-fasta validate --strict genome.clean.fa
-z-fasta index --emit-fai genome.clean.fa > genome.clean.fa.fai
+```console
+$ z-fasta index --emit-fai uneven.fa
+error [index.nonuniform_fai] index: "uneven.fa" offset=0 record=1: Record has a nonuniform layout that FAI cannot represent. reason=wider_line expected=line_bases=6 line_bytes=7 observed=line_bases=10 line_bytes=11
+hint: Use ZFI for sequence layout that FAI cannot represent.
+$ echo $?
+1
 ```
+
+There are two ways on. If only z-fasta will read the file, a plain `z-fasta index` takes any layout. If another tool needs the `.fai`, make a copy with even lines and index that:
+
+```console
+$ z-fasta validate --fix -o even.fa uneven.fa
+WARNINGS uneven.fa: 0 errors in 0 codes, 1 warning in 1 code; 0 of 1 record with errors, 1 with warnings
+warning [format.inconsistent_wrapping] 1 record; first at line 3 column 1, record 1 "chr1": Sequence line width differs from the record's wrap width. expected_width=6 actual_width=10
+complete: examined 41 bytes, 4 lines, 1 record, 19 symbols; nucleotide alphabet chosen from 19 symbols
+$ z-fasta index --emit-fai even.fa
+chr1	19	19	19	20
+```
+
+> [!NOTE]
+> The shell creates `example.fa.fai` before z-fasta starts, so a refused run leaves an empty file behind. Check the exit status before using it.
+
+## Differences from samtools
+
+On an ordinary FASTA the rows are the ones `samtools faidx` writes. The two tools part ways on a few edges:
+
+- **Repeated names.** z-fasta writes a row for every record. samtools keeps the first and warns.
+- **Names after a space.** For `> chr1`, z-fasta reads an empty identifier. samtools skips the space and reads `chr1`.
+- **Spaces at the end of lines.** samtools indexes a record when every full line ends in the same number of them. z-fasta refuses to write a `.fai` for any.
+- **Layouts.** z-fasta accepts a file whose last record is empty, and a blank line before a record's first bases; samtools refuses both. When CRLF lines are followed by a last line that ends in a plain LF and holds one base more, samtools takes that base for the place of the carriage return and accepts the record; z-fasta refuses it.
+
+## Safe to run again
+
+A `.zfi` is written to a temporary file in the same folder and renamed into place only when it is complete, so a run that fails or is interrupted leaves the old index as it was. A replaced index keeps its permissions. If the FASTA changes size or modification time during the run, `index` stops with `input.changed` and publishes nothing.
+
+`--emit-fai` has the same care: the rows go to a temporary file first and reach standard output only after the whole FASTA has been read.
+
+Large inputs use temporary disk space for names and side tables, in the first writable folder of `TMPDIR`, `TEMP`, `TMP`, `/tmp`, and the current folder.
+
+## Check an index against its FASTA
+
+An index can have the right date and size and still be wrong, for example after a copy that mixed two versions of a genome. `validate --index` reads the whole FASTA and compares every record with its entry:
+
+```console
+$ z-fasta validate --index example.fa
+OK example.fa: no findings
+complete: examined 71 bytes, 7 lines, 2 records, 39 symbols; nucleotide alphabet chosen from 39 symbols; zfi index: 2 of 2 entries matched
+$ echo $?
+0
+```
+
+By default it checks the index `get` would use. `--index=PATH` names another one. Here is a `.fai` whose first row has the wrong length:
+
+```console
+$ sed 's/25/24/' example.fa.fai > wrong.fai
+$ z-fasta validate --index=wrong.fai example.fa
+INVALID example.fa: 1 error in 1 code, 0 warnings in 0 codes; 1 of 2 records with errors, 0 with warnings
+error [pair.sequence_length_mismatch] 1 record; first at line 1 column 1, record 1 "chr1": Indexed sequence length differs from the FASTA. indexed_length=24 observed_length=25
+complete: examined 71 bytes, 7 lines, 2 records, 39 symbols; nucleotide alphabet chosen from 39 symbols; fai index: 2 of 2 entries matched
+$ echo $?
+1
+```
+
+| Code                             | The index and the FASTA disagree on              |
+| -------------------------------- | ------------------------------------------------ |
+| `pair.record_missing_from_index` | a record the index lacks                         |
+| `pair.record_missing_from_fasta` | an entry the FASTA has no record for             |
+| `pair.sequence_length_mismatch`  | the number of bases                              |
+| `pair.sequence_offset_mismatch`  | the byte of the first base                       |
+| `pair.line_geometry_mismatch`    | the line width, or whether the lines are even    |
+| `pair.side_table_mismatch`       | a line in the side table                         |
+
+Each is an error, counted once per record, and each means `get` could return the wrong bases. Rebuild the index. Two differences are not reported, because they are not faults: a record without bases, which no index holds, and later records with a repeated name, which samtools leaves out.
+
+A missing or [stale](Index-Formats#stale-indexes) index stops the check before it starts. A damaged row or entry stops it at that record: the report then begins with `INTERRUPTED`, and the reason is on standard error. `--index` needs a file and cannot check standard input.
 
 ## Related pages
 
-- [Index formats](Index-Formats)
-- [Validation and repair](Validation-and-Repair)
-- [Troubleshooting](Troubleshooting)
-- [Limits and supported formats](Limits-and-Supported-Formats)
+- [Index formats](Index-Formats): what the two formats hold, which one is used when both exist, and why.
+- [Extracting sequences](Extracting-Sequences): what the index is for.
+- [Troubleshooting](Troubleshooting): the index errors, by symptom.

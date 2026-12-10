@@ -1,157 +1,153 @@
 # Extracting Sequences
 
-Use GET when you know the record names or intervals you want. It reads an existing index and writes complete records or 1-based inclusive regions to stdout, wrapped at 60 symbols per line.
+`get` copies named pieces out of an indexed FASTA: whole records, regions of them, or a list of either, in the order you ask. It reads only those pieces, so taking a gene out of a human genome takes about as long as taking one out of a virus.
 
-## Choose one request source
-
+<!-- file: example.fa -->
 ```text
-z-fasta get <file.fasta> [options] <region> [region ...]
-z-fasta get <file.fasta> [options] --names <file.txt|->
-z-fasta get <file.fasta> [options] --bed <file.bed|->
+>chr1 chromosome one
+ACGTACGTAC
+GGCCTTAAGG
+TTGCA
+>chr2
+GATTACAGAT
+TACA
 ```
 
-Positional regions, `--names`, and `--bed` are mutually exclusive request sources.
-
-## Complete records
-
-```bash
-z-fasta get genome.fa chr1
+```console
+$ z-fasta index example.fa
+wrote example.fa.zfi (2 sequences)
+$ z-fasta get example.fa chr2 chr1:3-6
+>chr2
+GATTACAGATTACA
+>chr1:3-6
+GTAC
 ```
 
-```fasta
+A bare name is a whole record. `chr1:3-6` is bases 3 to 6, counted from 1 with both ends included. Requests come out in the order given, and asking twice prints twice. `get` does not build a missing index; run [`z-fasta index`](Indexing) first.
+
+[Ways to ask](#ways-to-ask) | [A list of names](#a-list-of-names) | [The other strand](#the-other-strand) | [What comes out](#what-comes-out) | [When a request fails](#when-a-request-fails) | [A summary](#a-summary)
+
+## Ways to ask
+
+One run takes its requests from one place:
+
+- **The command line**, for a handful: up to 1,024 names or regions.
+- **`--names FILE`**, for whole records from a list.
+- **`--bed FILE`**, for intervals from a table, with any number of rows. It has [its own page](BED-and-Strand-Workflows).
+
+`-` in place of a file name reads standard input. [Coordinates and sequence names](Coordinates-and-Sequence-Names) covers open-ended regions, regions past the end, and names that contain colons.
+
+## A list of names
+
+One name per line. Empty lines and lines that start with `#` are skipped, and either kind of line ending works:
+
+<!-- file: wanted.txt -->
+```text
+# the short one first
+chr2
+chr1
+```
+
+```console
+$ z-fasta get example.fa --names wanted.txt
+>chr2
+GATTACAGATTACA
 >chr1
-ACGT...
+ACGTACGTACGGCCTTAAGGTTGCA
+$ grep '>' example.fa | cut -d ' ' -f 1 | tr -d '>' | z-fasta get example.fa --names -
+>chr1
+ACGTACGTACGGCCTTAAGGTTGCA
+>chr2
+GATTACAGATTACA
 ```
 
-The output header uses the indexed identifier, not the original description.
+Every other byte of the line belongs to the name, trailing spaces included, and `chr1:3-6` in a list means a record called `chr1:3-6`, not a region.
 
-## Regions
+## The other strand
 
-```bash
-z-fasta get genome.fa chr1:1000-2000
+Three options turn the output around. They are for nucleotide sequence and exclude each other:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/orientations-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/orientations-light.png">
+    <img alt="Bases 14 to 20 of chr1, CTTAAGG, and what each option makes of them. Reverse-only gives GGAATTC. Complement-only gives GAATTCC. Rc gives CCTTAAG. The base that was first is highlighted in each row." src="assets/orientations-light.png" width="760">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 1.</b> <code>chr1:14-20</code> under each option. The highlighted cell is the same base in every row: it moves when the order turns, and changes letter when the bases are complemented.</sub></p>
+
+```console
+$ z-fasta get example.fa chr1:14-20 --rc
+>chr1:14-20
+CCTTAAG
+$ z-fasta get example.fa chr1:14-20 --rc --annotate-rc
+>chr1:14-20 (reverse complement)
+CCTTAAG
 ```
 
-Regions are 1-based inclusive. `1000-2000` contains 1001 symbols. Bounds are plain ASCII digits; a suffix with a sign, `_`, or spaces does not parse as a range and stays part of the name.
+`--rc` gives the reverse complement, which is what "the other strand" usually means. The header does not say so unless you add `--annotate-rc`. Ambiguity codes are complemented too, case is kept, and `U` becomes `A`.
 
-Open-ended ranges continue through record end:
+Complementing a protein would print nonsense, so `get` refuses. It decides from the record's first 256 symbols, by the [90 percent rule](FASTA-Records#nucleotide-or-protein):
 
-```bash
-z-fasta get genome.fa chr1:1000-
-```
-
-Start must be at least 1 and no greater than sequence length. End must be at least start.
-
-> [!NOTE]
-> An end beyond sequence length is clamped for extraction, but the FASTA header preserves the requested end to match samtools-faidx behavior.
-
-## Several regions
-
-```bash
-z-fasta get genome.fa \
-  chr1:1-100 \
-  chr2:500-900 \
-  chrX \
-  > selected.fa
-```
-
-Requests are emitted in command-line order. One invocation loads the index once, and neighboring requests may share a bounded disk read. Positional input accepts at most 1024 regions.
-
-For a larger interval set, I recommend BED.
-
-## Names files
-
-```bash
-z-fasta get proteins.fa --names accessions.txt > selected.fa
-```
-
-A names file is the simplest choice when you want complete records. Put one literal identifier on each line:
-
+<!-- file: protein.fa -->
 ```text
-# mitochondrial proteins
-YP_003024026.1
-YP_003024027.1
+>insulin
+MALWMRLLPLLALLALWGPDPAAAFVNQHL
 ```
 
-Blank lines and lines beginning with `#` are skipped. CRLF is accepted. Other whitespace is significant and is not trimmed.
-
-Names files do not parse coordinate suffixes. A line `chr1:1-100` looks for a record whose literal identifier contains those bytes.
-
-Read names from stdin:
-
-```bash
-printf 'chr1\nchr2\n' | z-fasta get genome.fa --names -
+```console
+$ z-fasta index protein.fa
+wrote protein.fa.zfi (1 sequences)
+$ z-fasta get protein.fa insulin:1-10 --rc
+error [transform.complement_on_protein] get: "positional requests" request=1: Cannot complement the sampled protein sequence. transform=reverse=true complement=true classification=protein sample=symbols=30 rule=nucleotide_above_90_percent interval=start=1 end=30 request=1 identifier="insulin"
+hint: Select a transform appropriate for the sampled sequence type.
+$ z-fasta get protein.fa insulin:1-10 --reverse-only
+>insulin:1-10
+LPLLRMWLAM
 ```
 
-Names input streams in reusable batches and has no whole-input row limit.
+`--reverse-only` works on anything.
 
-With a `.zfi`, GET finds each identifier through the index's name table and checks the index header, source identity, and layout plus every record and side table a request uses, so its time and memory depend on the requests, not on the index size. Run `z-fasta validate --index` to check every entry. Repeated requests still produce repeated output.
+## What comes out
 
-With a `.fai`, seekable names and BED files are read twice: first to collect unique requested identifiers, then to emit requests in their original order. GET reads the `.fai` until it has the first line for every requested identifier, and checks and keeps only those lines, so lookup memory grows with the unique requested identifiers. Stdin and named FIFOs map the whole `.fai` into a name map because their requests cannot be replayed; each line is still parsed and checked only when a request uses it.
+Sequence lines are 60 symbols long, whatever the width of the input. The header is `>name` for a whole record and `>name:start-end` for a region, without the description.
 
-## Identifiers containing colons
+The bases are the ones `samtools faidx` prints. The text around them differs in three ways:
 
-GET checks the rightmost colon for a valid decimal coordinate suffix. This keeps Ensembl-style identifiers usable:
+- samtools keeps the record's own line width; z-fasta always uses 60.
+- samtools repeats the region as you typed it; z-fasta writes it out in full, so `chr1:20-` is headed `>chr1:20-25`.
+- For a region that starts past the end of the record, samtools prints an empty record and exits 0; z-fasta stops with an error.
 
-```bash
-z-fasta get genome.fa 'chromosome:GRCh38:1:1:248956422:1'
-z-fasta get genome.fa 'chromosome:GRCh38:1:1:248956422:1:100-200'
+`get` copies symbols without judging them. If a sequence line holds a `>` in the middle, the new wrapping can put it at the start of a line, where the next program takes it for a header. [`validate`](Validation-and-Repair) reports such files.
+
+## When a request fails
+
+The first request that cannot be answered stops the run with exit status 1. By then, earlier ones may already have been written:
+
+```console
+$ z-fasta get example.fa chr2 chr9 > out.fa
+error [request.sequence_not_found] get: "positional requests" request=2: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier="chr9"
+hint: Correct the reported request or select the intended index.
+$ echo $?
+1
+$ cat out.fa
 ```
 
-An invalid or overflowing suffix makes the whole token a literal identifier.
+On the command line, every request is checked before anything is written, so `out.fa` is empty. A names file or a BED table is worked through in batches, so with thousands of requests `out.fa` can hold part of the answer, and end in the middle of a record. Look at the exit status, or write to a temporary file and rename it on success ([Recipes](Recipes#publish-only-a-complete-result)).
 
-## Reverse, complement, and reverse-complement
+## A summary
 
-```bash
-z-fasta get genome.fa chr1:100-200 --rc
-z-fasta get genome.fa chr1:100-200 --reverse-only
-z-fasta get genome.fa chr1:100-200 --complement-only
+`--summary` adds one line on standard error, after a run that succeeded:
+
+```console
+$ z-fasta get example.fa chr2 chr1:3-6 --summary > out.fa
+summary: regions=2 total_bases=18 elapsed_s=[..] regions_per_s=[..]
 ```
 
-These flags are mutually exclusive.
-
-- `--rc`: reverse order and complement.
-- `--reverse-only`: reverse order without complementing.
-- `--complement-only`: complement without changing order.
-
-The complement map covers uppercase and lowercase IUPAC nucleotide symbols and maps `U/u` to `A/a`. Unknown bytes pass through the table, but complement-based transforms first classify the record's first 256 bases (the whole record when shorter), and fail when that sample classifies as protein. Every request on a record gets the same verdict, whatever region it asks for. Gap (`-`) and stop (`*`) bytes are left out of the count, so a gapped nucleotide alignment can be complemented. Reverse-only remains available for protein.
-
-## Annotate transformed headers
-
-```bash
-z-fasta get genome.fa chr1:100-200 --rc --annotate-rc
-```
-
-The final header receives one of these suffixes:
-
-```text
- (reverse complement)
- (reverse)
- (complement)
-```
-
-Identity output has no annotation. `--annotate-rc` requires a global transform or strand-aware BED input.
-
-## Summary output
-
-```bash
-z-fasta get genome.fa --names ids.txt --summary \
-  > selected.fa \
-  2> selected.summary.txt
-```
-
-The summary includes region count, total bases, elapsed seconds, and regions per second. Timing starts before index loading and includes request acquisition.
-
-If any request fails, no summary is printed. Names and BED streams may already have written output before a later failure; output is flushed in 64 KiB blocks, so it can end inside a record.
-
-## Output compatibility
-
-Positional output has the same bases as `samtools faidx`, with end clamping and request order alike. Two things differ: GET always wraps at 60 symbols, while samtools wraps at the record's own line width; and GET writes a canonical header (`chr1:3-` prints as `>chr1:3-14`, `chr1:03-05` as `>chr1:3-5`), while samtools echoes the request text. For a FASTA wrapped at 60 and canonical requests the bytes are identical. Names and BED behavior has separate peer and project correctness coverage.
-
-GET copies the symbols it indexed, so a `>` byte inside a sequence line can land at the start of an output line, where a FASTA reader takes it for a header. `validate` reports each such byte as `fasta.sequence_header_marker`.
+The clock starts before the index is opened. A failed run prints no summary.
 
 ## Related pages
 
-- [Coordinates and sequence names](Coordinates-and-Sequence-Names)
-- [BED and strand workflows](BED-and-Strand-Workflows)
-- [Troubleshooting](Troubleshooting)
-- [Recipes](Recipes)
+- [BED and strand workflows](BED-and-Strand-Workflows): thousands of intervals, and features on the minus strand.
+- [Recipes](Recipes): these commands inside pipelines.
+- [Troubleshooting](Troubleshooting#sequence-not-found): when a name you can see in the file is not found.

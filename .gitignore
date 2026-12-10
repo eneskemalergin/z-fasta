@@ -19,25 +19,18 @@ venv/
 .coverage
 htmlcov/
 
-# Tool binaries / build outputs (install logic and zebrac stay tracked)
-.peer-tools/
-tools/bin/
-tools/lib/
-tools/src/
-tools/build/
-tools/venv/
+# Benchmark tools: what tools/install.sh and the wrappers build
+/tools/bin/
+/tools/.local/
+/tools/venv/
+/tools/wrappers/target/
 
-# Bench: downloads, on-demand fixtures, raw results (keep figures for REPORT.md)
-# Use results/* (not **) so !figures/ can re-include; ** blocks parent re-include.
-bench/*/data/**
-bench/index/edge_cases/
-bench/*/results/*
-!bench/*/results/figures/
-bench/shared/cache/**
-bench/baselines/
-bench/*/.verify*/
-bench/*/.fixture*/
-bench/*/.bench*/
+# Benchmarks: inputs, builds, and raw results; the pages and their PNG figures are kept
+/bench/data/
+/bench/cache/
+/bench/*/results/*
+!/bench/*/results/figures/
+/bench/**/*.svg
 
 # Generated indexes (testing / local runs)
 *.fai

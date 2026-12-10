@@ -1,0 +1,32 @@
+{
+  "sources": [
+    {
+      "id": "human-genome",
+      "release": "GRCh38 primary assembly, Ensembl 113",
+      "url": "https://ftp.ensembl.org/pub/release-113/fasta/homo_sapiens/dna/Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz",
+      "bytes": 3151425851,
+      "sha256": "1e74081a49ceb9739cc14c812fbb8b3db978eb80ba8e5350beb80d8ad8dfef3b"
+    },
+    {
+      "id": "human-transcripts",
+      "release": "GENCODE 46",
+      "url": "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_46/gencode.v46.transcripts.fa.gz",
+      "bytes": 480983019,
+      "sha256": "8a8649181347d5ff093414f22b93f5e8c8d6320f664c0b1d9d11497d63cc009a"
+    },
+    {
+      "id": "human-proteome",
+      "release": "UniProt UP000005640",
+      "url": "https://ftp.uniprot.org/pub/databases/uniprot/current_release/knowledgebase/reference_proteomes/Eukaryota/UP000005640/UP000005640_9606.fasta.gz",
+      "bytes": 13731881,
+      "sha256": "2329a517bec9bd7269f9ce3b9252d8b959ae98bc41405a945c2d6134b284d5a0"
+    },
+    {
+      "id": "swissprot",
+      "release": "UniProt 2026_03",
+      "url": "https://ftp.uniprot.org/pub/databases/uniprot/current_release/knowledgebase/complete/uniprot_sprot.fasta.gz",
+      "bytes": 288201213,
+      "sha256": "1372f18e218d761027616bf17479bcf450b30314fc0a8095fcb0e97e85d6ecf9"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "pool": "human-transcripts",
+  "shapes": [
+    {"id": "size-1m", "bytes": 1048576, "records": 100},
+    {"id": "size-10m", "bytes": 10485760, "records": 100},
+    {"id": "size-100m", "bytes": 104857600, "records": 100},
+    {"id": "size-1g", "bytes": 1073741824, "records": 100},
+    {"id": "records-1k", "bytes": 104857600, "records": 1000},
+    {"id": "records-10k", "bytes": 104857600, "records": 10000},
+    {"id": "records-100k", "bytes": 104857600, "records": 100000},
+    {"id": "records-1m", "bytes": 104857600, "records": 1000000},
+    {"id": "uneven", "bytes": 104857600, "records": 100000, "widths": [60, 47, 60, 71, 33]}
+  ]
+}

@@ -1,548 +1,301 @@
 #!/usr/bin/env bash
-# Validate benchmark: correctness against index, samtools faidx, and seqkit, then performance.
-# Usage: bash bench/validate/run.sh [options]   (ZFASTA, ZEBRAC select the binaries)
-#   --runs N --warmup N --duration MS      sampling (defaults 5, 3, 5000)
-#   --skip-tests --skip-benchmarks --skip-report   (--skip-messy is accepted and ignored; the messy checks always run)
-# Results go to results/, the report to REPORT.md.
+# Benchmark: validating FASTA files.
+source "$(dirname -- "$0")/../lib/bench.sh"
 
-set -euo pipefail
+job "validating FASTA files"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BENCH_ROOT="$(dirname "$SCRIPT_DIR")"
-RESULTS_DIR="$SCRIPT_DIR/results"
-DATA_DIR="$BENCH_ROOT/shared/data"
-WORK_DIR="$SCRIPT_DIR/data/work"
-CRAFTED_DIR="$SCRIPT_DIR/data/crafted"
-FIXTURE_DIR="$BENCH_ROOT/shared/cache/messy_fixtures"
-MESSY_DIR="$BENCH_ROOT/shared/cache/messy_perf"
+lane z-fasta subject
+lane seqkit partial "\`seq -v\` checks letters against the alphabet it is told, and writes every record out again"
+lane samtools partial "\`faidx\` checks that lines are even, since an index depends on it"
 
-source "$BENCH_ROOT/shared/runner_common.sh"
+family valid "a valid file"
+command z-fasta "{bin} validate {in}"
+command seqkit "{bin} seq -v -t {type} -j 1 {in}"
+command samtools "{bin} faidx {link}" outputs=.fai
+input "$REAL_SOURCES"
+input "$SIZE_SWEEP"
+input records-1k,records-10k,records-100k,records-1m
 
-RUNS=5
-WARMUP=3
-ZEBRAC_DURATION_MS="${ZEBRAC_DURATION_MS:-5000}"
-DO_TESTS=true
-DO_BENCHMARKS=true
-DO_REPORT=true
+family index "a valid file together with its index"
+command z-fasta "{bin} validate --index={in}.fai {in}"
+input "$REAL_SOURCES"
 
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        --runs) RUNS="$2"; shift 2 ;;
-        --warmup) WARMUP="$2"; shift 2 ;;
-        --duration) ZEBRAC_DURATION_MS="$2"; shift 2 ;;
-        --skip-tests) DO_TESTS=false; shift ;;
-        --skip-benchmarks) DO_BENCHMARKS=false; shift ;;
-        --skip-messy) shift ;;
-        --skip-report) DO_REPORT=false; shift ;;
-        -h|--help)
-            sed -n '2,/^set -euo pipefail$/{/^#/s/^# \{0,1\}//p}' "$0"
-            exit 0
-            ;;
-        *) echo "Unknown option: $1" >&2; exit 1 ;;
-    esac
-done
+family fix "a file with uneven lines, rewrapped at 60"
+command z-fasta "{bin} validate --fix -o {link}.fixed {link}" outputs=.fixed
+command seqkit "{bin} seq -w 60 -j 1 {link}" stdout=.fixed
+input uneven
 
-PYTHON="$(report_python)"
-LAYOUT_CODES=",format.inconsistent_wrapping,format.sequence_whitespace,format.blank_sequence_line,format.mixed_line_endings,"
-FIXTURES=(uniform mixed_widths trailing_whitespace blank_lines mixed_crlf)
-VARIANTS=(mixed_widths trailing_whitespace mixed_crlf all_messy)
-DATASETS=(Genome Transcriptome Proteome)
+case_params() { # family source params
+    [[ "$1" == valid ]] || return 0
+    case "$2" in human-proteome | swissprot) echo type=protein ;; *) echo type=dna ;; esac
+}
+case_paths() { if [[ "$1" == index ]]; then printf '%s %s.fai\n' "$2" "$2"; else printf '%s\n' "$2"; fi; }
+rewrapped() { # fasta: every sequence on lines of 60
+    awk '/^>/ { flush(); print; next } { sub(/[ \t\r]+$/, ""); s = s $0 } END { flush() }
+        function flush(  i) { for (i = 1; i <= length(s); i += 60) print substr(s, i, 60); s = "" }' "$1" | cksum
+}
+fact() {
+    if [[ "$FAMILY" == fix ]]; then
+        if [[ "$RC" != 0 ]]; then reject_code
+        elif [[ "$(cksum <"$LINK.fixed")" == "$(rewrapped "${IN%% *}")" ]]; then echo accept
+        else echo "wrong: other bytes"; fi
+    elif [[ "$RC" == 0 ]]; then echo accept
+    # z-fasta exits 2 when it has warnings and no error.
+    elif [[ "$LANE:$RC" == z-fasta:2 ]]; then echo warns
+    else echo reject; fi
+}
 
-PASS=0
-FAIL=0
-declare -A SUMMARY=()
+# --- edge cases ---------------------------------------------------------------
+# Valid files that look unusual: a validator that stops on one cries wolf.
+VALID_EDGES="$CACHE/edges/validate"
+edge_rows() {
+    cat <<'ROWS'
+lower	accept	dna	>a\nACGTacgtnnGG\n	lowercase bases and `n`
+iupac	accept	dna	>a\nACGTRYSWKMBDHVN\n	every IUPAC base code
+rna	accept	rna	>a\nACGUACGUGG\n	RNA
+rare	accept	protein	>p\nMKVUOBZXJ*\n	U, O, B, Z, X, J, and `*` in a protein
+crlf	accept	dna	>a\r\nACGTACGT\r\nGG\r\n	CRLF line endings
+oneline	accept	dna	>a\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n>b\nAC\n	a long line beside a short one
+pipes	accept	protein	>sp|P12345|PROT_HUMAN Some protein OS=Homo sapiens\nMKWV\n	UniProt header
+utf8	accept	dna	>s\303\251q\nACGT\n	UTF-8 letters in the name
+nofinal	policy	dna	>a\nACGTACGT\nGG	no final newline
+gap	policy	dna	>a\nACGT--ACGT\n	gaps in DNA
+stopdna	policy	dna	>a\nACGT*\n	`*` in DNA
+uracil	policy	dna	>a\nACGTUACGT\n	U in DNA
+dot	policy	dna	>a\nACGT.ACGT\n	`.` as a gap in DNA
+spaced	policy	dna	>a\nACGT ACGT\n	a space inside a line
+tabend	policy	dna	>a\nACGTACGT\t\nACGTACGT\n	a tab at the end of a line
+twice	policy	dna	>a\nACGT\n>b\nACGT\n	two records with the same sequence
+emptyfile	policy	dna		an empty file
+ROWS
+}
+edge_list() { edge_rows | awk -F'\t' -v OFS='\t' '{ print $1, $2, $5 }'; }
+edge_case() { # lane edge
+    EDGE_FAM=valid EDGE_PATHS="$VALID_EDGES/$2.fa"
+    EDGE_PARAMS="type=$(edge_rows | awk -F'\t' -v e="$2" '$1 == e { print $3 }')"
+}
 
-record() {
-    local group="$1" case="$2" check="$3" expected="$4" observed="$5" status
-    if [[ "$expected" == "$observed" ]]; then
-        PASS=$((PASS + 1))
-        status=pass
-        printf '  PASS: [%s] %s %s: %s\n' "$group" "$case" "$check" "$observed"
+# --- defect sweep -------------------------------------------------------------
+# Real records with one defect each: per tool and kind, how many files it
+# noticed, by its exit status or a warning, and how many of those it placed on
+# the defect's line. The last field of a kind is the code z-fasta must give it.
+SWEEP_SOURCES="human-transcripts human-proteome"
+SWEEP_PER_KIND=40
+SWEEP_KINDS="longer|a line longer than the first|format.inconsistent_wrapping
+shorter|a short line before the last|format.inconsistent_wrapping
+blank|a blank line inside a record|format.blank_sequence_line
+mixedeol|CRLF on one line only|format.mixed_line_endings
+trailing|spaces at the end of a line|format.sequence_whitespace
+inner|a space inside a line|format.sequence_whitespace
+letter|a letter outside the alphabet|sequence.invalid_symbol
+digit|a digit in the sequence|sequence.invalid_symbol
+control|a control byte in the sequence|fasta.sequence_control_byte
+lostmark|a header that lost its >|sequence.invalid_symbol
+joined|a header joined to the line before it|fasta.sequence_header_marker
+noname|a header with no name|fasta.empty_identifier
+samename|a name used twice|fasta.duplicate_identifier
+empty|a record with no sequence|fasta.empty_record
+before|text before the first header|fasta.content_before_header"
+# Writes FILE with one KIND defect at a place SEED picks; prints the first and
+# last line that show it.
+inject() { # source kind seed file
+    awk -v kind="$2" -v seed="$3" -v out="$4" -v protein="$([[ "$1" == human-proteome ]] && echo 1 || echo 0)" '
+        { line[NR] = $0; if (/^>/) head[++heads] = NR; else if (NR > 2 && line[NR - 1] !~ /^>/) inside[++n] = NR - 1 }
+        END {
+            srand(seed)
+            # A full line inside a record, neither its first nor its last.
+            do { at = inside[1 + int(rand() * n)] } while (line[at] ~ /^>/ || line[at - 1] ~ /^>/ || line[at + 1] ~ /^>/)
+            h = head[2 + int(rand() * (heads - 2))]; p = 2 + int(rand() * (length(line[at]) - 3)); first = last = at
+            left = substr(line[at], 1, p - 1); right = substr(line[at], p + 1)
+            if (kind == "longer") line[at] = line[at] "ACA"
+            else if (kind == "shorter") { line[at] = substr(line[at], 4); last = at + 1 }
+            else if (kind == "blank") { line[at] = "\n" line[at]; last = at + 1 }
+            else if (kind == "mixedeol") { line[at] = line[at] "\r"; first = at - 1; last = at + 1 }
+            else if (kind == "trailing") line[at] = line[at] "  "
+            else if (kind == "inner") line[at] = left " " right
+            else if (kind == "letter") line[at] = left (protein ? "!" : "E") right
+            else if (kind == "digit") line[at] = left "7" right
+            else if (kind == "control") line[at] = left "\001" right
+            else {
+                first = last = h
+                if (kind == "lostmark") line[h] = substr(line[h], 2)
+                else if (kind == "joined") { line[h - 1] = line[h - 1] line[h]; line[h] = ""; skip = h; first = last = h - 1 }
+                else if (kind == "noname") line[h] = ">"
+                else if (kind == "samename") line[h] = line[head[1]]
+                else if (kind == "empty") { line[h] = ">an_empty_record\n" line[h]; last = h + 1 }
+                else if (kind == "before") { line[1] = "exported today\n" line[1]; first = 1; last = 2 }
+            }
+            for (i = 1; i <= NR; i++) if (i != skip) print line[i] > out
+            print first, last
+        }' "$VALID_EDGES/$1.sample"
+}
+sweep_jobs() { local kind i; while IFS='|' read -r kind _; do for ((i = 0; i < SWEEP_PER_KIND; i++)); do printf '%s %s\n' "$kind" "$i"; done; done <<<"$SWEEP_KINDS"; }
+sweep_one() { # "kind index"
+    local kind="${1% *}" i="${1#* }" src sources first last name rc line file cmd type codes
+    read -r -a sources <<<"$SWEEP_SOURCES"
+    src="${sources[$((i % ${#sources[@]}))]}" type="$(case_params valid "$src")"
+    file="$(mktemp "/var/tmp/bench-validate-sweep.XXXXXX")"
+    read -r first last < <(inject "$src" "$kind" $((i * 7919 + ${#kind})) "$file")
+    for name in "${LANES[@]}"; do
+        rc=0
+        cmd="$(LINK="$file" expand valid "$name" "$file" "$type")"
+        $cmd >"$file.out" 2>"$file.err" || rc=$?
+        rm -f -- "$file.fai"
+        # Each tool's own words for a line, from its first message, and z-fasta's codes.
+        codes=-
+        [[ "$name" != z-fasta ]] || codes="$(sed -n -E 's/^(error|warning) \[([a-z_.]+)\].*/\2/p' "$file.out" | sort | paste -sd+)"
+        case "$name" in
+            z-fasta) line="$(grep -o -m1 -E 'first at line [0-9]+' "$file.out" | grep -o '[0-9]*$')" || line="" ;;
+            samtools) line="$(grep -o -m1 -E 'at line [0-9]+' "$file.err" | grep -o '[0-9]*$')" || line=""; [[ "$rc" != 0 ]] || ! grep -q '^\[W::' "$file.err" || rc=1 ;;
+            *) line="$(sed 's/\x1b\[[0-9;]*m//g' "$file.err" | grep -o -m1 -E 'line:? [0-9]+' | grep -o '[0-9]*$')" || line="" ;;
+        esac
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$kind" "$i" "$rc" "$([[ -z "$line" ]] && echo - || { ((line >= first && line <= last)) && echo 1 || echo 0; })" "${codes:--}"
+    done
+    rm -f -- "$file" "$file.out" "$file.err"
+}
+feature_prepare() {
+    local key src name text
+    key="$({ declare -f feature_prepare edge_rows; for src in $SWEEP_SOURCES; do fileid "$(fasta_of "$src")"; done; } | cksum)"
+    [[ "$(cat "$VALID_EDGES/edges.key" 2>/dev/null)" != "$key" ]] || return 0
+    mkdir -p -- "$VALID_EDGES"
+    while IFS=$'\t' read -r name _ _ text _; do printf "$text" >"$VALID_EDGES/$name.fa"; done < <(edge_rows)
+    # The first records of each source that together pass 200 KB, whole.
+    for src in $SWEEP_SOURCES; do awk '/^>/ && b > 200000 { exit } { b += length($0); print }' "$(fasta_of "$src")" >"$VALID_EDGES/$src.sample"; done
+    printf '%s\n' "$key" >"$VALID_EDGES/edges.key"
+}
+# What --fix makes of each kind of defect: "clean" when the copy then passes
+# without a warning and holds the same bases, "same" when z-fasta says the
+# defect is still there, "refused" when it writes no copy, or what went wrong.
+repair_jobs() { local kind i; while IFS='|' read -r kind _; do for i in 1 2 3 4 5 6; do printf '%s %s\n' "$kind" "$i"; done; done <<<"$SWEEP_KINDS"; }
+bases_of() { grep -v '^>' "$1" | tr -d ' \t\r\n' | cksum; }
+repair_one() { # "kind index"
+    local kind="${1% *}" i="${1#* }" file state rc=0
+    file="$(mktemp "/var/tmp/bench-validate-repair.XXXXXX")"
+    inject "$([[ $((i % 2)) == 0 ]] && echo human-transcripts || echo human-proteome)" "$kind" $((i * 104729)) "$file" >/dev/null
+    "$ZFASTA" validate --fix -o "$file.fixed" "$file" >/dev/null 2>&1 || true
+    if [[ ! -s "$file.fixed" ]]; then state=refused
+    elif [[ "$(bases_of "$file")" != "$(bases_of "$file.fixed")" ]]; then state='wrong: other bases'
     else
-        FAIL=$((FAIL + 1))
-        status=fail
-        printf '  FAIL: [%s] %s %s: expected %s, got %s\n' "$group" "$case" "$check" "$expected" "$observed"
+        "$ZFASTA" validate "$file.fixed" >/dev/null 2>&1 || rc=$?
+        if [[ "$rc" == 0 ]]; then state=clean; else state=same; fi
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$group" "$case" "$check" "$expected" "$observed" "$status" >> "$TESTS_TSV"
+    printf '%s\t%s\t%s\n' "$kind" "$i" "$state"
+    rm -f -- "$file" "$file.fixed"
+}
+# Every option of validate on each real file (bench/lib/findings.py).
+option_jobs() { tr , '\n' <<<"$REAL_SOURCES"; }
+option_one() { # source
+    local work rc=0 type
+    type="$(case_params valid "$1")"
+    work="$(mktemp -d /var/tmp/bench-validate-options.XXXXXX)"
+    python3 -I "$BENCH/lib/findings.py" "$ZFASTA" "$(fasta_of "$1")" "${type#type=}" "$work" | sed "s/^/$1\t/" || rc=$?
+    rmdir -- "$work"
+    ((rc <= 1))
+}
+feature_check() {
+    cached_step options "$(zfasta_id; cksum <"$BENCH/lib/findings.py")" option_jobs option_one
+    ! grep 'wrong: ' "$RESULTS/options.tsv" >&2 || die 'an option of z-fasta validate gave another answer'
+    cached_step sweep "$(printf '%s\n' "${LANE_ID[@]}" | sort; printf '%s\n' "$SWEEP_KINDS" "$SWEEP_PER_KIND" "$SWEEP_SOURCES"; declare -f inject sweep_one | cksum)" sweep_jobs sweep_one
+    # z-fasta must notice every defect it is given.
+    awk -F'\t' '$1 == "z-fasta" && $4 != 1 && $4 != 2 { n[$2]++ } END { for (k in n) { print k, n[k]; bad = 1 } exit bad }' "$RESULTS/sweep.tsv" >"$RESULTS/sweep.missed" ||
+        die "z-fasta missed defects: $(paste -sd, - <"$RESULTS/sweep.missed")"
+    awk -F'\t' -v kinds="$SWEEP_KINDS" 'BEGIN { n = split(kinds, k, "\n"); for (i = 1; i <= n; i++) { split(k[i], q, "|"); want[q[1]] = q[3] } }
+        $1 == "z-fasta" && index("+" $6 "+", "+" want[$2] "+") == 0 { print $2 ": " $6; bad = 1 } END { exit bad }' "$RESULTS/sweep.tsv" >"$RESULTS/sweep.missed" ||
+        die "z-fasta gave a defect another code: $(sort -u "$RESULTS/sweep.missed" | paste -sd, -)"
+    cached_step repair "$(zfasta_id; printf '%s\n' "$SWEEP_KINDS"; declare -f inject repair_one | cksum)" repair_jobs repair_one
+    ! grep 'wrong' "$RESULTS/repair.tsv" >&2 || die 'z-fasta --fix changed bases'
 }
 
-observe() {
-    local case="$1" check="$2" first="$3" second="$4"
-    printf '  INFO: [difference] %s %s: %s, %s\n' "$case" "$check" "$first" "$second"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' difference "$case" "$check" "$first" "$second" info >> "$TESTS_TSV"
+# --- report -------------------------------------------------------------------
+figure defects defects "One defect in real records: who notices, and who finds the line" "$SWEEP_PER_KIND"
+figure files files "Validating each real file" "valid"
+figure isocost isocost "Time against memory, relative to z-fasta" "valid/Validating a file"
+figure sweep size "Validating, by the size of the file" "valid/bytes/size-1m+size-10m+size-100m+size-1g"
+figure sweep records "Validating, by the number of records in the file" "valid/records/size-100m+records-1k+records-10k+records-100k+records-1m"
+figure edges edges "What each tool does with unusual but valid files" "-"
+
+# defects.tsv for plot.py and the table: tool, kind, label, noticed, located.
+feature_tables() {
+    {
+        printf 'tool\tkind\tlabel\tnoticed\tlocated\tgiven\n'
+        awk -F'\t' -v kinds="$SWEEP_KINDS" 'FILENAME ~ /style.tsv$/ { if (FNR > 1) { name[++t] = $1; label[$1] = $2 } next }
+            { given[$1, $2]++; if ($4 != 0 && ($4 < 128 || $4 == 255)) seen[$1, $2]++; if ($4 != 0 && $5 == 1) at[$1, $2]++ }
+            END { n = split(kinds, k, "\n"); for (i = 1; i <= n; i++) { split(k[i], q, "|"); for (j = 1; j <= t; j++)
+                printf "%s\t%s\t%s\t%d\t%d\t%d\n", label[name[j]], q[1], q[2], seen[name[j], q[1]], at[name[j], q[1]], given[name[j], q[1]] } }' "$REPORT_DIR/style.tsv" "$RESULTS/sweep.tsv"
+    } >"$REPORT_DIR/defects.tsv"
+}
+repair_table() {
+    awk -F'\t' -v kinds="$SWEEP_KINDS" '{ s[$1] = s[$1] (index(s[$1], $3) ? "" : (s[$1] == "" ? "" : ", ") $3) }
+        END { print "Defect\tCode\tAfter `--fix`"; say["clean"] = "repaired"; say["same"] = "reported again"; say["refused"] = "no copy written"
+            n = split(kinds, k, "\n"); for (i = 1; i <= n; i++) { split(k[i], q, "|"); m = split(s[q[1]], v, ", "); out = ""
+                for (j = 1; j <= m; j++) out = out (j > 1 ? ", or " : "") say[v[j]]; printf "%s\t`%s`\t%s\n", q[2], q[3], out } }' "$RESULTS/repair.tsv" | rep tsv
+}
+defects_total() { # tool label column
+    awk -F'\t' -v l="$1" -v c="$2" '$1 == l { n += $c; g += $6 } END { printf "%d of %d", n, g }' "$REPORT_DIR/defects.tsv"
+}
+feature_readme() {
+    local name
+    readme_head "Validating" "\`z-fasta validate\` beside the two tools people use to check a FASTA. Neither does the same job: one checks letters, the other line widths."
+    cat <<MD
+A broken FASTA rarely fails where it broke. It fails three tools later, or gives a wrong answer and no error at all. So the first question here is not speed but what a check would have caught.
+
+## Findings
+
+- **Defects noticed:** with one defect put into real records, in $(grep -c . <<<"$SWEEP_KINDS") ways, z-fasta noticed $(defects_total z-fasta 4), samtools $(defects_total samtools 4), and SeqKit $(defects_total SeqKit 4).
+- **Defects located:** z-fasta named the line of $(defects_total z-fasta 5).
+- **A genome:** a full check of 3.1 billion bases takes $(rep value valid human-genome z-fasta time). SeqKit takes $(rep value valid human-genome seqkit time) and samtools $(rep value valid human-genome samtools time) for their part of it.
+- **Memory:** $(rep range valid z-fasta memory real) on the real files and $(rep value valid records-1m z-fasta memory) with 1,000,000 records. It grows with the names, which all have to be remembered to find one used twice; the other two do not look for that.
+
+## What each tool notices
+
+$(picture defects "For each kind of defect, the share of files in which each tool noticed it and found its line")
+Each bar is $SWEEP_PER_KIND files: the start of the human transcripts or the human proteome with one defect in a random place. The dark part is where the tool named the right line. Noticed means an exit status other than 0, or a warning. The kinds are what z-fasta checks for, so the figure says how much of that the other two cover. It is not a verdict on them: neither was made to validate.
+
+MD
+    for name in "${LANES[@]}"; do [[ -z "${LANE_NOTE[$name]}" ]] || printf -- '- `%s %s`: *%s*\n' "${TOOL_LABEL[$name]}" "$(version_of "$name")" "${LANE_NOTE[$name]}"; done
+    printf '\n'
+    readme_right "The corpus files are valid, so the right answer to each is to accept it. The matrix holds small files that look unusual and are fine: a validator that stops on them cries wolf. Every option was also run on the real files, $(grep -c accept "$RESULTS/options.tsv") checks in all, with the expected counts from \`grep\`, \`tr\`, and a regular expression: each alphabet, both schemas, the header and name limits, both index formats, \`--strict\`, \`--fix --width\`, and standard input."
+    cat <<MD
+## The real files
+
+$(picture files "Time and memory of validating each real file")
+$(rep times valid)
+
+$(more valid scan)
+
+$(picture isocost "Time and peak memory of each tool relative to z-fasta")
+## What a tool pays for
+
+First the size of the file, always with 100 records in it:
+
+$(picture size "Time and peak memory as the file grows from 1 MiB to 1 GiB")
+Then the number of records, always in 100 MiB:
+
+$(picture records "Time and peak memory as the number of records grows from 100 to 1,000,000")
+## With the index, and with repair
+
+\`--index\` compares the file with its index in the same pass. The other tools have nothing like it:
+
+$(rep times index)
+
+\`--fix\` writes a repaired copy in the same pass. It repairs layout and never touches bases, so a defect that needs a decision is reported again:
+
+$(repair_table)
+
+Rewrapping the uneven file, against SeqKit's \`seq -w 60\`, which checks nothing on the way:
+
+$(rep times fix)
+
+Peak memory:
+
+$(rep memory fix)
+
+## Where z-fasta is not ahead
+
+$(rep behind valid fix)
+
+MD
+    readme_repro
 }
 
-section_hdr() { echo ""; echo "--- [$1] $2 ---"; }
-
-# Prints "<exit>\t<errors>\t<codes>" for one validate run.
-validate_summary() {
-    local file="$1"; shift
-    local json status=0
-    json="$("$ZFASTA" validate --json "$@" "$file" 2>/dev/null)" || status=$?
-    printf '%s' "$json" | "$PYTHON" -c '
-import json, sys
-text = sys.stdin.read()
-data = json.loads(text) if text.strip() else None
-if data is None:
-    print(sys.argv[1], "unknown", "no-report", sep="\t")
-else:
-    codes = data["validation"]["codes"]
-    errors = any(code["severity"] == "error" for code in codes)
-    names = sorted(code["code"] for code in codes)
-    print(sys.argv[1], "yes" if errors else "no", ",".join(names) or "none", sep="\t")
-' "$status"
-}
-
-load_summary() {
-    SUMMARY["$1"]="$(validate_summary "$1")"
-}
-
-cached_summary() {
-    if [[ -z "${SUMMARY[$1]:-}" ]]; then
-        echo "error: no validate summary loaded for $1" >&2
-        return 1
-    fi
-    printf '%s\n' "${SUMMARY[$1]}"
-}
-
-summary_field() {
-    local line="$1" field="$2"
-    cut -f "$field" <<<"$line"
-}
-
-has_kind() {
-    local kinds=",$1," list="$2" kind
-    for kind in ${kinds//,/ }; do
-        [[ "$list" == *",$kind,"* ]] && return 0
-    done
-    return 1
-}
-
-check_findings() {
-    local group="$1" case="$2" file="$3" exit_code="$4" codes="$5"; shift 5
-    local line
-    if [[ $# -eq 0 ]]; then line="$(cached_summary "$file")"; else line="$(validate_summary "$file" "$@")"; fi
-    record "$group" "$case" findings "exit $exit_code; $codes" "exit $(summary_field "$line" 1); $(summary_field "$line" 3)"
-}
-
-validate_verdict() {
-    if [[ "$(summary_field "$(cached_summary "$1")" 2)" == yes ]]; then echo reject; else echo accept; fi
-}
-
-index_verdict() {
-    local file="$1" name="$2"
-    ln -sfn "$file" "$WORK_DIR/$name"
-    if TMPDIR="$WORK_DIR" "$ZFASTA" index "$WORK_DIR/$name" > /dev/null 2>&1; then echo accept; else echo reject; fi
-}
-
-pair_verdict() {
-    "$ZFASTA" validate --json --index "$WORK_DIR/$1" 2>/dev/null | "$PYTHON" -c '
-import json, sys
-text = sys.stdin.read()
-print(json.loads(text)["validation"]["checks"].get("index_match", "absent") if text.strip() else "not loaded")'
-}
-
-samtools_verdict() {
-    if "$SAMTOOLS" faidx --fai-idx "$WORK_DIR/$2.fai" "$1" > /dev/null 2>&1; then echo accept; else echo reject; fi
-}
-
-seqkit_verdict() {
-    if "$SEQKIT" seq -v -t "$2" "$1" > /dev/null 2>&1; then echo accept; else echo reject; fi
-}
-
-layout_verdict() {
-    if has_kind "$(summary_field "$(cached_summary "$1")" 3)" "$LAYOUT_CODES"; then echo reject; else echo accept; fi
-}
-
-alphabet_verdict() {
-    if has_kind "$(summary_field "$(cached_summary "$1")" 3)" ",sequence.invalid_symbol,"; then echo reject; else echo accept; fi
-}
-
-write_crafted() {
-    "$PYTHON" - "$DATA_DIR/REAL_Proteome.fasta" "$CRAFTED_DIR" <<'PY'
-import sys
-from pathlib import Path
-
-source = Path(sys.argv[1]).read_bytes()
-out = Path(sys.argv[2])
-assert source.startswith(b">") and source.endswith(b"\n")
-starts = [0]
-at = source.find(b"\n>")
-while at != -1:
-    starts.append(at + 1)
-    at = source.find(b"\n>", at + 1)
-records = [source[start:end] for start, end in zip(starts, starts[1:] + [len(source)])]
-assert len(records) > 600
-
-
-def edit_line(record: bytes, line_index: int, edit) -> bytes:
-    lines = record.split(b"\n")
-    lines[line_index] = edit(lines[line_index])
-    return b"\n".join(lines)
-
-
-def replace(index: int, record: bytes) -> bytes:
-    return b"".join(records[:index] + [record] + records[index + 1:])
-
-
-cases = {
-    "duplicate_identifier": source + records[0],
-    "invalid_symbol": replace(100, edit_line(records[100], 1, lambda line: line[:5] + b"1" + line[6:])),
-    "header_nul": replace(200, edit_line(records[200], 0, lambda line: line[:4] + b"\x00" + line[4:])),
-    "leading_bom": b"\xef\xbb\xbf" + source,
-    "empty_record": b"".join(records[:300] + [b">empty_record no bases\n"] + records[300:]),
-    "missing_terminal_newline": source[:-1],
-    "interior_space": replace(400, edit_line(records[400], 1, lambda line: line[:10] + b" " + line[10:])),
-    "long_header": replace(500, edit_line(records[500], 0, lambda line: line + b" " + b"x" * (2000 - len(line) - 1))),
-}
-context = b"ACGT" * 30
-for name, middle in (("rna_u", b"U"), ("dot_gap", b"."), ("space_inside", b" ")):
-    cases[f"difference_{name}"] = b">d\n" + context + middle + context + b"\n"
-cases["difference_tab_at_end"] = b">d\n" + context + b"\t\n" + context + b"\n"
-out.mkdir(parents=True, exist_ok=True)
-for name, data in cases.items():
-    (out / f"{name}.fasta").write_bytes(data)
-PY
-}
-
-outside_count() {
-    LC_ALL=C grep -v '^>' "$1" | LC_ALL=C tr -d "$2"$'\n\r \t' | wc -c | tr -d ' '
-}
-
-validate_value() {
-    local file="$1" expr="$2"; shift 2
-    "$ZFASTA" validate --json "$@" "$file" 2>/dev/null | "$PYTHON" -c '
-import json, sys
-v = json.loads(sys.stdin.read())["validation"]
-codes = {c["code"]: c for c in v["codes"]}
-occ = lambda code: int(codes[code]["occurrences"]) if code in codes else 0
-print(eval(sys.argv[1]))' "$expr"
-}
-
-# Each record on one line after its header, so two layouts of the same records compare equal.
-joined_records() {
-    LC_ALL=C tr -d '\r \t' < "$1" | awk '/^>/ { if (n) print seq; print; seq = ""; n = 1; next } { seq = seq $0 } END { if (n) print seq }'
-}
-
-check_real_flags() {
-    local ds="$1" file="$2"
-    local dna='ACGTNRYWSMKHBVDacgtnrywsmkhbvd' rna='ACGUNRYWSMKHBVDacgunrywsmkhbvd'
-    local protein='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz*-'
-    case "$ds" in
-        Genome)
-            record flags "$ds" "--type dna (tr)" "$(outside_count "$file" "$dna")" "$(validate_value "$file" 'occ("sequence.invalid_symbol")' --type dna)"
-            ;;
-        Transcriptome)
-            record flags "$ds" "--type dna (tr)" "$(outside_count "$file" "$dna")" "$(validate_value "$file" 'occ("sequence.invalid_symbol")' --type dna)"
-            record flags "$ds" "--type rna (tr)" "$(outside_count "$file" "$rna")" "$(validate_value "$file" 'occ("sequence.invalid_symbol")' --type rna)"
-            record flags "$ds" "--custom-alphabet (tr)" "$(outside_count "$file" ACGT)" "$(validate_value "$file" 'occ("sequence.invalid_symbol")' --custom-alphabet ACGT)"
-            record flags "$ds" "--schema refseq (awk)" \
-                "$(awk '/^>/ { id = substr($1, 2); if (id !~ /^(NC|NM|NR|NP|NW|NG|NT|NZ|XM|XR|XP)_/) n++ } END { print n + 0 }' "$file")" \
-                "$(validate_value "$file" 'occ("header.convention_mismatch")' --schema refseq)"
-            record flags "$ds" "--max-name-memory" "incomplete; identifiers incomplete" \
-                "$(validate_value "$file" 'v["completion"] + "; identifiers " + v["checks"]["identifiers"]' --max-name-memory 2000000)"
-            ;;
-        Proteome)
-            record flags "$ds" "--type protein (tr)" "$(outside_count "$file" "$protein")" "$(validate_value "$file" 'occ("sequence.invalid_symbol")' --type protein)"
-            record flags "$ds" "--schema uniprot (awk)" \
-                "$(awk '/^>/ { id = substr($1, 2); if (id !~ /^(sp|tr|db)\|[^|]+\|./) n++ } END { print n + 0 }' "$file")" \
-                "$(validate_value "$file" 'occ("header.convention_mismatch")' --schema uniprot)"
-            record flags "$ds" "--max-header-len (awk)" \
-                "$(LC_ALL=C awk '/^>/ { if (length($0) - 1 > 100) n++ } END { print n + 0 }' "$file")" \
-                "$(validate_value "$file" 'occ("fasta.long_header")' --max-header-len 100)"
-            ;;
-    esac
-    record flags "$ds" "--type any" 0 "$(validate_value "$file" 'occ("sequence.invalid_symbol")' --type any)"
-
-    if [[ "$ds" != Genome ]]; then
-        local fixed="$WORK_DIR/fixed_$ds.fa"
-        "$ZFASTA" validate --fix --width 80 -o "$fixed" "$file" > /dev/null 2>&1 || true
-        local same=no widest
-        cmp -s <(joined_records "$file") <(joined_records "$fixed") && same=yes
-        widest="$(LC_ALL=C awk '!/^>/ { if (length($0) > w) w = length($0) } END { print w + 0 }' "$fixed")"
-        record flags "$ds" "--fix --width (awk)" "same records; widest 80; exit 0" \
-            "$( [[ "$same" == yes ]] && echo same || echo different ) records; widest $widest; exit $("$ZFASTA" validate --strict "$fixed" > /dev/null 2>&1; echo $?)"
-    fi
-
-    local view="$WORK_DIR/explicit_$ds.fa"
-    ln -sfn "$file" "$view"
-    TMPDIR="$WORK_DIR" "$ZFASTA" index "$view" > /dev/null 2>&1
-    TMPDIR="$WORK_DIR" "$ZFASTA" index --emit-fai "$view" > "$WORK_DIR/explicit_$ds.fai" 2> /dev/null
-    record flags "$ds" "--index=PATH" "fai; passed" \
-        "$(validate_value "$view" 'v["index"]["format"] + "; " + v["checks"]["index_match"]' "--index=$WORK_DIR/explicit_$ds.fai")"
-
-    # The output-is-input refusal runs on a small copy, so a regression cannot rewrite the dataset.
-    local before after code refuse="$WORK_DIR/refuse_$ds.fa"
-    head -n 200 "$file" > "$refuse"
-    before="$(stat -c '%s %Y' "$refuse") $(sha256sum < "$refuse")"
-    code="$("$ZFASTA" validate --error-format=json --fix -o "$refuse" "$refuse" 2>&1 > /dev/null | "$PYTHON" -c 'import json, sys; print(json.load(sys.stdin)["failure"]["primary"]["code"])')"
-    after="$(stat -c '%s %Y' "$refuse") $(sha256sum < "$refuse")"
-    record flags "$ds" "--error-format=json" "repair.output_is_input; unchanged" "$code; $( [[ "$before" == "$after" ]] && echo unchanged || echo changed )"
-}
-
-run_tests() {
-    PASS=0
-    FAIL=0
-    bench_require_tool z-fasta
-    bench_require_tool samtools
-    bench_require_tool seqkit
-    mkdir -p "$WORK_DIR" "$CRAFTED_DIR"
-    printf 'group\tcase\tcheck\texpected\tobserved\tstatus\n' > "$TESTS_TSV"
-
-    echo "z-fasta validate verification"
-    echo "  z-fasta:  $ZFASTA"
-    echo "  samtools: $SAMTOOLS"
-    echo "  seqkit:   $SEQKIT"
-
-    ensure_real_data
-    write_crafted
-
-    local c="$CRAFTED_DIR" ds name file
-    for name in duplicate_identifier invalid_symbol header_nul leading_bom empty_record \
-        missing_terminal_newline interior_space long_header difference_rna_u difference_dot_gap \
-        difference_space_inside difference_tab_at_end; do
-        load_summary "$c/$name.fasta"
-    done
-    for name in "${FIXTURES[@]}"; do load_summary "$FIXTURE_DIR/$name.fasta"; done
-    for name in "${VARIANTS[@]}"; do load_summary "$MESSY_DIR/$name.fasta"; done
-    for ds in "${DATASETS[@]}"; do
-        file="${REAL_DATASETS[$ds]:-}"
-        [[ -n "$file" ]] && load_summary "$file"
-    done
-
-    section_hdr crafted "proteome copies with one injected defect each"
-    check_findings crafted duplicate_identifier "$c/duplicate_identifier.fasta" 1 fasta.duplicate_identifier
-    check_findings crafted invalid_symbol "$c/invalid_symbol.fasta" 1 sequence.invalid_symbol
-    check_findings crafted header_nul "$c/header_nul.fasta" 1 fasta.header_control_byte
-    check_findings crafted leading_bom "$c/leading_bom.fasta" 2 format.leading_bom
-    check_findings crafted empty_record "$c/empty_record.fasta" 2 fasta.empty_record
-    check_findings crafted missing_terminal_newline "$c/missing_terminal_newline.fasta" 2 format.missing_terminal_newline
-    check_findings crafted interior_space "$c/interior_space.fasta" 2 format.sequence_whitespace
-    check_findings crafted long_header "$c/long_header.fasta" 2 fasta.long_header
-    check_findings crafted strict "$c/empty_record.fasta" 1 fasta.empty_record --strict
-
-    section_hdr messy "shared messy layouts"
-    check_findings fixture uniform "$FIXTURE_DIR/uniform.fasta" 0 none
-    check_findings fixture mixed_widths "$FIXTURE_DIR/mixed_widths.fasta" 2 format.inconsistent_wrapping
-    check_findings fixture trailing_whitespace "$FIXTURE_DIR/trailing_whitespace.fasta" 2 format.sequence_whitespace
-    check_findings fixture blank_lines "$FIXTURE_DIR/blank_lines.fasta" 2 format.blank_sequence_line,format.inconsistent_wrapping
-    check_findings fixture mixed_crlf "$FIXTURE_DIR/mixed_crlf.fasta" 2 format.inconsistent_wrapping,format.mixed_line_endings
-    check_findings variant mixed_widths "$MESSY_DIR/mixed_widths.fasta" 2 format.inconsistent_wrapping
-    check_findings variant trailing_whitespace "$MESSY_DIR/trailing_whitespace.fasta" 2 format.sequence_whitespace
-    check_findings variant mixed_crlf "$MESSY_DIR/mixed_crlf.fasta" 2 format.mixed_line_endings
-    check_findings variant all_messy "$MESSY_DIR/all_messy.fasta" 2 format.inconsistent_wrapping,format.mixed_line_endings,format.sequence_whitespace
-
-    section_hdr stdin "validate - reads standard input like a file"
-    for ds in "${DATASETS[@]}"; do
-        file="${REAL_DATASETS[$ds]:-}"
-        [[ -n "$file" ]] || continue
-        local from_file from_stdin
-        from_file="$(cached_summary "$file")"
-        from_stdin="$(validate_summary - < "$file")"
-        record real "$ds" "stdin (validate -)" "exit $(summary_field "$from_file" 1); $(summary_field "$from_file" 3)" "exit $(summary_field "$from_stdin" 1); $(summary_field "$from_stdin" 3)"
-    done
-
-    section_hdr index "validate accepts the files that index accepts and matches each index"
-    local verdict
-    for ds in "${DATASETS[@]}"; do
-        file="${REAL_DATASETS[$ds]:-}"
-        [[ -n "$file" ]] || continue
-        verdict="$(index_verdict "$file" "real_$ds.fa")"
-        record real "$ds" "accepted (index, validate)" "$verdict" "$(validate_verdict "$file")"
-        if [[ "$verdict" == accept ]]; then record real "$ds" "index pair (validate --index)" passed "$(pair_verdict "real_$ds.fa")"; fi
-    done
-    for name in "${FIXTURES[@]}"; do
-        file="$FIXTURE_DIR/$name.fasta"
-        verdict="$(index_verdict "$file" "fixture_$name.fasta")"
-        record fixture "$name" "accepted (index, validate)" "$verdict" "$(validate_verdict "$file")"
-        if [[ "$verdict" == accept ]]; then record fixture "$name" "index pair (validate --index)" passed "$(pair_verdict "fixture_$name.fasta")"; fi
-    done
-    for name in "${VARIANTS[@]}"; do
-        file="$MESSY_DIR/$name.fasta"
-        verdict="$(index_verdict "$file" "variant_$name.fasta")"
-        record variant "$name" "accepted (index, validate)" "$verdict" "$(validate_verdict "$file")"
-        if [[ "$verdict" == accept ]]; then record variant "$name" "index pair (validate --index)" passed "$(pair_verdict "variant_$name.fasta")"; fi
-    done
-
-    section_hdr samtools "samtools faidx rejects exactly the layouts validate warns about"
-    for ds in "${DATASETS[@]}"; do
-        file="${REAL_DATASETS[$ds]:-}"
-        [[ -n "$file" ]] || continue
-        record real "$ds" "layout (samtools, validate)" "$(samtools_verdict "$file" "real_$ds")" "$(layout_verdict "$file")"
-    done
-    for name in "${FIXTURES[@]}"; do
-        file="$FIXTURE_DIR/$name.fasta"
-        record fixture "$name" "layout (samtools, validate)" "$(samtools_verdict "$file" "fixture_$name")" "$(layout_verdict "$file")"
-    done
-    for name in "${VARIANTS[@]}"; do
-        file="$MESSY_DIR/$name.fasta"
-        record variant "$name" "layout (samtools, validate)" "$(samtools_verdict "$file" "variant_$name")" "$(layout_verdict "$file")"
-    done
-
-    section_hdr seqkit "SeqKit seq -v and validate agree where their alphabets match"
-    local type
-    for ds in "${DATASETS[@]}"; do
-        file="${REAL_DATASETS[$ds]:-}"
-        [[ -n "$file" ]] || continue
-        type=dna
-        [[ "$ds" == Proteome ]] && type=protein
-        record real "$ds" "alphabet (seqkit, validate)" "$(seqkit_verdict "$file" "$type")" "$(alphabet_verdict "$file")"
-    done
-    record crafted invalid_symbol "alphabet (seqkit, validate)" "$(seqkit_verdict "$c/invalid_symbol.fasta" protein)" "$(alphabet_verdict "$c/invalid_symbol.fasta")"
-    for name in rna_u dot_gap space_inside tab_at_end; do
-        file="$c/difference_$name.fasta"
-        observe "$name" "alphabet (seqkit, validate)" "$(seqkit_verdict "$file" dna)" "$(alphabet_verdict "$file")"
-    done
-
-    section_hdr flags "validate's options on the REAL datasets, against counts from tr and awk"
-    for ds in "${DATASETS[@]}"; do
-        file="${REAL_DATASETS[$ds]:-}"
-        [[ -n "$file" ]] && check_real_flags "$ds" "$file"
-    done
-
-    echo ""
-    echo "Results: $PASS passed, $FAIL failed"
-    if [[ "$FAIL" -gt 0 ]]; then
-        echo "VERIFICATION FAILED"
-        return 1
-    fi
-    echo "ALL PASSED"
-}
-
-run_zebrac_tool() {
-    local workload="$1" tool="$2" family="$3" json_out="$4" script="$5" input_bytes="$6"
-    echo "  >> perf $workload $tool  (runs=$RUNS warmup=$WARMUP)"
-    zebrac_clear_commands
-    zebrac_add_command validate perf "$workload" "$tool" "$family" "$input_bytes" "" "$json_out" "$(shell_command "$script")"
-    if ! bench_group "$json_out"; then
-        echo "error: zebrac failed for $workload $tool" >&2
-        echo "  command: $script" >&2
-        return 1
-    fi
-}
-
-write_run_manifest() {
-    BENCH_ZFASTA_BUILD="$(bench_build_identity)"
-    export BENCH_ZFASTA_BUILD
-    python3 - "$RUN_MANIFEST" "$TIMESTAMP" "$(basename "$METADATA_JSONL")" "$RUNS" "$WARMUP" \
-        "$ZEBRAC_DURATION_MS" "$DO_TESTS" "perf_${TIMESTAMP}" "tests_${TIMESTAMP}.tsv" <<'PY'
-import json, os, sys
-from pathlib import Path
-
-manifest, ts, metadata, runs, warmup, duration, did_verify, perf, tests = sys.argv[1:10]
-tools = {}
-for name in ("samtools", "seqkit"):
-    value = os.environ.get(f"BENCH_VER_{name.upper()}")
-    if value:
-        tools[name] = value
-sections = {"perf": perf}
-if (Path(manifest).parent / tests).is_file():
-    sections["correctness"] = tests
-out = {
-    "schema_version": "validate-run.v1",
-    "timestamp": ts,
-    "runner": "zebrac",
-    "zebrac": os.environ.get("BENCH_VER_ZEBRAC", ""),
-    "z_fasta": os.environ.get("BENCH_VER_ZFASTA", ""),
-    "z_fasta_build": json.loads(os.environ["BENCH_ZFASTA_BUILD"]),
-    "runs": int(runs),
-    "warmup": int(warmup),
-    "duration_ms": int(duration),
-    "verify_skipped": did_verify != "true",
-    "verify_pass": os.environ.get("BENCH_VERIFY_PASS"),
-    "metadata": metadata,
-    "tools": tools,
-    "sections": sections,
-}
-Path(manifest).write_text(json.dumps(out, indent=2) + "\n")
-PY
-}
-
-run_perf() {
-    bench_require_tool zebrac
-    bench_require_tool z-fasta
-    bench_require_tool samtools
-    bench_require_tool seqkit
-    METADATA_JSONL="$RESULTS_DIR/metadata_${TIMESTAMP}.jsonl"
-    RUN_MANIFEST="$RESULTS_DIR/run_${TIMESTAMP}.json"
-    : > "$METADATA_JSONL"
-    ZEBRAC_MIN_SAMPLES="$RUNS"
-    ZEBRAC_MAX_SAMPLES="$RUNS"
-    ZEBRAC_WARMUP="$WARMUP"
-    local out_dir="$RESULTS_DIR/perf_${TIMESTAMP}"
-    mkdir -p "$out_dir" "$WORK_DIR"
-
-    echo ""
-    echo "================================================================"
-    echo "  Validate zebrac performance"
-    echo "================================================================"
-    echo "  Runs: $RUNS | Warmup: $WARMUP | Duration: ${ZEBRAC_DURATION_MS}ms"
-    echo "  metadata: $METADATA_JSONL"
-
-    ensure_real_data
-    local ds fa bytes type qf qz qk qs qw qp
-    qz="$(quote_arg "$ZFASTA")"
-    qk="$(quote_arg "$SEQKIT")"
-    qs="$(quote_arg "$SAMTOOLS")"
-    for ds in "${DATASETS[@]}"; do
-        fa="${REAL_DATASETS[$ds]:-}"
-        [[ -n "$fa" ]] || continue
-        bytes="$(file_size_bytes "$fa")"
-        type=dna
-        [[ "$ds" == Proteome ]] && type=protein
-        qf="$(quote_arg "$fa")"
-        qw="$(quote_arg "$WORK_DIR/perf_$ds.fai")"
-        ln -sfn "$fa" "$WORK_DIR/pair_$ds.fa"
-        TMPDIR="$WORK_DIR" "$ZFASTA" index "$WORK_DIR/pair_$ds.fa" > /dev/null
-        qp="$(quote_arg "$WORK_DIR/pair_$ds.fa")"
-        echo "  -- dataset $ds ($(du -h "$fa" | cut -f1)) --"
-        run_zebrac_tool "$ds" z-fasta z-fasta "$out_dir/${ds}__z-fasta.json" "$qz validate --json $qf > /dev/null" "$bytes"
-        run_zebrac_tool "$ds" z-fasta-index z-fasta "$out_dir/${ds}__z-fasta-index.json" "$qz validate --json --index $qp > /dev/null" "$bytes"
-        run_zebrac_tool "$ds" seqkit peer "$out_dir/${ds}__seqkit.json" "$qk seq -j 1 -v -t $type -o /dev/null $qf" "$bytes"
-        run_zebrac_tool "$ds" samtools peer "$out_dir/${ds}__samtools.json" "$qs faidx --fai-idx $qw $qf" "$bytes"
-    done
-
-    export_manifest_core_versions
-    export_manifest_optional_tool_versions seqkit
-    write_run_manifest
-    printf '%s\n' "$TIMESTAMP" > "$RESULTS_DIR/LATEST"
-    echo "  manifest: $RUN_MANIFEST"
-}
-
-run_report() {
-    echo ""
-    echo "================================================================"
-    echo "  Generating REPORT.md"
-    echo "================================================================"
-    "$PYTHON" "$SCRIPT_DIR/generate_report.py"
-}
-
-TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
-if $DO_BENCHMARKS; then
-    bench_prepare_subject || exit 1
-fi
-TESTS_TSV="$RESULTS_DIR/tests_${TIMESTAMP}.tsv"
-mkdir -p "$RESULTS_DIR"
-
-if $DO_TESTS; then
-    echo ""
-    echo "================================================================"
-    echo "  run_tests (correctness)"
-    echo "================================================================"
-    bench_ensure_messy --fixtures --perf
-    verify_log="$RESULTS_DIR/verify_${TIMESTAMP}.log"
-    if run_tests | tee "$verify_log"; then
-        BENCH_VERIFY_PASS="$(awk '/^Results:/{print $2; exit}' "$verify_log")"
-        export BENCH_VERIFY_PASS
-    else
-        echo "error: run_tests failed" >&2
-        exit 1
-    fi
-fi
-$DO_BENCHMARKS && run_perf
-$DO_REPORT && run_report
-
-echo ""
-echo "================================================================"
-echo "  Validate suite complete"
-echo "================================================================"
+bench_main "$@"

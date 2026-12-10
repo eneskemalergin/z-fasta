@@ -1,0 +1,25 @@
+[package]
+name = "z-fasta-benchmark-wrappers"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "noodles-adapter"
+path = "src/bin/noodles.rs"
+
+[[bin]]
+name = "rust-bio-adapter"
+path = "src/bin/rust_bio.rs"
+
+[dependencies]
+bio = "=4.2.2"
+noodles-core = "=0.21.0"
+noodles-fasta = "=0.70.0"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = 3
+panic = "abort"
+strip = "symbols"

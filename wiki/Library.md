@@ -10,7 +10,7 @@ Choose by the work: stream when you read every record once, and open an index wh
 
 ## Add the dependency
 
-The package needs Zig 0.16.0 or later. Fetch a release and add the module in `build.zig`:
+The package needs Zig 0.16.0. Fetch a release and add the module in `build.zig`:
 
 ```bash
 zig fetch --save git+https://github.com/eneskemalergin/z-fasta
@@ -25,7 +25,7 @@ Then `const zfasta = @import("z-fasta");`. Every optimize mode builds the packag
 
 ## Failures
 
-Every call that can fail takes a caller-owned `zfasta.diagnostics.Failure` and returns a `zfasta.diagnostics.Error`. Nothing prints or exits. Several codes share one error tag, so read the exact reason from the failure:
+Every call that can fail returns a `zfasta.diagnostics.Error` and fills a `zfasta.diagnostics.Failure` that the caller owns and passes in; `RecordReader` takes it once, in `init`. Nothing prints or exits. Several codes share one error tag, so read the exact reason from the failure:
 
 ```zig
 var failure: diagnostics.Failure = undefined;
@@ -67,7 +67,7 @@ try testing.expect(try reader.record(2, &failure) == null);
 - `record(ordinal, &failure)` and `lookup(name, &failure)` read no sequence and return null past the last record or for an unknown name. The returned `name` borrows the reader until `deinit`. `lookup` returns the first record with that name; later duplicates are reachable by ordinal.
 - `fetchInto` checks the ordinal, the interval, and that `dst` holds `end - start` bytes before it writes anything; a read failure after that can leave a prefix. It returns the slice of `dst` it filled.
 - `open` checks the FASTA's size and time once; `fetchInto` does not check them again. Keep the FASTA unchanged while a reader is open, or open a new reader after it changes.
-- A reader keeps the files open until `deinit`. It is not safe to share between threads, and its `io` must outlive it. A gzip input fails with `input.unsupported_format`.
+- A reader keeps the files open until `deinit`. It is not safe to share between threads, and its `io` must outlive it. A gzip input fails with `input.unsupported_format`, here and in `RecordReader`.
 
 ## Stream records with `RecordReader`
 
@@ -116,6 +116,6 @@ try testing.expectEqualStrings(">a desc\nACGT\nACG\n>a\nAC?\n", output.written()
 
 ## Related pages
 
-- [Coordinates and names](Coordinates-and-Sequence-Names)
-- [Error diagnostics](Error-Diagnostics)
-- [For contributors](For-Contributors)
+- [Error diagnostics](Error-Diagnostics#every-code): every code a call can return, with its fields.
+- [Index formats](Index-Formats): what `open` reads, and why a stale index is refused.
+- [FASTA records](FASTA-Records): the rules `RecordReader` follows.

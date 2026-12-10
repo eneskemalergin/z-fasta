@@ -702,8 +702,8 @@ test "[unit] - [validate schemas]: checks UniProt and RefSeq identifiers" {
     const data = ">sp|P12345|NAME_HUMAN desc\nM\n>tr|Q1|X\nM\n>db|A|B\nM\n>sp|P1\nM\n>NC_000001.11 chr1\nA\n>chr2\nA\n";
     const uniprot = try reportBytes(std.testing.allocator, data, .{ .schema = .uniprot });
     defer std.testing.allocator.destroy(uniprot);
-    try std.testing.expectEqual(@as(u64, 3), uniprot.finding(.@"header.convention_mismatch").occurrences);
-    try std.testing.expectEqual(@as(?u64, 4), uniprot.finding(.@"header.convention_mismatch").first.?.at.record);
+    try std.testing.expectEqual(@as(u64, 4), uniprot.finding(.@"header.convention_mismatch").occurrences);
+    try std.testing.expectEqual(@as(?u64, 3), uniprot.finding(.@"header.convention_mismatch").first.?.at.record);
     const refseq = try reportBytes(std.testing.allocator, data, .{ .schema = .refseq });
     defer std.testing.allocator.destroy(refseq);
     try std.testing.expectEqual(@as(u64, 5), refseq.finding(.@"header.convention_mismatch").occurrences);

@@ -42,13 +42,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          zig fmt --check build.zig build.zig.zon src tests bench/get/library.zig
+          zig fmt --check build.zig build.zig.zon src tests bench/get/library.zig bench/lib/zexec.zig
           while IFS= read -r -d '' script; do
             bash -n "$script"
           done < <(find .github bench tests -type f -name '*.sh' -print0; find tools -maxdepth 1 -type f -name '*.sh' -print0)
           shellcheck .github/scripts/*.sh
-          bash bench/shared/test_zebrac_runner.sh --metadata-only
-          python3 -m compileall -q bench
+          python3 -m compileall -q bench tools/wiki_figures.py
           .ci-tools/actionlint
           version=$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon | head -n1)
           [[ -n "$version" ]] || {
@@ -115,13 +114,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          source tools/versions.sh
-          python3 -m venv .ci-tools/venv
-          .ci-tools/venv/bin/pip install --quiet \
-            "matplotlib==$MATPLOTLIB_VERSION" "pandas==$PANDAS_VERSION" "tabulate==$TABULATE_VERSION"
-          for script in bench/shared/test_*.py; do
-            .ci-tools/venv/bin/python "$script"
-          done
+          # The benchmark programs are written for gawk.
+          command -v gawk >/dev/null || sudo apt-get install --yes gawk
+          for script in bench/tests/*.sh; do bash "$script"; done
 
       - name: Check diagnostic consumer
         shell: bash

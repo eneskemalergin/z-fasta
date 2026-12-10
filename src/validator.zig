@@ -728,6 +728,7 @@ const Scan = struct {
     fast_after_choice: FastSet,
     fast: FastSet = .none,
     chosen: ?u1 = null,
+    dense_block_lines: u16 = fasta.DENSE_BLOCK_LINES,
     sample_counts: [256]u64 = @splat(0),
     sample_total: u64 = 0,
     byte_counts: [256]u64 = @splat(0),
@@ -926,7 +927,7 @@ const Scan = struct {
         };
     }
 
-    fn denseLines(self: *const Scan, data: []const u8, i: usize) usize {
+    fn denseLines(self: *Scan, data: []const u8, i: usize) usize {
         if (self.fast == .none) return 0;
         const last = self.record.last_line orelse return 0;
         if (!last.dense or last.ending == null) return 0;
@@ -934,14 +935,16 @@ const Scan = struct {
         if (last.symbols != width or width == 0) return 0;
         const line_bytes = width + self.endingBytes();
         if (line_bytes > std.math.maxInt(u32)) return 0;
-        return switch (self.fast) {
-            .none => 0,
-            .plain_nucleotides => fasta.countDenseLines(fasta.PlainNucleotides, data, i, @intCast(width), @intCast(line_bytes)),
-            .plain_dna => fasta.countDenseLines(fasta.PlainDna, data, i, @intCast(width), @intCast(line_bytes)),
-            .plain_rna => fasta.countDenseLines(fasta.PlainRna, data, i, @intCast(width), @intCast(line_bytes)),
-            .protein => fasta.countDenseLines(fasta.ProteinSymbols, data, i, @intCast(width), @intCast(line_bytes)),
-            .any => fasta.countDenseLines(fasta.Bases, data, i, @intCast(width), @intCast(line_bytes)),
+        const run: fasta.DenseRun = switch (self.fast) {
+            .none => unreachable,
+            .plain_nucleotides => fasta.countDenseLines(fasta.PlainNucleotides, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
+            .plain_dna => fasta.countDenseLines(fasta.PlainDna, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
+            .plain_rna => fasta.countDenseLines(fasta.PlainRna, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
+            .protein => fasta.countDenseLines(fasta.ProteinSymbols, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
+            .any => fasta.countDenseLines(fasta.Bases, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
         };
+        self.dense_block_lines = run.block_lines;
+        return run.lines;
     }
 
     fn takeDenseLines(self: *Scan, data: []const u8, at: u64, lines: usize) diagnostics.Error!void {
@@ -1432,16 +1435,12 @@ fn matchesSchema(schema: Schema, identifier: []const u8) bool {
 }
 
 fn matchesUniprot(header: []const u8) bool {
-    if (!(std.mem.startsWith(u8, header, "sp|") or
-        std.mem.startsWith(u8, header, "tr|") or
-        std.mem.startsWith(u8, header, "db|")))
-    {
-        return false;
-    }
+    if (!std.mem.startsWith(u8, header, "sp|") and !std.mem.startsWith(u8, header, "tr|")) return false;
     const rest = header[3..];
     const first_pipe = std.mem.indexOfScalar(u8, rest, '|') orelse return false;
     return first_pipe > 0 and first_pipe + 1 < rest.len;
 }
+
 fn matchesRefseq(header: []const u8) bool {
     const prefixes = [_][]const u8{
         "AC_", "NC_", "NG_", "NT_", "NW_", "NZ_", "NM_", "XM_", "NR_", "XR_", "AP_", "NP_", "WP_", "XP_", "YP_",
