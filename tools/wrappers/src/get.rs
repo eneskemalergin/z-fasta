@@ -69,7 +69,7 @@ fn record(source: &mut impl Source, out: &mut impl Write, header: &str, name: &s
     writeln!(out, ">{header}")?;
     source.fetch(name, range, &mut |bases| {
         if rc {
-            let reversed: Vec<u8> = bases.iter().rev().map(|base| complement(*base)).collect();
+            let reversed: Vec<u8> = bases.iter().rev().map(|base| COMPLEMENT[*base as usize]).collect();
             wrap(out, &reversed)
         } else {
             wrap(out, bases)
@@ -85,11 +85,23 @@ fn wrap(out: &mut impl Write, bases: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn complement(base: u8) -> u8 {
+/// The complement of every byte; what is not a base stays as it is.
+const COMPLEMENT: [u8; 256] = {
     const FROM: &[u8; 32] = b"ACGTURYSWKMBDHVNacgturyswkmbdhvn";
     const TO: &[u8; 32] = b"TGCAAYRSWMKVHDBNtgcaayrswmkvhdbn";
-    FROM.iter().position(|from| *from == base).map_or(base, |at| TO[at])
-}
+    let mut table = [0; 256];
+    let mut at = 0;
+    while at < 256 {
+        table[at] = at as u8;
+        at += 1;
+    }
+    at = 0;
+    while at < FROM.len() {
+        table[FROM[at] as usize] = TO[at];
+        at += 1;
+    }
+    table
+};
 
 pub fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)

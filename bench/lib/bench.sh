@@ -40,8 +40,8 @@ while read -r name path pin light dark shape label; do
     TOOLS+=("$name") TOOL_PATH[$name]="$REPO/$path" TOOL_PIN[$name]="$pin" TOOL_STYLE[$name]="$light"$'\t'"$dark"$'\t'"$shape" TOOL_LABEL[$name]="$label"
 done <<'TABLE'
 z-fasta zig-out/bin/z-fasta - #f7a41d #f7a41d circle z-fasta
-z-fasta-fai zig-out/bin/z-fasta - #f7a41d #f7a41d hexagon z-fasta (.fai)
-z-fasta-zfi zig-out/bin/z-fasta - #f7a41d #f7a41d hexagon z-fasta (.zfi)
+z-fasta-fai zig-out/bin/z-fasta - #f7a41d #f7a41d hexagon z-fasta .fai
+z-fasta-zfi zig-out/bin/z-fasta - #f7a41d #f7a41d hexagon z-fasta .zfi
 z-fasta-package zig-out/bin/z-fasta-library - #f7a41d #f7a41d hexagon z-fasta package
 noodles bench/cache/adapters/noodles-adapter NOODLES_VERSION #e74d0a #fa5654 diamond noodles
 rust-bio bench/cache/adapters/rust-bio-adapter RUSTBIO_VERSION #8d2b00 #aa4e00 triangle rust-bio
@@ -73,6 +73,8 @@ declare -A LANE_CLASS LANE_NOTE DESCRIBE CMD OUTS OUT_STD
 declare -A FAM_DESC FAM_LANES FAM_INPUTS FAM_VARY FAM_RUNS
 job() { JOB="$1"; }
 describe() { DESCRIBE[$1]="$2"; } # source, in a reader's words
+# z-fasta reads and writes two index formats, and a page says which one a number is about.
+label() { TOOL_LABEL[$1]="$2"; } # lane text
 lane() { # name subject|complete|partial [note]
     [[ -v "TOOL_PATH[$1]" ]] || die "lane $1 is not a known tool"
     LANES+=("$1") LANE_CLASS[$1]="$2" LANE_NOTE[$1]="${3:-}"

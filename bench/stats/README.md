@@ -4,26 +4,26 @@
 
 > <sub>`z-fasta stats` against 4 other tools that summarize a FASTA. This page is written by `bench/stats/run.sh report` from its last measurements.</sub>
 
-- `z-fasta`: *0.4.2, at d699cd6*
-- `build`: *Zig 0.16.0, ReleaseFast, x86-64-v3, 926,120 bytes*
+- `z-fasta`: *0.4.2, at 63749a8*
+- `build`: *Zig 0.16.0, ReleaseFast, x86-64-v3, 927,880 bytes*
 - `machine`: *Ryzen 9 3950X, Linux; one CPU per run, files in the page cache*
-- `runner`: *zebrac 0.6.3 with zexec*
+- `runner`: *zebrac 0.6.3, starting each tool through zexec ([why](../README.md#how-it-is-measured))*
 - `files`: *real, whole:*
   - `Human genome`: *GRCh38 primary assembly, Ensembl 113, 194 records, 2.9 GiB*
   - `Human transcripts`: *GENCODE 46, 254,070 records, 459 MiB*
   - `Human proteome`: *UniProt UP000005640, 20,652 records, 13 MiB*
   - `Swiss-Prot`: *UniProt 2026_03, 575,748 records, 275 MiB*
-- `sweeps`: *generated from real sequence; each moves one thing, the size of the file or the number of records in it*
+- `sweeps`: *generated from real sequence; each moves one thing, the size of the file or the number of records in it, with lengths spread and names formed as in Swiss-Prot*
 - `(part)`: *the tool does only part of the job; its notes say which*
 
 A report on a FASTA has two halves. The lengths, and everything made from them such as N50, are already in the index. The composition is not: every base has to be read and counted once. So the time follows the size of the file, and the memory follows the number of records, since a median needs every length.
 
 ## Findings
 
-- **A genome:** the full report on 3.1 billion bases takes 500 ms. The fastest other tool with the same fields is rust-bio at 17.1x, and SeqKit, with fewer, takes 9.02 s.
-- **Many records:** Swiss-Prot, 575,748 proteins, takes 178 ms; the fastest full report by another tool is noodles at 4.89x.
-- **Memory:** 0.9 MiB to 4.6 MiB over all files, growing with the number of records and not with the bases.
-- **The index format hardly matters here:** with a `.fai` the genome takes 422 ms.
+- **A genome:** the full report on 3.1 billion bases takes 451 ms. The fastest other tool with the same fields is rust-bio at 13.2x, and SeqKit, with fewer, takes 8.18 s.
+- **Many records:** Swiss-Prot, 575,748 proteins, takes 174 ms; the fastest full report by another tool is rust-bio at 4.88x.
+- **Memory:** 0.8 MiB to 3.1 MiB on the real files and 4.8 MiB with 1,000,000 records. It grows with the records and not with the bases.
+- **The index format hardly matters here:** with a `.fai` the genome takes 423 ms, with a `.zfi` 451 ms.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="results/figures/isocost-dark.png">
@@ -35,34 +35,34 @@ A report on a FASTA has two halves. The lengths, and everything made from them s
 
 A field counts only when it was in the report and right.
 
-| Reports              | z-fasta | z-fasta (.fai) | noodles | rust-bio | seqtk | SeqKit |
-| -------------------- | ------- | -------------- | ------- | -------- | ----- | ------ |
-| records and bases    | yes     | yes            | yes     | yes      | yes   | yes    |
-| shortest and longest | yes     | yes            | yes     | yes      | -     | yes    |
-| their names          | yes     | yes            | yes     | yes      | -     | -      |
-| mean                 | yes     | yes            | yes     | yes      | -     | yes    |
-| quartiles            | yes     | yes            | yes     | yes      | -     | yes    |
-| N50 and L50          | yes     | yes            | yes     | yes      | -     | yes    |
-| N90 and L90          | yes     | yes            | yes     | yes      | -     | -      |
-| auN                  | yes     | yes            | yes     | yes      | -     | -      |
-| GC                   | yes     | yes            | yes     | yes      | -     | yes    |
-| GC skew              | yes     | yes            | yes     | yes      | -     | -      |
-| A, C, G, T           | yes     | yes            | yes     | yes      | yes   | -      |
-| N, U, IUPAC codes    | yes     | yes            | yes     | yes      | -     | -      |
-| lowercase            | yes     | yes            | yes     | yes      | -     | -      |
-| amino acids          | yes     | yes            | yes     | yes      | -     | -      |
+| Reports              | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | seqtk | SeqKit |
+| -------------------- | ------------ | ------------ | ------- | -------- | ----- | ------ |
+| records and bases    | yes          | yes          | yes     | yes      | yes   | yes    |
+| shortest and longest | yes          | yes          | yes     | yes      | -     | yes    |
+| their names          | yes          | yes          | yes     | yes      | -     | -      |
+| mean                 | yes          | yes          | yes     | yes      | -     | yes    |
+| quartiles            | yes          | yes          | yes     | yes      | -     | yes    |
+| N50 and L50          | yes          | yes          | yes     | yes      | -     | yes    |
+| N90 and L90          | yes          | yes          | yes     | yes      | -     | -      |
+| auN                  | yes          | yes          | yes     | yes      | -     | -      |
+| GC                   | yes          | yes          | yes     | yes      | -     | yes    |
+| GC skew              | yes          | yes          | yes     | yes      | -     | -      |
+| A, C, G, T           | yes          | yes          | yes     | yes      | yes   | -      |
+| N, U, IUPAC codes    | yes          | yes          | yes     | yes      | -     | -      |
+| lowercase            | yes          | yes          | yes     | yes      | -     | -      |
+| amino acids          | yes          | yes          | yes     | yes      | -     | -      |
 
-- `z-fasta (.fai) 0.4.2`: *z-fasta with only a `.fai` beside the FASTA*
-- `noodles 0.70.0`: *noodles-fasta reads the records; the counting is this repository's, since the library has no such report*
-- `rust-bio 4.2.2`: *rust-bio reads the records; the counting is this repository's, since the library has no such report*
+- `z-fasta .fai 0.4.2`: *z-fasta with only a `.fai` beside the FASTA*
+- `noodles 0.70.0`: *noodles-fasta reads the records, each one whole; the counting is this repository's, since the library has no such report*
+- `rust-bio 4.2.2`: *rust-bio reads the records, each one whole; the counting is this repository's, since the library has no such report*
 - `SeqKit 2.14.0`: *`stats -a`: lengths and GC, no base counts; its GC is a share of all symbols, N included, where the others leave out what is not a known base*
-- `seqtk 1.5`: *`comp`: a row of base counts for each record, no totals*
+- `seqtk 1.5`: *`comp`: a row of base counts for each record; the totals checked here are the sums of its rows*
 
 ## Right answers
 
 Every field is compared with a separate count over the file's text that uses no index and none of these tools. A number a tool rounds may differ by half its last digit.
 
-z-fasta was right on all 25 of its checks. So was every other tool on every file it was timed on.
+z-fasta was right on all 25 jobs timed here. So was every other tool on every file it was timed on.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="results/figures/edges-dark.png">
@@ -70,14 +70,16 @@ z-fasta was right on all 25 of its checks. So was every other tool on every file
   <img src="results/figures/edges-light.png" alt="What each tool does on small awkward inputs" width="89%">
 </picture>
 
-| Tool           | Given | Refused | Answered, exit 0 | Crashed |
-| -------------- | ----: | ------: | ---------------: | ------: |
-| z-fasta        |     3 |       3 |                0 |       0 |
-| z-fasta (.fai) |     3 |       3 |                0 |       0 |
-| noodles        |     3 |       3 |                0 |       0 |
-| rust-bio       |     3 |       3 |                0 |       0 |
-| seqtk          |     3 |       1 |                2 |       0 |
-| SeqKit         |     3 |       1 |                2 |       0 |
+The second block of the matrix, counted. Those inputs have no right answer, so a tool has to refuse; a tool that reads around the damage and is still right counts as well:
+
+| Tool         | Inputs to refuse | Refused, or still right | Wrong, exit 0 | Crashed |
+| ------------ | ---------------: | ----------------------: | ------------: | ------: |
+| z-fasta .zfi |                3 |                       3 |             0 |       0 |
+| z-fasta .fai |                3 |                       3 |             0 |       0 |
+| noodles      |                3 |                       3 |             0 |       0 |
+| rust-bio     |                3 |                       3 |             0 |       0 |
+| seqtk        |                3 |                       1 |             2 |       0 |
+| SeqKit       |                3 |                       1 |             2 |       0 |
 
 ## The real files
 
@@ -87,78 +89,68 @@ z-fasta was right on all 25 of its checks. So was every other tool on every file
   <img src="results/figures/files-light.png" alt="Time and memory of the statistics of each real file" width="100%">
 </picture>
 
-| File              | Records |    Size | z-fasta | z-fasta (.fai) | noodles | rust-bio | seqtk (part) | SeqKit (part) |
-| ----------------- | ------: | ------: | ------: | -------------: | ------: | -------: | -----------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |  500 ms |         422 ms | 10.00 s |   8.53 s |       14.7 s |        9.02 s |
-| Human transcripts | 254,070 | 459 MiB | 93.5 ms |         129 ms |  1.22 s |   1.54 s |       2.79 s |        1.25 s |
-| Human proteome    |  20,652 |  13 MiB | 10.3 ms |        13.3 ms | 44.5 ms |  40.9 ms |       102 ms |       65.6 ms |
-| Swiss-Prot        | 575,748 | 275 MiB |  178 ms |         191 ms |  871 ms |   879 ms |       1.62 s |        439 ms |
+| File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | seqtk (part) | SeqKit (part) |
+| ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -----------: | ------------: |
+| Human genome      |     194 | 2.9 GiB |       451 ms |       423 ms |  9.02 s |   5.96 s |       14.3 s |        8.18 s |
+| Human transcripts | 254,070 | 459 MiB |       103 ms |       116 ms |  1.03 s |   1.02 s |       2.16 s |        1.11 s |
+| Human proteome    |  20,652 |  13 MiB |       9.2 ms |      10.1 ms | 30.3 ms |  33.0 ms |      89.9 ms |       42.9 ms |
+| Swiss-Prot        | 575,748 | 275 MiB |       174 ms |       207 ms |  899 ms |   851 ms |       1.68 s |        481 ms |
 
-<details><summary>Peak memory</summary>
-
-| File              | Records |    Size | z-fasta | z-fasta (.fai) |  noodles | rust-bio | seqtk (part) | SeqKit (part) |
-| ----------------- | ------: | ------: | ------: | -------------: | -------: | -------: | -----------: | ------------: |
-| Human genome      |     194 | 2.9 GiB | 0.9 MiB |        0.9 MiB |  239 MiB |  239 MiB |      240 MiB |       651 MiB |
-| Human transcripts | 254,070 | 459 MiB | 1.6 MiB |        1.6 MiB | 88.0 MiB | 88.5 MiB |      3.1 MiB |      20.2 MiB |
-| Human proteome    |  20,652 |  13 MiB | 1.1 MiB |        0.9 MiB |  5.0 MiB |  5.1 MiB |      2.9 MiB |      28.6 MiB |
-| Swiss-Prot        | 575,748 | 275 MiB | 2.8 MiB |        2.8 MiB | 86.0 MiB | 85.7 MiB |      2.9 MiB |      29.8 MiB |
-
-</details>
-
-<details><summary>Time and memory as multiples of z-fasta's</summary>
-
-Time:
-
-| File              | Records |    Size | z-fasta | z-fasta (.fai) | noodles | rust-bio | seqtk (part) | SeqKit (part) |
-| ----------------- | ------: | ------: | ------: | -------------: | ------: | -------: | -----------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |   1.00x |          0.84x |   20.0x |    17.1x |        29.5x |         18.0x |
-| Human transcripts | 254,070 | 459 MiB |   1.00x |          1.38x |   13.0x |    16.4x |        29.8x |         13.4x |
-| Human proteome    |  20,652 |  13 MiB |   1.00x |          1.30x |   4.34x |    3.99x |        9.93x |         6.39x |
-| Swiss-Prot        | 575,748 | 275 MiB |   1.00x |          1.07x |   4.89x |    4.93x |        9.10x |         2.46x |
+<details><summary>Memory, multiples of z-fasta's, speed, page faults, and spread</summary>
 
 Peak memory:
 
-| File              | Records |    Size | z-fasta | z-fasta (.fai) | noodles | rust-bio | seqtk (part) | SeqKit (part) |
-| ----------------- | ------: | ------: | ------: | -------------: | ------: | -------: | -----------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |   1.00x |          1.00x |    277x |     277x |         278x |          754x |
-| Human transcripts | 254,070 | 459 MiB |   1.00x |          1.00x |   56.4x |    56.8x |        2.02x |         12.9x |
-| Human proteome    |  20,652 |  13 MiB |   1.00x |          0.78x |   4.52x |    4.55x |        2.62x |         25.7x |
-| Swiss-Prot        | 575,748 | 275 MiB |   1.00x |          1.00x |   30.6x |    30.5x |        1.03x |         10.6x |
+| File              | Records |    Size | z-fasta .zfi | z-fasta .fai |  noodles | rust-bio | seqtk (part) | SeqKit (part) |
+| ----------------- | ------: | ------: | -----------: | -----------: | -------: | -------: | -----------: | ------------: |
+| Human genome      |     194 | 2.9 GiB |      0.8 MiB |      0.8 MiB |  239 MiB |  239 MiB |      240 MiB |       649 MiB |
+| Human transcripts | 254,070 | 459 MiB |      1.8 MiB |      1.8 MiB | 45.5 MiB | 45.8 MiB |      3.2 MiB |      29.6 MiB |
+| Human proteome    |  20,652 |  13 MiB |      1.1 MiB |      0.8 MiB |  3.5 MiB |  3.4 MiB |      2.9 MiB |      19.8 MiB |
+| Swiss-Prot        | 575,748 | 275 MiB |      3.1 MiB |      3.1 MiB | 45.8 MiB | 45.4 MiB |      2.9 MiB |      28.7 MiB |
 
-</details>
+Time as a multiple of z-fasta's:
 
-<details><summary>MiB of the file read per second</summary>
+| File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | seqtk (part) | SeqKit (part) |
+| ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -----------: | ------------: |
+| Human genome      |     194 | 2.9 GiB |        1.00x |        0.94x |   20.0x |    13.2x |        31.7x |         18.1x |
+| Human transcripts | 254,070 | 459 MiB |        1.00x |        1.13x |   10.0x |    9.94x |        21.0x |         10.7x |
+| Human proteome    |  20,652 |  13 MiB |        1.00x |        1.10x |   3.30x |    3.59x |        9.78x |         4.67x |
+| Swiss-Prot        | 575,748 | 275 MiB |        1.00x |        1.19x |   5.15x |    4.88x |        9.62x |         2.76x |
 
-| File              | Records |    Size | z-fasta | z-fasta (.fai) | noodles | rust-bio | seqtk (part) | SeqKit (part) |
-| ----------------- | ------: | ------: | ------: | -------------: | ------: | -------: | -----------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |   6,014 |          7,127 |     301 |      352 |          204 |           333 |
-| Human transcripts | 254,070 | 459 MiB |   4,908 |          3,552 |     376 |      298 |          165 |           368 |
-| Human proteome    |  20,652 |  13 MiB |   1,277 |            981 |     294 |      320 |          129 |           200 |
-| Swiss-Prot        | 575,748 | 275 MiB |   1,542 |          1,441 |     316 |      313 |          169 |           627 |
+Peak memory as a multiple of z-fasta's:
 
-</details>
+| File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | seqtk (part) | SeqKit (part) |
+| ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -----------: | ------------: |
+| Human genome      |     194 | 2.9 GiB |        1.00x |        1.00x |    289x |     289x |         290x |          784x |
+| Human transcripts | 254,070 | 459 MiB |        1.00x |        1.00x |   24.9x |    25.1x |        1.73x |         16.2x |
+| Human proteome    |  20,652 |  13 MiB |        1.00x |        0.77x |   3.20x |    3.20x |        2.67x |         18.4x |
+| Swiss-Prot        | 575,748 | 275 MiB |        1.00x |        1.00x |   14.9x |    14.7x |        0.94x |         9.32x |
 
-<details><summary>Page faults</summary>
+MiB of the file read per second:
 
-| File              | Records |    Size | z-fasta | z-fasta (.fai) | noodles | rust-bio | seqtk (part) | SeqKit (part) |
-| ----------------- | ------: | ------: | ------: | -------------: | ------: | -------: | -----------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |     101 |             99 | 754,699 |  754,705 |       60,986 |       163,532 |
-| Human transcripts | 254,070 | 459 MiB |     378 |            362 |  25,252 |   25,400 |          291 |         2,420 |
-| Human proteome    |  20,652 |  13 MiB |     150 |            134 |   1,002 |    1,004 |          199 |         4,667 |
-| Swiss-Prot        | 575,748 | 275 MiB |     692 |            676 |  27,957 |   27,855 |          201 |         4,575 |
+| File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | seqtk (part) | SeqKit (part) |
+| ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -----------: | ------------: |
+| Human genome      |     194 | 2.9 GiB |        6,667 |        7,112 |     333 |      504 |          210 |           367 |
+| Human transcripts | 254,070 | 459 MiB |        4,459 |        3,946 |     446 |      449 |          212 |           415 |
+| Human proteome    |  20,652 |  13 MiB |        1,424 |        1,290 |     432 |      397 |          146 |           305 |
+| Swiss-Prot        | 575,748 | 275 MiB |        1,576 |        1,328 |     306 |      323 |          164 |           572 |
 
-</details>
+Page faults:
 
-<details><summary>Spread between runs</summary>
+| File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | seqtk (part) | SeqKit (part) |
+| ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -----------: | ------------: |
+| Human genome      |     194 | 2.9 GiB |          100 |           99 | 754,702 |  754,707 |       60,985 |       163,615 |
+| Human transcripts | 254,070 | 459 MiB |          377 |          362 |  13,118 |   13,221 |          290 |         4,578 |
+| Human proteome    |  20,652 |  13 MiB |          150 |          134 |     563 |      563 |          200 |         2,204 |
+| Swiss-Prot        | 575,748 | 275 MiB |          692 |          676 |  15,241 |   15,139 |          200 |         4,654 |
 
-Half the distance between the quartiles of the time, as a share of the median:
+Spread between runs, half the distance between the quartiles of the time as a share of the median:
 
-| File              | Records |    Size | z-fasta | z-fasta (.fai) | noodles | rust-bio | seqtk (part) | SeqKit (part) |
-| ----------------- | ------: | ------: | ------: | -------------: | ------: | -------: | -----------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |   10.2% |           8.5% |    4.0% |    11.7% |         4.0% |          6.3% |
-| Human transcripts | 254,070 | 459 MiB |   23.1% |          12.1% |    0.6% |     9.6% |         9.2% |         12.8% |
-| Human proteome    |  20,652 |  13 MiB |   12.8% |           0.4% |   14.9% |    13.8% |        12.1% |          6.4% |
-| Swiss-Prot        | 575,748 | 275 MiB |    4.3% |           4.1% |    1.6% |     1.0% |         1.3% |          0.6% |
+| File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | seqtk (part) | SeqKit (part) |
+| ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -----------: | ------------: |
+| Human genome      |     194 | 2.9 GiB |         9.0% |         3.3% |    2.8% |     0.8% |         1.8% |          1.2% |
+| Human transcripts | 254,070 | 459 MiB |        12.6% |         3.2% |    7.3% |     1.9% |         4.2% |          1.4% |
+| Human proteome    |  20,652 |  13 MiB |         1.8% |         2.4% |    2.6% |     7.2% |         1.1% |         11.3% |
+| Swiss-Prot        | 575,748 | 275 MiB |         2.5% |         0.3% |    5.1% |     3.4% |         1.1% |          5.0% |
 
 </details>
 
@@ -184,55 +176,48 @@ Then the number of records, always in 100 MiB:
 
 | File              |   Records | `.zfi` time | `.fai` time | `.zfi` memory | `.fai` memory |
 | ----------------- | --------: | ----------: | ----------: | ------------: | ------------: |
-| Human genome      |       194 |      500 ms |      422 ms |       0.9 MiB |       0.9 MiB |
-| Human transcripts |   254,070 |     93.5 ms |      129 ms |       1.6 MiB |       1.6 MiB |
-| Human proteome    |    20,652 |     10.3 ms |     13.3 ms |       1.1 MiB |       0.9 MiB |
-| Swiss-Prot        |   575,748 |      178 ms |      191 ms |       2.8 MiB |       2.8 MiB |
-| 1 MiB             |       100 |      0.8 ms |      0.8 ms |       0.9 MiB |       0.9 MiB |
-| 10 MiB            |       100 |      2.2 ms |      2.1 ms |       0.9 MiB |       0.9 MiB |
-| 100 MiB           |       100 |     18.1 ms |     17.6 ms |       0.9 MiB |       0.9 MiB |
-| 1 GiB             |       100 |      186 ms |      184 ms |       0.9 MiB |       0.9 MiB |
-| 1,000 records     |     1,000 |     18.2 ms |     17.9 ms |       0.9 MiB |       0.9 MiB |
-| 10,000 records    |    10,000 |     19.0 ms |     19.5 ms |       0.9 MiB |       0.9 MiB |
-| 100,000 records   |   100,000 |     24.9 ms |     28.8 ms |       1.1 MiB |       1.1 MiB |
-| 1,000,000 records | 1,000,000 |      105 ms |      140 ms |       4.6 MiB |       4.3 MiB |
+| Human genome      |       194 |      451 ms |      423 ms |       0.8 MiB |       0.8 MiB |
+| Human transcripts |   254,070 |      103 ms |      116 ms |       1.8 MiB |       1.8 MiB |
+| Human proteome    |    20,652 |      9.2 ms |     10.1 ms |       1.1 MiB |       0.8 MiB |
+| Swiss-Prot        |   575,748 |      174 ms |      207 ms |       3.1 MiB |       3.1 MiB |
+| 1 MiB             |       100 |      1.0 ms |      1.0 ms |       0.8 MiB |       0.8 MiB |
+| 10 MiB            |       100 |      3.1 ms |      2.7 ms |       0.8 MiB |       0.8 MiB |
+| 100 MiB           |       100 |     20.6 ms |     19.7 ms |       0.8 MiB |       0.8 MiB |
+| 1 GiB             |       100 |      186 ms |      187 ms |       0.8 MiB |       0.8 MiB |
+| 1,000 records     |     1,000 |     19.5 ms |     19.8 ms |       0.8 MiB |       0.8 MiB |
+| 10,000 records    |    10,000 |     21.1 ms |     22.0 ms |       0.8 MiB |       0.8 MiB |
+| 100,000 records   |   100,000 |     28.8 ms |     34.5 ms |       1.3 MiB |       1.3 MiB |
+| 1,000,000 records | 1,000,000 |      112 ms |      155 ms |       4.8 MiB |       4.6 MiB |
 
 ## Where z-fasta is not ahead
 
-- `full, 1,000,000 records`: *seqtk peaks at 2.9 MiB against 4.6 MiB*
+- `full, 1,000,000 records`: *seqtk peaks at 2.9 MiB against 4.8 MiB*
 
 ## Reproduce
 
 ```bash
-tools/install.sh all                 # the other tools
-bench/lib/corpus/make.sh all         # the real files, pinned by size and SHA-256
-bench/lib/shapes/make.sh all         # the generated files
 bench/stats/run.sh release           # check, time, and write this page
 ```
 
-<details><summary>How it was measured</summary>
+It needs the other tools and the files, which [the front page](../README.md#reproduce) says how to get. [How it is measured](../README.md#how-it-is-measured) is the same for every page. For this one:
 
-Every tool's output is checked before anything is timed, and a tool is timed only where it was right. Each case is one zebrac batch, so all its tools see the same machine load. Every run is held to one CPU and 4G of memory, after one read of the input, so files come from the page cache; standard output is discarded unless the job is to write a file. The runner starts each tool through zexec, a small static program that records the time and peak memory of the tool alone: measured from the runner itself, no process can look smaller than the runner, or faster than its start. The runner gives the hardware counters. The kernel's peak counter can lag by up to 0.5 MiB. A figure or table shows the median of a case's runs. A multiple over several files is the geometric mean.
-
-- `cpu`: *AMD Ryzen 9 3950X 16-Core Processor*
-- `load when batches started`: *6.08 to 12.08*
 - `runs per case`: *3*
-
-</details>
+- `spread of z-fasta between runs`: *2.9% in the middle case, 18% at most (full, 1 MiB)*
+- `load when batches started`: *6.47 to 8.57*
 
 <details><summary>Commands</summary>
 
 `FASTA` has a `.fai` beside it, `FASTA.zfi` stands for the same file with only a `.zfi` beside it.
 
 - `full`, the statistics of one file:
-  - `z-fasta`: *z-fasta stats FASTA.zfi*
-  - `z-fasta (.fai)`: *z-fasta stats FASTA*
+  - `z-fasta .zfi`: *z-fasta stats FASTA.zfi*
+  - `z-fasta .fai`: *z-fasta stats FASTA*
   - `noodles`: *noodles-adapter stats FASTA*
   - `rust-bio`: *rust-bio-adapter stats FASTA*
   - `SeqKit`: *seqkit stats -a -T -j 1 FASTA*
   - `seqtk`: *seqtk comp FASTA*
 - `uneven`, a file with uneven lines:
-  - `z-fasta`: *z-fasta stats FASTA.zfi*
+  - `z-fasta .zfi`: *z-fasta stats FASTA.zfi*
   - `noodles`: *noodles-adapter stats FASTA*
   - `rust-bio`: *rust-bio-adapter stats FASTA*
   - `SeqKit`: *seqkit stats -a -T -j 1 FASTA*
@@ -242,13 +227,13 @@ Every tool's output is checked before anything is timed, and a tool is timed onl
 
 <details><summary>Hardware counters (the statistics of one file, geometric means over the real files)</summary>
 
-| Tool           | Instructions (M) | Per cycle | Cache misses (k) | Branch misses (k) | Page faults |
-| -------------- | ---------------: | --------: | ---------------: | ----------------: | ----------: |
-| z-fasta        |            565.9 |      2.49 |            265.4 |             371.7 |         251 |
-| z-fasta (.fai) |            655.8 |      2.43 |            311.3 |             413.6 |         239 |
-| noodles        |          4,822.6 |      1.88 |          2,455.2 |           5,379.8 |      27,031 |
-| rust-bio       |          4,916.3 |      1.97 |          2,538.8 |           4,755.2 |      27,059 |
-| seqtk          |          9,596.2 |      1.74 |          1,610.6 |          99,390.6 |         918 |
-| SeqKit         |          7,117.0 |      2.95 |          1,797.0 |           1,159.6 |       9,588 |
+| Tool         | Instructions (M) | Per cycle | Cache misses (k) | Branch misses (k) | Page faults |
+| ------------ | ---------------: | --------: | ---------------: | ----------------: | ----------: |
+| z-fasta .zfi |            565.9 |      2.68 |            241.8 |             370.5 |         250 |
+| z-fasta .fai |            655.8 |      2.78 |            283.0 |             410.8 |         239 |
+| noodles      |          3,681.5 |      1.68 |          1,891.8 |           5,428.7 |      17,072 |
+| rust-bio     |          3,528.8 |      1.85 |          1,791.9 |           4,607.7 |      17,077 |
+| seqtk        |          9,596.2 |      1.91 |          1,291.9 |          99,067.5 |         917 |
+| SeqKit       |          7,112.9 |      3.37 |          1,743.5 |           1,134.8 |       9,362 |
 
 </details>

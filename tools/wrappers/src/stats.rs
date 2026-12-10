@@ -88,51 +88,100 @@ fn count_percent<W: Write>(out: &mut W, key: &str, count: u64, total: u64) -> io
 /// What a pass over the records leaves behind; a repeated name counts once, as in a `.fai`.
 #[derive(Default)]
 pub struct Tally {
-    seen: HashSet<String>,
-    names: Vec<String>,
+    seen: HashSet<Box<str>>,
     lengths: Vec<u64>,
-    counts: Vec<u64>,
+    shortest: Extreme,
+    longest: Extreme,
+    counts: Counts,
 }
 
-impl Tally {
-    pub fn add(&mut self, name: &str, sequence: &[u8]) {
-        if sequence.is_empty() || !self.seen.insert(name.to_string()) {
-            return;
+#[derive(Default)]
+struct Extreme {
+    name: String,
+    length: u64,
+}
+
+impl Extreme {
+    fn set(&mut self, name: &str, length: u64) {
+        self.name.clear();
+        self.name.push_str(name);
+        self.length = length;
+    }
+}
+
+/// One table per position in a group of four, since the same letter twice in a row would wait for
+/// its own count.
+struct Counts([[u64; 256]; 4]);
+
+impl Default for Counts {
+    fn default() -> Self {
+        Counts([[0; 256]; 4])
+    }
+}
+
+impl Counts {
+    fn add(&mut self, bases: &[u8]) {
+        let [first, second, third, fourth] = &mut self.0;
+        let mut groups = bases.chunks_exact(4);
+        for group in &mut groups {
+            first[group[0] as usize] += 1;
+            second[group[1] as usize] += 1;
+            third[group[2] as usize] += 1;
+            fourth[group[3] as usize] += 1;
         }
-        self.counts.resize(256, 0);
-        self.names.push(name.to_string());
-        self.lengths.push(sequence.len() as u64);
-        for byte in sequence {
-            self.counts[*byte as usize] += 1;
+        for base in groups.remainder() {
+            first[*base as usize] += 1;
         }
     }
 
-    pub fn report(self) -> io::Result<()> {
-        let counts: [u64; 256] = self.counts.try_into().unwrap_or([0; 256]);
+    fn total(&self) -> [u64; 256] {
+        std::array::from_fn(|byte| self.0.iter().map(|table| table[byte]).sum())
+    }
+}
+
+impl Tally {
+    pub fn add(&mut self, name: &str, bases: &[u8]) {
+        if bases.is_empty() || !self.seen.insert(name.into()) {
+            return;
+        }
+        self.counts.add(bases);
+        let length = bases.len() as u64;
+        let first = self.lengths.is_empty();
+        if first || length < self.shortest.length {
+            self.shortest.set(name, length);
+        }
+        if first || length > self.longest.length {
+            self.longest.set(name, length);
+        }
+        self.lengths.push(length);
+    }
+
+    pub fn report(mut self) -> io::Result<()> {
+        self.lengths.sort_unstable();
+        let counts = self.counts.total();
         let lowercase = counts[b'a' as usize..=b'z' as usize].iter().sum();
-        write_report(io::stdout().lock(), &self.names, &self.lengths, &counts, lowercase)
+        write_report(io::stdout().lock(), &self.lengths, &self.shortest, &self.longest, &counts, lowercase)
     }
 }
 
 fn write_report<W: Write>(
     mut out: W,
-    names: &[String],
-    lengths: &[u64],
+    sorted: &[u64],
+    shortest: &Extreme,
+    longest: &Extreme,
     counts: &[u64; 256],
     lowercase: u64,
 ) -> io::Result<()> {
-    if lengths.is_empty() {
+    if sorted.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "no retained records",
         ));
     }
-    let total = lengths
+    let total = sorted
         .iter()
         .try_fold(0u64, |sum, value| sum.checked_add(*value))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "sequence length overflow"))?;
-    let mut sorted = lengths.to_vec();
-    sorted.sort_unstable();
     let half = sorted.len() / 2;
     let q1 = if sorted.len() == 1 {
         sorted[0]
@@ -144,16 +193,6 @@ fn write_report<W: Write>(
     } else {
         median(&sorted[sorted.len() - half..])
     };
-    let mut shortest = 0usize;
-    let mut longest = 0usize;
-    for index in 1..lengths.len() {
-        if lengths[index] < lengths[shortest] {
-            shortest = index;
-        }
-        if lengths[index] > lengths[longest] {
-            longest = index;
-        }
-    }
     let threshold_50 = (total as u128 * 50).div_ceil(100);
     let threshold_90 = (total as u128 * 90).div_ceil(100);
     let mut seen = 0u128;
@@ -172,17 +211,17 @@ fn write_report<W: Write>(
         }
     }
 
-    writeln!(out, "indexed_records\t{}", lengths.len())?;
+    writeln!(out, "indexed_records\t{}", sorted.len())?;
     writeln!(out, "total_symbols\t{total}")?;
-    writeln!(out, "shortest_length\t{}", lengths[shortest])?;
-    writeln!(out, "shortest_name\t{}", names[shortest])?;
-    writeln!(out, "longest_length\t{}", lengths[longest])?;
-    writeln!(out, "longest_name\t{}", names[longest])?;
-    writeln!(out, "mean\t{}", total / lengths.len() as u64)?;
+    writeln!(out, "shortest_length\t{}", shortest.length)?;
+    writeln!(out, "shortest_name\t{}", shortest.name)?;
+    writeln!(out, "longest_length\t{}", longest.length)?;
+    writeln!(out, "longest_name\t{}", longest.name)?;
+    writeln!(out, "mean\t{}", total / sorted.len() as u64)?;
     writeln!(out, "q1\t{q1}")?;
-    writeln!(out, "median\t{}", median(&sorted))?;
+    writeln!(out, "median\t{}", median(sorted))?;
     writeln!(out, "q3\t{q3}")?;
-    writeln!(out, "range\t{}", lengths[longest] - lengths[shortest])?;
+    writeln!(out, "range\t{}", longest.length - shortest.length)?;
     writeln!(out, "n50\t{n50}")?;
     writeln!(out, "l50\t{l50}")?;
     writeln!(out, "n90\t{n90}")?;

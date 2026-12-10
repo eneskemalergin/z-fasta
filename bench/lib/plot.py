@@ -53,7 +53,7 @@ SUBJECT = "z-fasta"
 VERDICTS = {
     "right": ("#0ca30c", (0.28, 0.40), "right"),
     "refused": ("#fab219", (0.50, 0.45), "refused, though valid"),
-    "crash": ("#ec835a", (0.62, 0.55), "crashed"),
+    "crash": ("#8250df", (0.42, 0.55), "crashed"),
     "wrong": ("#d03b3b", (0.50, 0.50), "wrong answer, exit 0"),
     "policy": (None, (0, 0), "no single right answer"),
 }
@@ -387,11 +387,11 @@ class Figures:
         for r in rows:
             x, y = tools.index(r["tool"]), int(r["row"])
             color, strength, _ = VERDICTS[r["verdict"]]
-            if color:
-                ax.add_patch(Rectangle((x + 0.03, y + 0.05), 0.94, 0.90, edgecolor="none",
-                                       facecolor=mix(color, t["bg"], strength[theme == "dark"])))
-            text = r["cell"].removeprefix("wrong: ")
-            ax.text(x + 0.5, y + 0.5, textwrap.shorten(text, 19, placeholder="..."), ha="center", va="center", color=t["ink"],
+            text = "not run" if r["cell"] == "-" else r["cell"].removeprefix("wrong: ")
+            if text != "not run":
+                ax.add_patch(Rectangle((x + 0.03, y + 0.05), 0.94, 0.90, edgecolor="none" if color else t["grid"], linewidth=0.8,
+                                       facecolor=mix(color, t["bg"], strength[theme == "dark"]) if color else "none"))
+            ax.text(x + 0.5, y + 0.5, textwrap.shorten(text, 19, placeholder="..."), ha="center", va="center", color=t["ink"] if text != "not run" else t["faint"],
                     fontsize=7.6 if len(text) < 16 else 6.6, fontweight="bold" if r["verdict"] in ("wrong", "crash") else "normal")
         previous = None
         for y, (label, expected) in sorted(labels.items()):
@@ -400,7 +400,7 @@ class Figures:
             previous = expected
             ax.text(-3.25, y + 0.5, label, va="center", fontsize=8.6, color=t["ink"])
         for x, tool in enumerate(tools):
-            ax.text(x + 0.5, -0.4, tool, ha="center", va="center", fontsize=8.6, color=t["ink"], fontweight="bold" if tool == SUBJECT else "normal")
+            ax.text(x + 0.5, -0.4, tool, ha="center", va="center", fontsize=8.6, color=t["ink"], fontweight="bold" if tool == self.style[SUBJECT]["label"] else "normal")
         used = {r["verdict"] for r in rows}
         handles = [Patch(facecolor=mix(c, t["bg"], s[theme == "dark"]) if c else t["bg"], edgecolor="none" if c else t["faint"], label=words)
                    for v, (c, s, words) in VERDICTS.items() if v in used]
@@ -427,7 +427,7 @@ class Figures:
                 y, given = labels.index(r["label"]), int(r["given"])
                 noticed, located = int(r["noticed"]) / given, int(r["located"]) / given
                 ax.barh(y, 1, height=0.58, color=t["grid"], zorder=1)
-                ax.barh(y, noticed, height=0.58, color=mix(tool[theme], t["bg"], 0.42), zorder=2)
+                ax.barh(y, noticed, height=0.58, color=mix(tool[theme], t["bg"], 0.55), zorder=2)
                 ax.barh(y, located, height=0.58, color=tool[theme], zorder=3)
                 ax.annotate(r["noticed"], (1, y), xytext=(6, 0), textcoords="offset points", va="center", fontsize=8.5,
                             color=t["ink"] if noticed == 1 else t["soft"])
@@ -435,7 +435,7 @@ class Figures:
             ax.set_yticks(range(len(labels)), labels, fontsize=9, color=t["ink"])
             ax.set_title(tool["label"], loc="left", fontsize=10, color=t["ink"], fontweight="bold", pad=8)
         accent = self.style[SUBJECT][theme]
-        handles = [Patch(color=accent, label="noticed, and named the line"), Patch(color=mix(accent, t["bg"], 0.42), label="noticed"),
+        handles = [Patch(color=accent, label="noticed, and named the line"), Patch(color=mix(accent, t["bg"], 0.55), label="noticed"),
                    Patch(color=t["grid"], label="passed as fine")]
         self.finish(fig, stem, theme, title, f"{spec} files of real records per kind, one defect in each, at a random place. The number is how many "
                     "of them the tool noticed.", handles)

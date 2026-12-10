@@ -4,13 +4,13 @@ z-fasta has a deliberately narrow input contract. Check this page before you bui
 
 ## What it reads and writes
 
-| Supported                                              | Not supported                                      |
-| ------------------------------------------------------ | -------------------------------------------------- |
-| uncompressed FASTA, any line layout                    | gzip and BGZF                                      |
-| DNA, RNA, and protein, in either case                  | FASTQ                                              |
-| `.zfi` and `.fai` indexes                              | `.gzi`, and indexes of compressed files            |
-| BED intervals and strand                               | GFF, VCF, and the blocks of a BED12 row            |
-| Linux and macOS, x86-64 and arm64                      | Windows, except through WSL                        |
+| Supported                                                          | Not supported                                               |
+| ------------------------------------------------------------------ | ----------------------------------------------------------- |
+| uncompressed FASTA, any line layout                                | gzip and BGZF                                               |
+| DNA, RNA, and protein, in either case                              | FASTQ                                                       |
+| `.zfi` and `.fai` indexes                                          | `.gzi`, and indexes of compressed files                     |
+| BED intervals and strand                                           | GFF, VCF, and the blocks of a BED12 row                     |
+| Linux and macOS, x86-64 and arm64                                  | Windows, except through WSL                                 |
 | local files; standard input for `validate`, `--names`, and `--bed` | URLs, and a pipe as the FASTA of `index`, `get`, or `stats` |
 
 A gzip or BGZF file is refused with `input.unsupported_format`, even when samtools has put a `.fai` beside it: the offsets in that index are for the uncompressed text.

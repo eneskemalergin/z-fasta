@@ -173,11 +173,16 @@ rmdir -- "$work/bin/lists"
 # of them lowercase, then a protein of ten residues that is 90% base letters.
 printf '>e\nACGTA\n>d\nCCNN\n>c\nggg\n>b\nTA\n>a\nr\n' >"$work/out"
 facts() { python3 -I "$bench/lib/facts.py" "$work/out" | tr '\n' ';'; }
-want='indexed_records 5;total_symbols 15;shortest_length 1;shortest_name a;longest_length 5;longest_name e;mean 3;mean_exact 3.000000;q1 1;median 3;q3 4;range 4;n50 4;l50 2;n90 2;l90 4;aun 3.67;type nucleotide;a 3;c 3;g 4;t 2;u 0;n 2;iupac_ambiguous 1;gc 58.33;gc_of_all 46.67;gc_skew 0.143;lowercase 4;'
+want='indexed_records 5;total_symbols 15;shortest_length 1;shortest_name a;longest_length 5;longest_name e;mean 3;mean_exact 3.000000;q1 1;q1_exact 1.5;median 3;median_exact 3.0;q3 4;q3_exact 4.5;range 4;n50 4;l50 2;n90 2;l90 4;aun 3.67;type nucleotide;a 3;c 3;g 4;t 2;u 0;n 2;iupac_ambiguous 1;gc 58.33;gc_of_all 46.67;gc_skew 0.143;lowercase 4;'
 [[ "$(facts)" == "$want" ]] || fail "facts: $(facts)"
 OUT="$work/out.fai" awk -f "$bench/lib/corpus/fai.awk" <"$work/out" >/dev/null
 [[ "$(facts)" == "$want" ]] || fail "facts, by way of a .fai: $(facts)"
 rm -- "$work/out.fai"
+# A quartile that ends in a half is right rounded either way, and one base further is not.
+python3 -I "$bench/lib/facts.py" "$work/out" >"$work/bin/facts"
+seqkit_row() { printf 'num_seqs\tsum_len\tmin_len\tavg_len\tmax_len\tQ1\tQ2\tQ3\tN50\tN50_num\tGC(%%)\tsum_n\n5\t15\t1\t3.0\t5\t%s\t3\t5\t4\t2\t46.67\t2\n' "$1" | python3 -I "$bench/lib/facts.py" --check "$work/bin/facts" seqkit | head -1; }
+[[ "$(seqkit_row 1) $(seqkit_row 2) $(seqkit_row 3)" == 'accept accept wrong: q1_exact' ]] || fail "facts: a rounded quartile: $(seqkit_row 1) $(seqkit_row 2) $(seqkit_row 3)"
+rm -- "$work/bin/facts"
 printf '>p\nACGTACGTAL\n' >"$work/out"
 [[ "$(facts)" == *';type protein;a_alanine 3;'*';l_leucine 1;'* ]] || fail "facts of a protein: $(facts)"
 if [[ -x "$bench/../zig-out/bin/z-fasta" ]]; then

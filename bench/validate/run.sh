@@ -244,12 +244,12 @@ A broken FASTA rarely fails where it broke. It fails three tools later, or gives
 - **Defects noticed:** with one defect put into real records, in $(grep -c . <<<"$SWEEP_KINDS") ways, z-fasta noticed $(defects_total z-fasta 4), samtools $(defects_total samtools 4), and SeqKit $(defects_total SeqKit 4).
 - **Defects located:** z-fasta named the line of $(defects_total z-fasta 5).
 - **A genome:** a full check of 3.1 billion bases takes $(rep value valid human-genome z-fasta time). SeqKit takes $(rep value valid human-genome seqkit time) and samtools $(rep value valid human-genome samtools time) for their part of it.
-- **Memory:** $(rep range valid z-fasta memory). It grows with the number of names, which all have to be remembered to find one used twice.
+- **Memory:** $(rep range valid z-fasta memory real) on the real files and $(rep value valid records-1m z-fasta memory) with 1,000,000 records. It grows with the names, which all have to be remembered to find one used twice; the other two do not look for that.
 
 ## What each tool notices
 
 $(picture defects "For each kind of defect, the share of files in which each tool noticed it and found its line")
-Each bar is $SWEEP_PER_KIND files: the start of the human transcripts or the human proteome with one defect in a random place. The dark part is where the tool named the right line. Noticed means an exit status other than 0, or a warning.
+Each bar is $SWEEP_PER_KIND files: the start of the human transcripts or the human proteome with one defect in a random place. The dark part is where the tool named the right line. Noticed means an exit status other than 0, or a warning. The kinds are what z-fasta checks for, so the figure says how much of that the other two cover. It is not a verdict on them: neither was made to validate.
 
 MD
     for name in "${LANES[@]}"; do [[ -z "${LANE_NOTE[$name]}" ]] || printf -- '- `%s %s`: *%s*\n' "${TOOL_LABEL[$name]}" "$(version_of "$name")" "${LANE_NOTE[$name]}"; done
@@ -282,9 +282,13 @@ $(rep times index)
 
 $(repair_table)
 
-Rewrapping the uneven file, against SeqKit's \`seq -w 60\`:
+Rewrapping the uneven file, against SeqKit's \`seq -w 60\`, which checks nothing on the way:
 
 $(rep times fix)
+
+Peak memory:
+
+$(rep memory fix)
 
 ## Where z-fasta is not ahead
 

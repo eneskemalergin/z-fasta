@@ -19,8 +19,8 @@ from report import Report, mib, read, seconds, size, table, times  # noqa: E402
 SUBJECT = "z-fasta"
 # Feature, family, case, and the job in a reader's words, in page order.
 JOBS = (
-    ("index", "fai", "human-genome", "Index a genome"),
-    ("index", "fai", "human-transcripts", "Index transcripts"),
+    ("index", "fai", "human-genome", "Index a genome (.fai)"),
+    ("index", "fai", "human-transcripts", "Index transcripts (.fai)"),
     ("get", "lookup", "human-genome", "One region of a genome"),
     ("get", "lookup", "human-transcripts", "One region of transcripts"),
     ("get", "requests", "human-transcripts:n=10000", "10,000 regions of transcripts"),
@@ -52,6 +52,8 @@ class Summary:
                 # A tool that does all of one job counts as whole; each job marks the tools that do part of it.
                 if row["class"] == "complete":
                     known["class"] = "complete"
+        # On the pages the subject is named by its index format; across them it is one tool.
+        self.style[SUBJECT]["label"] = SUBJECT
 
     def jobs_rows(self):
         """Per job: z-fasta's own row, and each other tool as (lane, whole job, time ratio, memory ratio)."""
@@ -91,24 +93,35 @@ class Summary:
         table(["Tool", "Index", "One lookup", "Then 1", "100", "10,000 lookups"], "lrrrrr", out)
 
     def refusals(self):
-        """Per tool, z-fasta with either index as one: inputs that must be refused, refused or still right, wrong, crashed."""
+        """Per tool: inputs that must be refused, refused or still right, wrong, crashed. An input counts once for z-fasta
+        too, as right only when it is right with either index."""
         count = {}
         for feature, report in self.reports.items():
             lanes = {report.label(n): self.style[SUBJECT if report.style[n]["class"] == "subject" else n]["label"] for n in report.order}
             for row in read(self.bench / feature / "results/report/edges.tsv"):
                 if row["expected"] == "reject" and row["cell"] != "-":
-                    count.setdefault(lanes[row["tool"]], []).append(row["verdict"])
-        for tool in sorted(count, key=lambda t: (t != SUBJECT, -count[t].count("right") / len(count[t]))):
-            seen = count[tool]
+                    seen = count.setdefault(lanes[row["tool"]], {})
+                    if seen.get((feature, row["row"]), "right") == "right":
+                        seen[feature, row["row"]] = row["verdict"]
+        for tool in sorted(count, key=lambda t: (t != SUBJECT, -list(count[t].values()).count("right") / len(count[t]))):
+            seen = list(count[tool].values())
             yield tool, len(seen), seen.count("right"), seen.count("wrong"), seen.count("crash")
 
     def refused(self):
-        table(["Tool", "Given", "Refused, or still right", "Wrong, exit 0", "Crashed"], "lrrrr", [list(row) for row in self.refusals()])
+        table(["Tool", "Inputs to refuse", "Refused, or still right", "Wrong, exit 0", "Crashed"], "lrrrr", [list(row) for row in self.refusals()])
 
     def behind(self):
-        lines = [line.replace("- `", f"- `{feature}: ", 1) for feature, report in self.reports.items()
-                 for line in report.behind_lines(dict.fromkeys(k[0] for k in report.cases), real=True)]
-        print("\n".join(lines) or "On none of the real files, in none of the jobs timed, is another tool faster by more than 3%, or smaller by more than 0.5 MiB.")
+        """The real files first, then the generated ones."""
+        found = {True: [], False: []}
+        for feature, report in self.reports.items():
+            families = dict.fromkeys(k[0] for k in report.cases)
+            real = report.behind_lines(families, real=True)
+            found[True] += [(feature, line) for line in real]
+            found[False] += [(feature, line) for line in report.behind_lines(families) if line not in real]
+        lines = {real: "\n".join(line.replace("- `", f"- `{feature}: ", 1) for feature, line in some) for real, some in found.items()}
+        print(lines[True] or "On none of the real files, in none of the jobs timed, is another tool faster by more than 3%, or smaller by more than 0.5 MiB.")
+        if lines[False]:
+            print("\nOn the generated files:\n\n" + lines[False])
 
     # ---- figures --------------------------------------------------------------
 
@@ -152,7 +165,7 @@ class Summary:
                 ax.spines[side].set_visible(False)
             ax.set_yticks(range(len(row)), [report.label(n) for n, _ in row], fontsize=9.5, color=t["ink"])
             ax.set_title(title, loc="left", fontsize=10.5, color=t["ink"], fontweight="bold", pad=14)
-        draw.finish(fig, "headline", theme, "Three jobs, and every tool that does all of the work", "Time of one run on a linear scale, shorter is better, with the "
+        draw.finish(fig, "headline", theme, "Three jobs, and every tool that does all of the work", "Median time on a linear scale, shorter is better, with the "
                     "file in the page cache. Tools that do part of a job are in the figures below.")
 
     def jobs_figure(self, plot, draw, theme):
@@ -198,7 +211,7 @@ class Summary:
         counts = [10 ** (i / 8) for i in range(0, 33)]
         for lane, first, each in self.payback_costs():
             total = [(first + n * each) / 1e6 for n in counts]
-            ax.plot(counts, total, color=self.style[lane][theme], linewidth=2.8 if lane == SUBJECT else 1.8, zorder=5 if lane == SUBJECT else 3)
+            ax.plot(counts, total, linewidth=2.8 if lane == SUBJECT else 1.8, zorder=5 if lane == SUBJECT else 3, markevery=8, **draw.look(lane, theme, 7))
             shown.append(lane)
         ax.set(xscale="log", yscale="log")
         ax.margins(x=0.02, y=0.08)

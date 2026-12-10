@@ -62,9 +62,12 @@ for id in even crlf one uneven; do
     ((size <= 20000 && size > 19000)) || fail "$id: $size bytes"
     [[ "$(sed -n 2p "$work/made/$id/manifest.tsv" | cut -f4)" == "$size" ]] || fail "$id: manifest size"
 done
+fai="$work/made/even/whole.fa.fai"
+[[ "$(cut -f1 "$fai" | sort -u | wc -l) $(cut -f2 "$fai" | sort -u | wc -l)" == '10 10' ]] || fail 'even: a name or a length twice'
+[[ "$(sed -n 2p "$work/made/even/manifest.tsv" | cut -f5-)" == "$(sort -nk2,2 "$fai" | awk '{ s += $2; if (NR == 1) low = $2 } END { print s "\t" low "\t" $2 }')" ]] || fail 'even: symbols, shortest, or longest'
 [[ "$(sed -n 2p "$work/made/even/whole.fa" | wc -c)" == 61 ]] || fail 'even: line width'
 [[ "$(grep -c $'\r$' "$work/made/crlf/whole.fa")" == "$(wc -l <"$work/made/crlf/whole.fa")" ]] || fail 'crlf: a line without CR'
 [[ "$(wc -l <"$work/made/one/whole.fa")" == 20 ]] || fail 'one: more than one line per record'
 [[ -f "$work/made/even/whole.fa.fai" && ! -e "$work/made/uneven/whole.fa.fai" ]] || fail 'a .fai where there is none, or none where there is one'
 [[ "$(bash "$lib/shapes/make.sh" even)" == 'fresh: even' ]] || fail 'an unchanged file was built again'
-printf 'pass: truth .fai, corpus size, checksum, manifest, reuse, generated sizes, records, line layouts\n'
+printf 'pass: truth .fai, corpus size, checksum, manifest, reuse, generated sizes, records, names, lengths, line layouts\n'

@@ -5,11 +5,12 @@ source "$(dirname -- "$0")/../lib/bench.sh"
 job "statistics of a FASTA file"
 
 lane z-fasta subject
+label z-fasta "z-fasta .zfi"
 lane z-fasta-fai subject "z-fasta with only a \`.fai\` beside the FASTA"
-lane noodles complete "noodles-fasta reads the records; the counting is this repository's, since the library has no such report"
-lane rust-bio complete "rust-bio reads the records; the counting is this repository's, since the library has no such report"
+lane noodles complete "noodles-fasta reads the records, each one whole; the counting is this repository's, since the library has no such report"
+lane rust-bio complete "rust-bio reads the records, each one whole; the counting is this repository's, since the library has no such report"
 lane seqkit partial "\`stats -a\`: lengths and GC, no base counts; its GC is a share of all symbols, N included, where the others leave out what is not a known base"
-lane seqtk partial "\`comp\`: a row of base counts for each record, no totals"
+lane seqtk partial "\`comp\`: a row of base counts for each record; the totals checked here are the sums of its rows"
 
 family full "the statistics of one file"
 command z-fasta "{bin} stats {zfi}"
@@ -146,8 +147,8 @@ A report on a FASTA has two halves. The lengths, and everything made from them s
 
 - **A genome:** the full report on 3.1 billion bases takes $(rep value full human-genome z-fasta time). The fastest other tool with the same fields is $(rep lead full human-genome), and SeqKit, with fewer, takes $(rep value full human-genome seqkit time).
 - **Many records:** Swiss-Prot, 575,748 proteins, takes $(rep value full swissprot z-fasta time); the fastest full report by another tool is $(rep lead full swissprot).
-- **Memory:** $(rep range full z-fasta memory) over all files, growing with the number of records and not with the bases.
-- **The index format hardly matters here:** with a \`.fai\` the genome takes $(rep value full human-genome z-fasta-fai time).
+- **Memory:** $(rep range full z-fasta memory real) on the real files and $(rep value full records-1m z-fasta memory) with 1,000,000 records. It grows with the records and not with the bases.
+- **The index format hardly matters here:** with a \`.fai\` the genome takes $(rep value full human-genome z-fasta-fai time), with a \`.zfi\` $(rep value full human-genome z-fasta time).
 
 $(picture isocost "Time and peak memory of each tool relative to z-fasta")
 ## What each tool reports

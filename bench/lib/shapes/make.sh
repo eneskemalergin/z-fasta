@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the synthetic files of synthetic.json, each with its truth .fai and a
 # manifest.tsv, under bench/data/synthetic/ID/. The size files differ only in
-# bytes, and the records files only in how many records hold the same bytes.
+# bytes, and the records files only in how many records hold the same bytes; in
+# each the lengths are spread around their mean as in a real file.
 # uneven is records-100k with lines of uneven width.
 set -euo pipefail
 export LC_ALL=C
@@ -37,12 +38,12 @@ pool="$corpus/$(jq -r .pool "$catalog")/whole.fa"
 [[ -f "$pool" ]] || die "missing pool $pool; build it with: bash bench/lib/corpus/make.sh $(jq -r .pool "$catalog")"
 
 build() { # id
-    local id="$1" bytes symbols length identity dir file
+    local id="$1" bytes symbols shortest longest identity dir file
     IFS=$'\t' read -r BYTES RECORDS WIDTHS ENDINGS < <(jq -r --arg id "$id" \
         '.shapes[] | select(.id == $id) | [.bytes, .records, ((.widths // [60]) | map(tostring) | join(" ")), (.line_endings // "lf")] | @tsv' "$catalog") ||
         die "unknown file: $id"
     export BYTES RECORDS WIDTHS ENDINGS POOL="$pool"
-    read -r bytes symbols length < <(MODE=plan awk -f "$here/records.awk")
+    read -r bytes symbols shortest longest < <(MODE=plan awk -f "$here/records.awk")
     dir="$root/$id" file="$root/$id/whole.fa"
     mkdir -p -- "$dir"
     identity="$({ printf '%s\n' "$BYTES" "$RECORDS" "$WIDTHS" "$ENDINGS" "$(stat -c%s -- "$pool")"; cat -- "$here/records.awk"; } | cksum | cut -d' ' -f1)"
@@ -63,7 +64,7 @@ build() { # id
     mv -- "$file.part" "$file"
     {
         printf 'source\tfile\trecords\tbytes\tsymbols\tmin_len\tmax_len\n'
-        printf '%s\twhole.fa\t%s\t%s\t%s\t%s\t%s\n' "$id" "$RECORDS" "$bytes" "$symbols" "$length" "$length"
+        printf '%s\twhole.fa\t%s\t%s\t%s\t%s\t%s\n' "$id" "$RECORDS" "$bytes" "$symbols" "$shortest" "$longest"
     } >"$dir/manifest.tsv"
     printf '%s\n' "$identity" >"$dir/made.key"
     printf 'made: %s, %s records, %s bytes\n' "$id" "$RECORDS" "$bytes"

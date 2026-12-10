@@ -4,16 +4,16 @@
 
 > <sub>`z-fasta validate` beside the two tools people use to check a FASTA. Neither does the same job: one checks letters, the other line widths. This page is written by `bench/validate/run.sh report` from its last measurements.</sub>
 
-- `z-fasta`: *0.4.2, at d699cd6*
-- `build`: *Zig 0.16.0, ReleaseFast, x86-64-v3, 926,120 bytes*
+- `z-fasta`: *0.4.2, at 63749a8*
+- `build`: *Zig 0.16.0, ReleaseFast, x86-64-v3, 927,880 bytes*
 - `machine`: *Ryzen 9 3950X, Linux; one CPU per run, files in the page cache*
-- `runner`: *zebrac 0.6.3 with zexec*
+- `runner`: *zebrac 0.6.3, starting each tool through zexec ([why](../README.md#how-it-is-measured))*
 - `files`: *real, whole:*
   - `Human genome`: *GRCh38 primary assembly, Ensembl 113, 194 records, 2.9 GiB*
   - `Human transcripts`: *GENCODE 46, 254,070 records, 459 MiB*
   - `Human proteome`: *UniProt UP000005640, 20,652 records, 13 MiB*
   - `Swiss-Prot`: *UniProt 2026_03, 575,748 records, 275 MiB*
-- `sweeps`: *generated from real sequence; each moves one thing, the size of the file or the number of records in it*
+- `sweeps`: *generated from real sequence; each moves one thing, the size of the file or the number of records in it, with lengths spread and names formed as in Swiss-Prot*
 - `(part)`: *the tool does only part of the job; its notes say which*
 
 A broken FASTA rarely fails where it broke. It fails three tools later, or gives a wrong answer and no error at all. So the first question here is not speed but what a check would have caught.
@@ -22,8 +22,8 @@ A broken FASTA rarely fails where it broke. It fails three tools later, or gives
 
 - **Defects noticed:** with one defect put into real records, in 15 ways, z-fasta noticed 600 of 600, samtools 360 of 600, and SeqKit 280 of 600.
 - **Defects located:** z-fasta named the line of 560 of 600.
-- **A genome:** a full check of 3.1 billion bases takes 362 ms. SeqKit takes 7.05 s and samtools 8.13 s for their part of it.
-- **Memory:** 0.8 MiB to 18.8 MiB. It grows with the number of names, which all have to be remembered to find one used twice.
+- **A genome:** a full check of 3.1 billion bases takes 362 ms. SeqKit takes 6.94 s and samtools 8.09 s for their part of it.
+- **Memory:** 0.8 MiB to 10.6 MiB on the real files and 18.8 MiB with 1,000,000 records. It grows with the names, which all have to be remembered to find one used twice; the other two do not look for that.
 
 ## What each tool notices
 
@@ -33,7 +33,7 @@ A broken FASTA rarely fails where it broke. It fails three tools later, or gives
   <img src="results/figures/defects-light.png" alt="For each kind of defect, the share of files in which each tool noticed it and found its line" width="89%">
 </picture>
 
-Each bar is 40 files: the start of the human transcripts or the human proteome with one defect in a random place. The dark part is where the tool named the right line. Noticed means an exit status other than 0, or a warning.
+Each bar is 40 files: the start of the human transcripts or the human proteome with one defect in a random place. The dark part is where the tool named the right line. Noticed means an exit status other than 0, or a warning. The kinds are what z-fasta checks for, so the figure says how much of that the other two cover. It is not a verdict on them: neither was made to validate.
 
 - `SeqKit 2.14.0`: *`seq -v` checks letters against the alphabet it is told, and writes every record out again*
 - `samtools 1.25`: *`faidx` checks that lines are even, since an index depends on it*
@@ -42,7 +42,7 @@ Each bar is 40 files: the start of the human transcripts or the human proteome w
 
 The corpus files are valid, so the right answer to each is to accept it. The matrix holds small files that look unusual and are fine: a validator that stops on them cries wolf. Every option was also run on the real files, 90 checks in all, with the expected counts from `grep`, `tr`, and a regular expression: each alphabet, both schemas, the header and name limits, both index formats, `--strict`, `--fix --width`, and standard input.
 
-z-fasta was right on all 17 of its checks. So was every other tool on every file it was timed on.
+z-fasta was right on all 17 jobs timed here. So was every other tool on every file it was timed on.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="results/figures/edges-dark.png">
@@ -60,76 +60,66 @@ z-fasta was right on all 17 of its checks. So was every other tool on every file
 
 | File              | Records |    Size | z-fasta | samtools (part) | SeqKit (part) |
 | ----------------- | ------: | ------: | ------: | --------------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |  362 ms |          8.13 s |        7.05 s |
-| Human transcripts | 254,070 | 459 MiB |  157 ms |          1.65 s |        744 ms |
-| Human proteome    |  20,652 |  13 MiB | 13.7 ms |         59.8 ms |        110 ms |
-| Swiss-Prot        | 575,748 | 275 MiB |  214 ms |          1.26 s |        472 ms |
+| Human genome      |     194 | 2.9 GiB |  362 ms |          8.09 s |        6.94 s |
+| Human transcripts | 254,070 | 459 MiB |  140 ms |          1.63 s |        724 ms |
+| Human proteome    |  20,652 |  13 MiB |  9.5 ms |         51.9 ms |       83.1 ms |
+| Swiss-Prot        | 575,748 | 275 MiB |  211 ms |          1.25 s |        472 ms |
 
-<details><summary>Peak memory</summary>
-
-| File              | Records |    Size |  z-fasta | samtools (part) | SeqKit (part) |
-| ----------------- | ------: | ------: | -------: | --------------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |  0.8 MiB |         3.2 MiB |       945 MiB |
-| Human transcripts | 254,070 | 459 MiB |  5.8 MiB |        60.6 MiB |      72.9 MiB |
-| Human proteome    |  20,652 |  13 MiB |  1.3 MiB |         5.5 MiB |      71.9 MiB |
-| Swiss-Prot        | 575,748 | 275 MiB | 10.6 MiB |        73.5 MiB |      72.1 MiB |
-
-</details>
-
-<details><summary>Time and memory as multiples of z-fasta's</summary>
-
-Time:
-
-| File              | Records |    Size | z-fasta | samtools (part) | SeqKit (part) |
-| ----------------- | ------: | ------: | ------: | --------------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |   1.00x |           22.5x |         19.5x |
-| Human transcripts | 254,070 | 459 MiB |   1.00x |           10.5x |         4.74x |
-| Human proteome    |  20,652 |  13 MiB |   1.00x |           4.36x |         8.01x |
-| Swiss-Prot        | 575,748 | 275 MiB |   1.00x |           5.89x |         2.20x |
+<details><summary>Memory, multiples of z-fasta's, speed, page faults, and spread</summary>
 
 Peak memory:
 
-| File              | Records |    Size | z-fasta | samtools (part) | SeqKit (part) |
-| ----------------- | ------: | ------: | ------: | --------------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |   1.00x |           3.94x |        1,181x |
-| Human transcripts | 254,070 | 459 MiB |   1.00x |           10.5x |         12.7x |
-| Human proteome    |  20,652 |  13 MiB |   1.00x |           4.20x |         55.2x |
-| Swiss-Prot        | 575,748 | 275 MiB |   1.00x |           6.92x |         6.80x |
+| File              | Records |    Size |  z-fasta | samtools (part) | SeqKit (part) |
+| ----------------- | ------: | ------: | -------: | --------------: | ------------: |
+| Human genome      |     194 | 2.9 GiB |  0.8 MiB |         3.1 MiB |       945 MiB |
+| Human transcripts | 254,070 | 459 MiB |  5.8 MiB |        60.5 MiB |      72.0 MiB |
+| Human proteome    |  20,652 |  13 MiB |  1.3 MiB |         5.4 MiB |      70.8 MiB |
+| Swiss-Prot        | 575,748 | 275 MiB | 10.6 MiB |        73.5 MiB |      71.6 MiB |
 
-</details>
-
-<details><summary>MiB of the file read per second</summary>
+Time as a multiple of z-fasta's:
 
 | File              | Records |    Size | z-fasta | samtools (part) | SeqKit (part) |
 | ----------------- | ------: | ------: | ------: | --------------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |   8,311 |             370 |           426 |
-| Human transcripts | 254,070 | 459 MiB |   2,921 |             278 |           617 |
-| Human proteome    |  20,652 |  13 MiB |     955 |             219 |           119 |
-| Swiss-Prot        | 575,748 | 275 MiB |   1,282 |             217 |           582 |
+| Human genome      |     194 | 2.9 GiB |   1.00x |           22.4x |         19.2x |
+| Human transcripts | 254,070 | 459 MiB |   1.00x |           11.6x |         5.16x |
+| Human proteome    |  20,652 |  13 MiB |   1.00x |           5.48x |         8.76x |
+| Swiss-Prot        | 575,748 | 275 MiB |   1.00x |           5.93x |         2.24x |
 
-</details>
-
-<details><summary>Page faults</summary>
+Peak memory as a multiple of z-fasta's:
 
 | File              | Records |    Size | z-fasta | samtools (part) | SeqKit (part) |
 | ----------------- | ------: | ------: | ------: | --------------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |     107 |             128 |       239,466 |
-| Human transcripts | 254,070 | 459 MiB |   2,011 |          14,856 |        16,395 |
-| Human proteome    |  20,652 |  13 MiB |     303 |             716 |        16,171 |
-| Swiss-Prot        | 575,748 | 275 MiB |   3,919 |          18,154 |        15,980 |
+| Human genome      |     194 | 2.9 GiB |   1.00x |           3.86x |        1,158x |
+| Human transcripts | 254,070 | 459 MiB |   1.00x |           10.5x |         12.5x |
+| Human proteome    |  20,652 |  13 MiB |   1.00x |           4.10x |         53.8x |
+| Swiss-Prot        | 575,748 | 275 MiB |   1.00x |           6.91x |         6.73x |
 
-</details>
-
-<details><summary>Spread between runs</summary>
-
-Half the distance between the quartiles of the time, as a share of the median:
+MiB of the file read per second:
 
 | File              | Records |    Size | z-fasta | samtools (part) | SeqKit (part) |
 | ----------------- | ------: | ------: | ------: | --------------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |    5.1% |            0.5% |          0.4% |
-| Human transcripts | 254,070 | 459 MiB |   15.7% |            0.4% |          4.1% |
-| Human proteome    |  20,652 |  13 MiB |    0.1% |            5.8% |          5.8% |
-| Swiss-Prot        | 575,748 | 275 MiB |   26.9% |            6.5% |         24.8% |
+| Human genome      |     194 | 2.9 GiB |   8,301 |             371 |           433 |
+| Human transcripts | 254,070 | 459 MiB |   3,272 |             282 |           634 |
+| Human proteome    |  20,652 |  13 MiB |   1,382 |             252 |           158 |
+| Swiss-Prot        | 575,748 | 275 MiB |   1,303 |             220 |           582 |
+
+Page faults:
+
+| File              | Records |    Size | z-fasta | samtools (part) | SeqKit (part) |
+| ----------------- | ------: | ------: | ------: | --------------: | ------------: |
+| Human genome      |     194 | 2.9 GiB |     106 |             128 |       239,419 |
+| Human transcripts | 254,070 | 459 MiB |   2,011 |          14,857 |        16,533 |
+| Human proteome    |  20,652 |  13 MiB |     304 |             715 |        16,201 |
+| Swiss-Prot        | 575,748 | 275 MiB |   3,919 |          18,154 |        16,130 |
+
+Spread between runs, half the distance between the quartiles of the time as a share of the median:
+
+| File              | Records |    Size | z-fasta | samtools (part) | SeqKit (part) |
+| ----------------- | ------: | ------: | ------: | --------------: | ------------: |
+| Human genome      |     194 | 2.9 GiB |    1.6% |            0.3% |          1.2% |
+| Human transcripts | 254,070 | 459 MiB |    0.9% |            0.5% |          0.5% |
+| Human proteome    |  20,652 |  13 MiB |    1.1% |            5.9% |          0.9% |
+| Swiss-Prot        | 575,748 | 275 MiB |    1.0% |            1.3% |          0.4% |
 
 </details>
 
@@ -163,10 +153,10 @@ Then the number of records, always in 100 MiB:
 
 | File              | Records |    Size | z-fasta |
 | ----------------- | ------: | ------: | ------: |
-| Human genome      |     194 | 2.9 GiB |  425 ms |
-| Human transcripts | 254,070 | 459 MiB |  234 ms |
-| Human proteome    |  20,652 |  13 MiB | 14.9 ms |
-| Swiss-Prot        | 575,748 | 275 MiB |  364 ms |
+| Human genome      |     194 | 2.9 GiB |  436 ms |
+| Human transcripts | 254,070 | 459 MiB |  226 ms |
+| Human proteome    |  20,652 |  13 MiB | 14.6 ms |
+| Swiss-Prot        | 575,748 | 275 MiB |  351 ms |
 
 `--fix` writes a repaired copy in the same pass. It repairs layout and never touches bases, so a defect that needs a decision is reported again:
 
@@ -188,34 +178,33 @@ Then the number of records, always in 100 MiB:
 | a record with no sequence             | `fasta.empty_record`           | reported again  |
 | text before the first header          | `fasta.content_before_header`  | no copy written |
 
-Rewrapping the uneven file, against SeqKit's `seq -w 60`:
+Rewrapping the uneven file, against SeqKit's `seq -w 60`, which checks nothing on the way:
 
 | File                          | Records |    Size | z-fasta | SeqKit (part) |
 | ----------------------------- | ------: | ------: | ------: | ------------: |
-| 100,000 records, uneven lines | 100,000 | 100 MiB |  180 ms |        170 ms |
+| 100,000 records, uneven lines | 100,000 | 100 MiB |  171 ms |        165 ms |
+
+Peak memory:
+
+| File                          | Records |    Size | z-fasta | SeqKit (part) |
+| ----------------------------- | ------: | ------: | ------: | ------------: |
+| 100,000 records, uneven lines | 100,000 | 100 MiB | 2.8 MiB |      71.6 MiB |
 
 ## Where z-fasta is not ahead
 
-- `fix, 100,000 records, uneven lines`: *SeqKit takes 0.94x z-fasta's time, 170 ms against 180 ms*
+- `fix, 100,000 records, uneven lines`: *SeqKit takes 0.97x z-fasta's time, 165 ms against 171 ms*
 
 ## Reproduce
 
 ```bash
-tools/install.sh all                 # the other tools
-bench/lib/corpus/make.sh all         # the real files, pinned by size and SHA-256
-bench/lib/shapes/make.sh all         # the generated files
 bench/validate/run.sh release        # check, time, and write this page
 ```
 
-<details><summary>How it was measured</summary>
+It needs the other tools and the files, which [the front page](../README.md#reproduce) says how to get. [How it is measured](../README.md#how-it-is-measured) is the same for every page. For this one:
 
-Every tool's output is checked before anything is timed, and a tool is timed only where it was right. Each case is one zebrac batch, so all its tools see the same machine load. Every run is held to one CPU and 4G of memory, after one read of the input, so files come from the page cache; standard output is discarded unless the job is to write a file. The runner starts each tool through zexec, a small static program that records the time and peak memory of the tool alone: measured from the runner itself, no process can look smaller than the runner, or faster than its start. The runner gives the hardware counters. The kernel's peak counter can lag by up to 0.5 MiB. A figure or table shows the median of a case's runs. A multiple over several files is the geometric mean.
-
-- `cpu`: *AMD Ryzen 9 3950X 16-Core Processor*
-- `load when batches started`: *6.70 to 10.12*
 - `runs per case`: *3*
-
-</details>
+- `spread of z-fasta between runs`: *1.1% in the middle case, 9% at most (valid, 1 GiB)*
+- `load when batches started`: *7.38 to 12.41*
 
 <details><summary>Commands</summary>
 
@@ -237,8 +226,8 @@ Every tool's output is checked before anything is timed, and a tool is timed onl
 
 | Tool     | Instructions (M) | Per cycle | Cache misses (k) | Branch misses (k) | Page faults |
 | -------- | ---------------: | --------: | ---------------: | ----------------: | ----------: |
-| z-fasta  |            676.1 |      2.49 |          1,455.7 |             699.1 |         711 |
-| samtools |          4,852.4 |      1.47 |          2,669.4 |           1,011.8 |       2,230 |
-| SeqKit   |          5,467.0 |      2.65 |          2,446.0 |           1,330.2 |      31,737 |
+| z-fasta  |            663.7 |      2.82 |          1,201.7 |             544.7 |         710 |
+| samtools |          4,852.4 |      1.53 |          2,171.8 |           1,003.9 |       2,229 |
+| SeqKit   |          5,588.4 |      2.96 |          1,729.8 |           1,278.4 |      31,891 |
 
 </details>

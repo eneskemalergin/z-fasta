@@ -13,8 +13,9 @@ tables bench.sh writes. Nothing here times or checks anything.
   starts FAMILY      for a family that varies n: per tool, the cost of a call
                      with one request, and of each request after it
   formats FAMILY     z-fasta on a .zfi and on a .fai, a row per file
-  refused            per tool, how many edge cases that must be refused it was
-                     given, refused, answered with exit 0, or crashed on
+  refused            per tool, how many edge cases with no right answer it was
+                     given, refused or still got right, answered with exit 0, or
+                     crashed on
   tsv [ALIGN]        the tab-separated lines on standard input, the first as
                      the head; ALIGN is l or r per column
   answered           the tools that answered such a case with exit 0, as a list
@@ -24,7 +25,9 @@ tables bench.sh writes. Nothing here times or checks anything.
                      any of these files
   wrong              the checked inputs a tool got wrong
   value FAMILY CASE LANE time|memory
-  range FAMILY LANE time|memory     smallest to largest over the cases
+  range FAMILY LANE time|memory [real]     smallest to largest over the cases,
+                     or over the real files
+  steady             how far z-fasta's runs of one case lie apart
   lead FAMILY [CASE] the fastest other tool that does the whole job, and its
                      multiple of z-fasta's time, over the real files or on CASE
 """
@@ -160,7 +163,8 @@ class Report:
                 if lane in low and lane in high:
                     first, last = float(low[lane]["wall_ns"]), float(high[lane]["wall_ns"])
                     each = max(0.0, last - first) / (max(points) - min(points))
-                    cell = [seconds(first), f"{each / 1e3:.2f} us"]
+                    # A tool that reads the whole FASTA pays no more for ten thousand regions than for one.
+                    cell = [seconds(first), f"{each / 1e3:.2f} us" if each >= 5 else "~0 us"]
                 out.setdefault(lane, []).extend(cell)
         table(head, "l" + "r" * (len(head) - 1), [[self.label(n), *out[n]] for n in out])
 
@@ -181,7 +185,7 @@ class Report:
             if mine:
                 out.append([self.label(lane), len(mine), mine.count("right"), mine.count("wrong"), mine.count("crash")])
         if out:
-            table(["Tool", "Given", "Refused", "Answered, exit 0", "Crashed"], "lrrrr", out)
+            table(["Tool", "Inputs to refuse", "Refused, or still right", "Wrong, exit 0", "Crashed"], "lrrrr", out)
 
     def tsv(self, align=None):
         head, *rows = (line.rstrip("\n").split("\t") for line in sys.stdin)
@@ -253,11 +257,18 @@ class Report:
         row = self.rows[family, case][lane]
         print(seconds(float(row["wall_ns"])) if metric == "time" else mib(float(row["rss_kib"])), end="")
 
-    def range(self, family, lane, metric):
+    def range(self, family, lane, metric, real=None):
         column, text = ("wall_ns", seconds) if metric == "time" else ("rss_kib", mib)
-        values = sorted(float(row[lane][column]) for _, row in self.family(family) if lane in row)
+        values = sorted(float(row[lane][column]) for _, row in self.family(family, real=bool(real)) if lane in row)
         low, high = text(values[0]), text(values[-1])
         print(low if low == high else f"{low} to {high}", end="")
+
+    def steady(self):
+        """Half the distance between the quartiles of the time, as a share of the median."""
+        spreads = sorted(((float(row[SUBJECT]["wall_q3_ns"]) - float(row[SUBJECT]["wall_q1_ns"])) / 2 / float(row[SUBJECT]["wall_ns"]), key)
+                         for key, row in self.rows.items() if SUBJECT in row and key in self.cases)
+        share, key = spreads[-1]
+        print(f"{spreads[len(spreads) // 2][0]:.1%} in the middle case, {share:.0%} at most ({key[0]}, {self.cases[key]['label']})", end="")
 
     def lead(self, family, case=None):
         rows = [(k, r) for k, r in self.family(family, real=case is None) if case in (None, k[1])]

@@ -88,13 +88,13 @@ def save(path, text):
         path.write_text(text)
 
 
-def write(out, stem, fasta, rows, whole=False, turn=bytes):
+def write(out, stem, fasta, rows, whole=False, turn=bytes, strand=""):
     answers = [turn(fasta.bases(*row)) for row in rows]
     names = [fasta.names[row[0]] for row in rows]
     regions = names if whole else [f"{name}:{start}-{end}" for name, (_, start, end) in zip(names, rows)]
     save(out / f"{stem}.regions", "".join(f"{region}\n" for region in regions))
     if not whole:
-        save(out / f"{stem}.bed", "".join(f"{name}\t{start - 1}\t{end}\n" for name, (_, start, end) in zip(names, rows)))
+        save(out / f"{stem}.bed", "".join(f"{name}\t{start - 1}\t{end}{strand}\n" for name, (_, start, end) in zip(names, rows)))
     text = 0
     for region, bases in zip(regions, answers):
         text = zlib.crc32(b">" + region.encode() + b"\n" + b"".join(bases[i : i + 60] + b"\n" for i in range(0, len(bases), 60)), text)
@@ -156,7 +156,7 @@ def main(path, out):
     start = (fasta.lengths[longest] - span) // 2 + 1
     turns = {"plain": bytes, "complement": lambda b: b.translate(COMPLEMENT), "reverse": lambda b: b[::-1], "rc": lambda b: b.translate(COMPLEMENT)[::-1]}
     for stem, turn in turns.items():
-        write(out, stem, fasta, [(longest, start, start + span - 1)], turn=turn)
+        write(out, stem, fasta, [(longest, start, start + span - 1)], turn=turn, strand="\t.\t0\t-" if stem == "rc" else "")
     for wanted in SPANS:
         if wanted <= fasta.lengths[longest]:
             write(out, f"span-{wanted}", fasta, [(longest, start, start + wanted - 1)])

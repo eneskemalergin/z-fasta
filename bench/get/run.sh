@@ -5,15 +5,16 @@ source "$(dirname -- "$0")/../lib/bench.sh"
 job "extracting sequence by name and position"
 
 lane z-fasta subject
+label z-fasta "z-fasta .zfi"
 lane z-fasta-fai subject "z-fasta with only a \`.fai\` beside the FASTA"
 lane z-fasta-package subject "a small program around \`IndexedReader\` of the Zig package (bench/get/library.zig)"
-lane noodles complete "noodles-fasta's indexed reader; reads the whole \`.fai\` first"
-lane rust-bio complete "rust-bio's indexed reader; reads the whole \`.fai\` first"
+lane noodles complete "noodles-fasta's indexed reader; reads the whole \`.fai\` first, and returns a region whole"
+lane rust-bio complete "rust-bio's indexed reader; reads the whole \`.fai\` first, and returns a region whole"
 lane samtools complete "reads the whole \`.fai\` first"
 lane bedtools complete "takes BED rows only"
 lane seqkit complete
-lane pyfaidx complete
-lane fastahack partial "one region per call, and prints the bases without a header"
+lane pyfaidx complete "a Python package; every call starts Python and loads it"
+lane fastahack partial "prints the bases without a header; takes a list of regions only from standard input, which is not timed here"
 lane seqtk partial "no index: reads the whole FASTA, and writes records in file order"
 
 family lookup "one region of 50 bases"
@@ -90,7 +91,10 @@ command z-fasta-fai "{bin} get {in} {region} --rc"
 command noodles "{bin} get {in} {region} --rc"
 command rust-bio "{bin} get {in} {region} --rc"
 command samtools "{bin} faidx -i {in} {region}"
+command bedtools "{bin} getfasta -s -fi {in} -bed {bed}"
+command seqkit "{bin} faidx {in} {backward}"
 command pyfaidx "{bin} --complement --reverse {in} {region}"
+command seqtk "{bin} subseq -s {in} {bed}"
 input human-genome
 
 family turn "1,000,000 bases as they are, complemented, reversed, or both"
@@ -132,7 +136,9 @@ case_params() { # family source value
         *)
             region="$(head -1 "$stem.regions" 2>/dev/null)" || region=missing
             case "$1:$3" in turn:rc) flag=--rc ;; turn:complement | turn:reverse) flag="--$3-only" ;; esac
-            printf 'region=%s;dotted=%s..%s;bed=%s.bed;regions=%s.regions;flag=%s\n' "$region" "${region%-*}" "${region##*-}" "$stem" "$stem" "$flag"
+            # SeqKit reads a region that ends before it starts as its reverse complement.
+            printf 'region=%s;dotted=%s..%s;backward=%s:%s-%s;bed=%s.bed;regions=%s.regions;flag=%s\n' "$region" "${region%-*}" "${region##*-}" \
+                "${region%:*}" "${region##*-}" "$(sed 's/.*:\([0-9]*\)-[0-9]*$/\1/' <<<"$region")" "$stem" "$stem" "$flag"
             ;;
     esac
 }
@@ -307,7 +313,7 @@ figure vary length "One region, by its length" "length/bases/bases in the region
 figure files record "The longest record of each file, whole" "record"
 figure edges edges "What each tool does with awkward requests" "-"
 
-yes_no() { [[ -v "CMD[$2|$1]" ]] && echo yes || echo -; } # lane family
+yes_no() { if [[ -v "CMD[$2|$1]" ]]; then echo yes; elif [[ "$1:$2" == fastahack:requests ]]; then echo untimed; else echo -; fi; } # lane family
 tools_table() {
     local name
     {
@@ -326,11 +332,12 @@ An index is built once and then used for every lookup, so what a lookup costs is
 
 ## Findings
 
-- **One region:** z-fasta takes $(rep range lookup z-fasta time) on every file here, from 100 records to 1,000,000. The fastest other tool is $(rep lead lookup human-genome) its time on the human genome, with 194 records, and $(rep lead lookup records-1m) with 1,000,000.
-- **Many regions:** 10,000 regions of the human transcripts take $(rep value requests human-transcripts:n=10000 z-fasta time) in one call; the fastest other tool is $(rep lead requests human-transcripts:n=10000).
+- **One region:** with a \`.zfi\`, z-fasta takes $(rep range lookup z-fasta time) on every file here, from 100 records to 1,000,000. The fastest other tool is $(rep lead lookup human-genome) its time on the human genome, with 194 records, and $(rep lead lookup records-1m) in the generated file with 1,000,000.
+- **With a \`.fai\`:** z-fasta reads it only as far as the name it needs, so its time depends on the file: $(rep range lookup z-fasta-fai time).
+- **Many regions:** 10,000 regions of the human transcripts take $(rep value requests human-transcripts:n=10000 z-fasta time) in one call; the fastest other tool is $(rep lead requests human-transcripts:n=10000). After the start, a region costs the same with either index.
 - **A whole chromosome:** chromosome 1, 249 million bases, takes $(rep value record human-genome z-fasta time) and $(rep value record human-genome z-fasta memory) of memory. samtools takes $(rep value record human-genome samtools time) and $(rep value record human-genome samtools memory).
-- **Memory:** $(rep range lookup z-fasta memory) for one region, on every file.
-- **Bad requests:** z-fasta refuses every request it cannot answer. Several tools print something and exit 0; the [table below](#right-answers) counts them.
+- **Memory:** $(rep range lookup z-fasta memory) for one region, on every file and with either index.
+- **Bad requests:** z-fasta refuses every request it cannot answer. Several tools print something and exit 0; the [matrix below](#right-answers) shows which.
 
 $(picture isocost "Time and peak memory of each tool relative to z-fasta, for one region and for many")
 ## Compared tools
@@ -345,7 +352,7 @@ MD
 ## One region
 
 $(picture lookup "Time and peak memory of one lookup as the number of records grows from 100 to 1,000,000")
-The files behind this figure hold the same 100 MiB, cut into more and more records. A line that climbs belongs to a tool that reads the index from start to end before it answers. On real files:
+The files behind this figure hold the same 100 MiB, cut into more and more records. A line climbs when a tool has to read a \`.fai\` before it answers. The other indexed tools read all of it; z-fasta reads it up to the name it needs, so its own \`.fai\` line climbs later and lower. Only the \`.zfi\` line stays level. On real files:
 
 $(picture files "Time and memory of one region from each real file")
 $(rep times lookup)
@@ -398,27 +405,21 @@ $(rep times rc)
 
 $(more rc)
 
-What turning costs z-fasta, on the same bases:
+What turning costs z-fasta, on the same bases: as they are, with \`--complement-only\`, with \`--reverse-only\`, and with both, \`--rc\`:
 
 $(rep times turn)
 
 ## With a \`.fai\` instead
 
-z-fasta reads a \`.fai\` too, only as far as the names it was asked for. The bigger the index, the more a \`.zfi\` saves:
+The same region through each index. The bigger the index, the more a \`.zfi\` saves:
 
 $(rep formats lookup)
 
 ## Uneven lines
 
-A file whose lines differ in width has no \`.fai\` at all. A \`.zfi\` keeps the place of each line, so \`get\` works on it as on any other. The same 100,000 records, once in even lines and once in uneven ones:
+A file whose lines differ in width has no \`.fai\` at all. A \`.zfi\` keeps the place of each line, so \`get\` works on it as on any other. 100,000 records in 100 MiB, once in even lines and once in uneven ones, as one region and as 1,000:
 
 $(rep times uneven)
-
-$(details "Peak memory")
-
-$(rep memory uneven)
-
-$(details_end)
 
 ## From Zig
 

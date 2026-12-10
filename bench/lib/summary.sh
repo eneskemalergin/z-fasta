@@ -63,6 +63,7 @@ edges_tsv() {
                 *) verdict=right ;;
             esac
             [[ "$expected" != policy || "$verdict" == crash ]] || verdict=policy
+            [[ "$verdict:$cell" != policy:accept ]] || cell=accepted
             # The matrix shows that a request was refused; the code is z-fasta's own.
             printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$row" "${label//\`/}" "$expected" "${TOOL_LABEL[$name]}" "$(sed 's/^reject.*/refused/; s/^accept$\|^right anyway$/right/; s/^wrong: exit 0$/exit 0/; s/^wrong: \([0-9]* \)row/\1wrong row/' <<<"${cell:--}")" "$verdict"
         done
@@ -88,7 +89,7 @@ readme_head() { # title subtitle
 - \`z-fasta\`: *$(measured 1)*
 - \`build\`: *$(measured 3)*
 - \`machine\`: *$(cpu_model | sed 's/^AMD //; s/^Intel(R) Core(TM) //; s/ [0-9]*-Core Processor$//'), Linux; one CPU per run, files in the page cache*
-- \`runner\`: *$(measured 2) with zexec*
+- \`runner\`: *$(measured 2), starting each tool through zexec ([why](../README.md#how-it-is-measured))*
 - \`files\`: *real, whole:*
 MD
     for src in $(cases | awk -F'\t' '$7 == "real" && !seen[$6]++ { print $6 }'); do
@@ -96,34 +97,28 @@ MD
         printf -- '  - `%s`: *%s, %s records, %s*\n' "${DESCRIBE[$src]}" "$(jq -r --arg id "$src" '.sources[] | select(.id == $id) | .release' "$BENCH/lib/corpus/real-data.json")" "$(commas "$records")" "$(bytes_text "$bytes")"
     done
     if cases | cut -f7 | grep -qx synthetic; then
-        printf -- '- `sweeps`: *generated from real sequence; each moves one thing, the size of the file or the number of records in it*\n'
+        printf -- '- `sweeps`: *generated from real sequence; each moves one thing, the size of the file or the number of records in it, with lengths spread and names formed as in Swiss-Prot*\n'
     fi
     [[ " ${LANE_CLASS[*]} " != *" partial "* ]] || printf -- '- `(part)`: *the tool does only part of the job; its notes say which*\n'
     printf '\n'
 }
-# The other numbers of a family, each table closed until it is wanted. A job
-# that reads the whole file also has its speed.
+# The other numbers of a family, closed until they are wanted. A job that reads
+# the whole file also has its speed.
 more() { # family [scan]
-    details "Peak memory"
-    rep memory "$1"
-    details_end
-    details "Time and memory as multiples of z-fasta's"
-    printf 'Time:\n\n'
-    rep ratios "$1" time
-    printf '\nPeak memory:\n\n'
-    rep ratios "$1" memory
-    details_end
-    if [[ "${2:-}" == scan ]]; then
-        details "MiB of the file read per second"
-        rep rate "$1"
-        details_end
-    fi
-    details "Page faults"
-    rep faults "$1"
-    details_end
-    details "Spread between runs"
-    printf 'Half the distance between the quartiles of the time, as a share of the median:\n\n'
-    rep spread "$1"
+    local table
+    details "Memory, multiples of z-fasta's,$([[ "${2:-}" != scan ]] || echo ' speed,') page faults, and spread"
+    for table in memory "ratios time" "ratios memory" ${2:+rate} faults spread; do
+        case "$table" in
+            memory) printf 'Peak memory:\n\n' ;;
+            "ratios time") printf "Time as a multiple of z-fasta's:\\n\\n" ;;
+            "ratios memory") printf "Peak memory as a multiple of z-fasta's:\\n\\n" ;;
+            rate) printf 'MiB of the file read per second:\n\n' ;;
+            faults) printf 'Page faults:\n\n' ;;
+            spread) printf 'Spread between runs, half the distance between the quartiles of the time as a share of the median:\n\n' ;;
+        esac
+        rep "${table%% *}" "$1" $([[ "$table" != *" "* ]] || echo "${table#* }")
+        printf '\n'
+    done
     details_end
 }
 # How the answers were checked, the edge matrix, and any wrong answer.
@@ -131,7 +126,7 @@ readme_right() { # how
     local total bad
     printf '## Right answers\n\n%s\n\n' "$1"
     read -r total bad < <(awk -F'\t' '$1 ~ /^z-fasta/ { n++; if ($3 != "pass") b++ } END { print n + 0, b + 0 }' "$REPORT_DIR/checks.tsv")
-    if ((bad)); then printf 'z-fasta was wrong on %d of its %d checks. ' "$bad" "$total"; else printf 'z-fasta was right on all %d of its checks. ' "$total"; fi
+    if ((bad)); then printf 'z-fasta was wrong on %d of the %d jobs timed here. ' "$bad" "$total"; else printf 'z-fasta was right on all %d jobs timed here. ' "$total"; fi
     if [[ -n "$(rep wrong)" ]]; then
         printf 'These answers were wrong, and are not timed:\n\n'
         rep wrong
@@ -140,21 +135,18 @@ readme_right() { # how
         printf 'So was every other tool on every file it was timed on.\n\n'
     fi
     picture edges "What each tool does on small awkward inputs"
-    rep refused
-    printf '\n'
+    if [[ -n "$(rep refused)" ]]; then
+        printf 'The second block of the matrix, counted. Those inputs have no right answer, so a tool has to refuse; a tool that reads around the damage and is still right counts as well:\n\n'
+        rep refused
+        printf '\n'
+    fi
 }
 readme_repro() {
     local name fam params out
-    printf '## Reproduce\n\n```bash\ntools/install.sh all                 # the other tools\nbench/lib/corpus/make.sh all         # the real files, pinned by size and SHA-256\nbench/lib/shapes/make.sh all         # the generated files\n%-36s # check, time, and write this page\n```\n\n' "bench/$FEATURE/run.sh release"
-    details "How it was measured"
-    cat <<MD
-Every tool's output is checked before anything is timed, and a tool is timed only where it was right. Each case is one zebrac batch, so all its tools see the same machine load. Every run is held to one CPU and $BENCH_MEM of memory, after one read of the input, so files come from the page cache; standard output is discarded unless the job is to write a file. The runner starts each tool through zexec, a small static program that records the time and peak memory of the tool alone: measured from the runner itself, no process can look smaller than the runner, or faster than its start. The runner gives the hardware counters. The kernel's peak counter can lag by up to 0.5 MiB. A figure or table shows the median of a case's runs. A multiple over several files is the geometric mean.
-
-MD
-    printf -- '- `cpu`: *%s*\n- `load when batches started`: *%s*\n- `runs per case`: *%s*\n' "$(cpu_model)" \
-        "$(awk -F'\t' 'NR > 1 { print $12 }' "$REPORT_DIR/summary.tsv" | sort -n | sed -n '1p;$p' | paste -sd- | sed 's/-/ to /')" \
-        "$(awk -F'\t' 'NR > 1 { print $11 }' "$REPORT_DIR/summary.tsv" | sort -nu | paste -sd, | sed 's/,/, /g')"
-    details_end
+    printf '## Reproduce\n\n```bash\n%-36s # check, time, and write this page\n```\n\nIt needs the other tools and the files, which [the front page](../README.md#reproduce) says how to get. [How it is measured](../README.md#how-it-is-measured) is the same for every page. For this one:\n\n' "bench/$FEATURE/run.sh release"
+    printf -- '- `runs per case`: *%s*\n- `spread of z-fasta between runs`: *%s*\n- `load when batches started`: *%s*\n\n' \
+        "$(awk -F'\t' 'NR > 1 { print $11 }' "$REPORT_DIR/summary.tsv" | sort -nu | paste -sd, | sed 's/,/, /g')" "$(rep steady)" \
+        "$(awk -F'\t' 'NR > 1 { print $12 }' "$REPORT_DIR/summary.tsv" | sort -n | sed -n '1p;$p' | paste -sd- | sed 's/-/ to /')"
     details "Commands"
     printf '`FASTA` has a `.fai` beside it, `FASTA.zfi` stands for the same file with only a `.zfi` beside it.\n\n'
     for fam in "${FAMILIES[@]}"; do
@@ -247,17 +239,19 @@ HTML
 }
 part_figure() {
     main_picture bench/summary/jobs "Ten jobs, with every tool that does them placed at its multiple of z-fasta's time and peak memory" bench/README.md
-    echo '<p align="center"><sub>Ten jobs on real files. Each mark is another tool, at its multiple of z-fasta'"'"'s time and peak memory. <a href="bench/README.md">The benchmarks</a> have the numbers, the method, and every tool.</sub></p>'
+    echo '<p align="center"><sub>Ten jobs on real files. Each mark is another tool, at its multiple of z-fasta'"'"'s time and peak memory, the median of several runs. <a href="bench/README.md">The benchmarks</a> have the numbers, the method, and every tool.</sub></p>'
 }
+# The runs behind a number, over every page: "3", or "3 to 5".
+runs_text() { awk -F'\t' 'FNR > 1 { print $11 }' "$BENCH"/{get,index,stats,validate}/results/report/summary.tsv | sort -nu | sed -n '1p;$p' | uniq | paste -sd- | sed 's/-/ to /'; }
 of() { REPORT_DIR="$BENCH/$1/results/report" rep "${@:2}"; } # feature report-command...
 part_performance() {
     cat <<MD
 
-One run on one CPU of a $(cpu_model | sed 's/^AMD //; s/ [0-9]*-Core Processor$//'), z-fasta $(REPORT_DIR="$BENCH/get/results/report" measured 1), with the file already in the page cache. Lower is better. Every answer was checked before it was timed. *(part)* marks a tool that does only part of the job.
+Medians of $(runs_text) runs on one CPU of a $(cpu_model | sed 's/^AMD //; s/ [0-9]*-Core Processor$//'), z-fasta $(REPORT_DIR="$BENCH/get/results/report" measured 1), with the file already in the page cache. Lower is better. Every answer was checked before it was timed. *(part)* marks a tool that does only part of the job.
 
 ### Index
 
-Writing a \`.fai\`; a \`.zfi\` takes about as long:
+Writing a \`.fai\` as the other tools do, and z-fasta's own \`.zfi\`:
 
 $(of index times fai z-fasta z-fasta-zfi noodles samtools seqkit)
 
@@ -269,9 +263,9 @@ One region of 50 bases, through each tool's index:
 
 $(of get times lookup z-fasta z-fasta-fai noodles rust-bio samtools)
 
-The gap grows with the number of records in the file, because the other tools read their whole index before they answer:
+The gap grows with the number of records in the file. The other indexed tools read the whole \`.fai\` before they answer, z-fasta reads it up to the name it needs, and in a \`.zfi\` it goes straight there:
 
-$(main_picture bench/get/results/figures/lookup "Time and peak memory of getting one region from a FASTA, for ten tools, as the number of records in the file grows from 100 to 1,000,000. Every other indexed tool climbs; z-fasta stays level." bench/get/README.md)
+$(main_picture bench/get/results/figures/lookup "Time and peak memory of getting one region from a FASTA, for ten tools, as the number of records in the file grows from 100 to 1,000,000. Every tool that reads a .fai climbs, z-fasta too, though it stays lowest; with a .zfi z-fasta stays level." bench/get/README.md)
 
 [Everything about get](bench/get/README.md)
 
@@ -293,7 +287,7 @@ $(of validate times valid)
 
 ### Speed and memory together
 
-$(main_picture bench/summary/headline "Bars of time, with peak memory beside them, for three jobs: indexing a human genome, getting one region from the human transcripts, and full statistics of a human genome. z-fasta is the shortest bar in each." bench/README.md)
+$(main_picture bench/summary/headline "Bars of time, with peak memory beside them, for three jobs: indexing a human genome, getting one region from the human transcripts, and full statistics of a human genome. z-fasta has the shortest bars in each, with either index format." bench/README.md)
 
 [All the benchmarks](bench/README.md) have the method, every tool on one plane of time and memory, what each does with broken input, and where z-fasta is not ahead.
 
@@ -305,7 +299,7 @@ part_jobs() {
 
 $(sum_table jobs)
 
-$(main_picture bench/get/results/figures/lookup "Time and peak memory of getting one region from a FASTA, for ten tools, as the number of records in the file grows from 100 to 1,000,000. Every other indexed tool climbs; z-fasta stays level." "$at/bench/get/README.md" "$at/" "?raw=1")
+$(main_picture bench/get/results/figures/lookup "Time and peak memory of getting one region from a FASTA, for ten tools, as the number of records in the file grows from 100 to 1,000,000. Every tool that reads a .fai climbs, z-fasta too, though it stays lowest; with a .zfi z-fasta stays level." "$at/bench/get/README.md" "$at/" "?raw=1")
 <p align="center"><sub><b>Figure 1.</b> One region from 100 MiB of sequence, cut into more and more records. The other indexed tools read their whole index before they answer, so they climb. With a <code>.fai</code>, z-fasta reads it only up to the name it needs; with a <code>.zfi</code> it goes straight there.</sub></p>
 
 MD
@@ -318,7 +312,7 @@ sizes() {
         printf 'Tool\tVersion\tBytes\n'
         for name in z-fasta noodles rust-bio samtools seqtk bedtools fastahack seqkit; do
             strip -o "$file" -- "$(readlink -f -- "${TOOL_PATH[$name]}")"
-            printf '%s\t%s\t%s\n' "${TOOL_LABEL[$name]}" "$(version_of "$name")" "$(commas "$(stat -c%s -- "$file")")"
+            printf '%s\t%s\t%s\n' "$([[ "$name" == z-fasta ]] && echo z-fasta || echo "${TOOL_LABEL[$name]}")" "$(version_of "$name")" "$(commas "$(stat -c%s -- "$file")")"
         done
         rm -f -- "$file"
     } | of get tsv lrr
@@ -330,14 +324,14 @@ summary_readme() {
 
 # Benchmarks
 
-z-fasta has four commands, and each has its own page here: what it was compared with, which answers were right, and what it cost on real files. This page puts the four side by side. All of it is generated from the measurements by \`bench/FEATURE/run.sh\`.
+z-fasta has four commands, and each has its own page here: what it was compared with, which answers were right, and what it cost on real files. This page puts the four side by side. All of it is generated from the measurements, by the \`run.sh\` of each command.
 
-| Page | Question |
-| --- | --- |
-| [get](get/README.md) | How long until the bases I asked for are here? |
-| [index](index/README.md) | What does it cost to make a file ready for that? |
-| [stats](stats/README.md) | What is in this file? |
-| [validate](validate/README.md) | Is this file sound, and if not, where? |
+| Page                           | Question                                         |
+| ------------------------------ | ------------------------------------------------ |
+| [get](get/README.md)           | How long until the bases I asked for are here?   |
+| [index](index/README.md)       | What does it cost to make a file ready for that? |
+| [stats](stats/README.md)       | What is in this file?                            |
+| [validate](validate/README.md) | Is this file sound, and if not, where?           |
 
 ## Three jobs
 
@@ -350,8 +344,9 @@ $(picture headline "Time as bars and peak memory as numbers for three jobs, for 
 $(picture jobs "Every job against every other tool, as multiples of z-fasta's time and peak memory" summary)
 $(sum_table jobs)
 
-- The other tool is the fastest one that does the whole job; *(part)* marks a job no other tool does whole.
-- Times and memory are of one run on one CPU, with the file already in the page cache. The other tool's are multiples of z-fasta's.
+- The other tool is the fastest one that does the whole job; _(part)_ marks a job no other tool does whole.
+- Times and memory are medians of $(runs_text) runs on one CPU, with the file already in the page cache. The other tool's are multiples of z-fasta's.
+- z-fasta writes a \`.fai\` in the index jobs, since that is what the others write, and reads its own \`.zfi\` in the rest.
 
 ## Time and memory together
 
@@ -377,10 +372,14 @@ $(sum_table behind)
 ## How it is measured
 
 - **Right first.** Every tool's output is compared with an answer worked out separately from the FASTA. A tool is timed only on the files it got right, and a run in which z-fasta is wrong anywhere fails.
-- **One batch per case.** All tools of a case run in one [zebrac](https://github.com/eneskemalergin/zebrac) batch, so they see the same machine load. Read the multiples; the times belong to one machine.
-- **One CPU each**, a memory cap, and the input read once beforehand.
-- **The tool alone.** Time and peak memory come from a small static launcher, not from the runner. The runner's own footprint of about 3.5 MiB would hide anything smaller.
-- **Whole jobs and parts.** A tool that does part of a job is marked, and never ranked with those that do all of it.
+- **Exact text from z-fasta.** The other tools may write other headers or line widths, as long as the bases are right. z-fasta has to print what samtools prints, byte for byte.
+- **One batch per case.** All tools of a case run in one [zebrac](https://github.com/eneskemalergin/zebrac) batch, in changing order, so they see the same machine load. Read the multiples; the times belong to one machine.
+- **One CPU each** and $BENCH_MEM of memory, after one read of the input, so files come from the page cache. Standard output is discarded unless the job is to write a file, so a long sequence costs its making, not its delivery.
+- **The tool alone.** zebrac starts each tool through zexec, a small static program that notes the time and peak memory of the tool. Measured from the runner, no process could look smaller than the runner, about 3.5 MiB, or faster than its start. The hardware counters are zebrac's. The kernel's peak can lag by up to 0.5 MiB.
+- **Medians.** A number is the median of a case's runs. A multiple over several files is their geometric mean. A bar in the figures of time against memory is the 95% confidence interval of a median over cases: it says how much a tool varies from job to job, not from run to run.
+- **As documented.** Each tool is called the way its own documentation shows for the job, with the options the job needs and its defaults for the rest. The one exception is SeqKit's \`stats\` and \`seq\`, which are told to use one thread, since every tool has one CPU. What makes a tool slow or large is left as it is, and nothing here works around it.
+- **Whole jobs and parts.** A tool that does part of a job is marked. It is named as the fastest only where no other tool does the whole job.
+- **Builds.** z-fasta is the released kind, for any CPU with AVX2. samtools, seqtk, fastahack, and the programs around noodles and rust-bio are compiled for this machine; SeqKit is its project's own release.
 
 ## What is checked
 
@@ -391,7 +390,8 @@ $(cat "$BENCH/lib/coverage.md")
 - They are measurements of these commands on these files, not a claim about a library or a project. A benchmark can expose a bottleneck, or hide one nobody has found yet.
 - Four real files, all human or Swiss-Prot. A plant genome or a metagenome may behave differently.
 - Uncompressed FASTA only, which is what z-fasta reads. samtools, noodles, and pyfaidx also read BGZF.
-- noodles and rust-bio are libraries; their times are those of a small program around them, in [\`tools/wrappers\`](../tools/wrappers). It parses arguments and prints, and for \`stats\` it also counts, since neither library has such a report. rust-bio has no indexer, so it is not on the \`index\` page.
+- noodles and rust-bio are libraries; their times are those of a small program around them, in [\`tools/wrappers\`](../tools/wrappers). It makes the calls the library's documentation shows, parses arguments, and prints. For \`stats\` it also counts, since neither library has such a report. A program that uses a library's lower-level calls may be faster or need less memory. rust-bio has no indexer, so it is not on the \`index\` page.
+- pyfaidx is a Python package. Every call starts Python and loads it, which is most of the time of a short lookup; a script that keeps it open pays that once.
 - One CPU. A tool with threads may do better with them; none of the jobs here offers any for FASTA except SeqKit's.
 
 ## Size of the programs

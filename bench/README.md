@@ -2,14 +2,14 @@
 
 # Benchmarks
 
-z-fasta has four commands, and each has its own page here: what it was compared with, which answers were right, and what it cost on real files. This page puts the four side by side. All of it is generated from the measurements by `bench/FEATURE/run.sh`.
+z-fasta has four commands, and each has its own page here: what it was compared with, which answers were right, and what it cost on real files. This page puts the four side by side. All of it is generated from the measurements, by the `run.sh` of each command.
 
-| Page | Question |
-| --- | --- |
-| [get](get/README.md) | How long until the bases I asked for are here? |
-| [index](index/README.md) | What does it cost to make a file ready for that? |
-| [stats](stats/README.md) | What is in this file? |
-| [validate](validate/README.md) | Is this file sound, and if not, where? |
+| Page                           | Question                                         |
+| ------------------------------ | ------------------------------------------------ |
+| [get](get/README.md)           | How long until the bases I asked for are here?   |
+| [index](index/README.md)       | What does it cost to make a file ready for that? |
+| [stats](stats/README.md)       | What is in this file?                            |
+| [validate](validate/README.md) | Is this file sound, and if not, where?           |
 
 ## Three jobs
 
@@ -31,19 +31,20 @@ The one to read first: absolute time and memory, on linear scales, for the tools
 
 | Job                           | z-fasta time | z-fasta memory | Fastest other tool | Its time | Its memory |
 | ----------------------------- | -----------: | -------------: | ------------------ | -------: | ---------: |
-| Index a genome                |       298 ms |        0.9 MiB | SeqKit             |    3.52x |      22.4x |
-| Index transcripts             |       126 ms |        0.9 MiB | noodles            |    2.74x |      54.3x |
-| One region of a genome        |       0.4 ms |        0.6 MiB | noodles            |    2.20x |      3.52x |
-| One region of transcripts     |       0.5 ms |        0.6 MiB | noodles            |     259x |      76.5x |
-| 10,000 regions of transcripts |      22.9 ms |        2.3 MiB | rust-bio           |    16.7x |      41.6x |
-| 1,000 proteins by name        |       3.6 ms |        0.9 MiB | samtools           |    99.9x |      85.1x |
-| A whole chromosome            |      22.7 ms |        0.9 MiB | rust-bio           |    11.0x |       277x |
-| Statistics of a genome        |       500 ms |        0.9 MiB | rust-bio           |    17.1x |       277x |
-| Statistics of proteins        |       178 ms |        2.8 MiB | noodles            |    4.89x |      30.6x |
-| Validate a genome             |       362 ms |        0.8 MiB | SeqKit (part)      |    19.5x |     1,181x |
+| Index a genome (.fai)         |       302 ms |        0.8 MiB | SeqKit             |    3.45x |      23.0x |
+| Index transcripts (.fai)      |       127 ms |        0.8 MiB | noodles            |    2.60x |      56.7x |
+| One region of a genome        |       0.5 ms |        0.6 MiB | noodles            |    2.43x |      3.76x |
+| One region of transcripts     |       0.4 ms |        0.6 MiB | noodles            |     188x |      81.2x |
+| 10,000 regions of transcripts |      24.8 ms |        2.3 MiB | rust-bio           |    14.3x |      41.1x |
+| 1,000 proteins by name        |       3.6 ms |        0.8 MiB | samtools           |     114x |      88.7x |
+| A whole chromosome            |      25.8 ms |        0.8 MiB | samtools           |    10.3x |       290x |
+| Statistics of a genome        |       451 ms |        0.8 MiB | rust-bio           |    13.2x |       289x |
+| Statistics of proteins        |       174 ms |        3.1 MiB | rust-bio           |    4.88x |      14.7x |
+| Validate a genome             |       362 ms |        0.8 MiB | SeqKit (part)      |    19.2x |     1,158x |
 
-- The other tool is the fastest one that does the whole job; *(part)* marks a job no other tool does whole.
-- Times and memory are of one run on one CPU, with the file already in the page cache. The other tool's are multiples of z-fasta's.
+- The other tool is the fastest one that does the whole job; _(part)_ marks a job no other tool does whole.
+- Times and memory are medians of 3 to 5 runs on one CPU, with the file already in the page cache. The other tool's are multiples of z-fasta's.
+- z-fasta writes a `.fai` in the index jobs, since that is what the others write, and reads its own `.zfi` in the rest.
 
 ## Time and memory together
 
@@ -63,10 +64,10 @@ The one to read first: absolute time and memory, on linear scales, for the tools
 
 | Tool     |  Index | One lookup | Then 1 |    100 | 10,000 lookups |
 | -------- | -----: | ---------: | -----: | -----: | -------------: |
-| z-fasta  | 292 ms |     0.4 ms | 292 ms | 336 ms |         4.67 s |
-| noodles  | 1.16 s |     1.0 ms | 1.16 s | 1.25 s |         10.8 s |
-| samtools | 8.09 s |     1.5 ms | 8.09 s | 8.24 s |         23.3 s |
-| seqtk    |   none |     2.30 s | 2.30 s |  230 s |          6.4 h |
+| z-fasta  | 296 ms |     0.5 ms | 296 ms | 349 ms |         5.62 s |
+| noodles  | 1.14 s |     1.3 ms | 1.14 s | 1.27 s |         14.1 s |
+| samtools | 8.08 s |     1.6 ms | 8.08 s | 8.24 s |         24.4 s |
+| seqtk    |   none |     1.75 s | 1.75 s |  175 s |          4.8 h |
 
 An index is worth making from the first lookup when making it takes less time than one scan of the file.
 
@@ -78,17 +79,17 @@ An index is worth making from the first lookup when making it takes less time th
   <img src="summary/refused-light.png" alt="The share of broken or impossible inputs each tool refused, answered with exit status 0, or crashed on" width="100%">
 </picture>
 
-| Tool      | Given | Refused, or still right | Wrong, exit 0 | Crashed |
-| --------- | ----: | ----------------------: | ------------: | ------: |
-| z-fasta   |    36 |                      36 |             0 |       0 |
-| rust-bio  |    10 |                       9 |             1 |       0 |
-| samtools  |    15 |                      13 |             2 |       0 |
-| noodles   |    18 |                      14 |             4 |       0 |
-| pyfaidx   |    15 |                      11 |             4 |       0 |
-| SeqKit    |    18 |                      10 |             8 |       0 |
-| bedtools  |     7 |                       3 |             4 |       0 |
-| seqtk     |    10 |                       4 |             6 |       0 |
-| fastahack |    14 |                       5 |             7 |       2 |
+| Tool      | Inputs to refuse | Refused, or still right | Wrong, exit 0 | Crashed |
+| --------- | ---------------: | ----------------------: | ------------: | ------: |
+| z-fasta   |               18 |                      18 |             0 |       0 |
+| rust-bio  |               10 |                       9 |             1 |       0 |
+| samtools  |               15 |                      13 |             2 |       0 |
+| noodles   |               18 |                      14 |             4 |       0 |
+| pyfaidx   |               15 |                      11 |             4 |       0 |
+| SeqKit    |               18 |                      10 |             8 |       0 |
+| bedtools  |                7 |                       3 |             4 |       0 |
+| seqtk     |               10 |                       4 |             6 |       0 |
+| fastahack |               14 |                       5 |             7 |       2 |
 
 Each feature's page has the matrix behind these counts, one row per input.
 
@@ -96,13 +97,22 @@ Each feature's page has the matrix behind these counts, one row per input.
 
 On none of the real files, in none of the jobs timed, is another tool faster by more than 3%, or smaller by more than 0.5 MiB.
 
+On the generated files:
+
+- `stats: full, 1,000,000 records`: *seqtk peaks at 2.9 MiB against 4.8 MiB*
+- `validate: fix, 100,000 records, uneven lines`: *SeqKit takes 0.97x z-fasta's time, 165 ms against 171 ms*
+
 ## How it is measured
 
 - **Right first.** Every tool's output is compared with an answer worked out separately from the FASTA. A tool is timed only on the files it got right, and a run in which z-fasta is wrong anywhere fails.
-- **One batch per case.** All tools of a case run in one [zebrac](https://github.com/eneskemalergin/zebrac) batch, so they see the same machine load. Read the multiples; the times belong to one machine.
-- **One CPU each**, a memory cap, and the input read once beforehand.
-- **The tool alone.** Time and peak memory come from a small static launcher, not from the runner. The runner's own footprint of about 3.5 MiB would hide anything smaller.
-- **Whole jobs and parts.** A tool that does part of a job is marked, and never ranked with those that do all of it.
+- **Exact text from z-fasta.** The other tools may write other headers or line widths, as long as the bases are right. z-fasta has to print what samtools prints, byte for byte.
+- **One batch per case.** All tools of a case run in one [zebrac](https://github.com/eneskemalergin/zebrac) batch, in changing order, so they see the same machine load. Read the multiples; the times belong to one machine.
+- **One CPU each** and 4G of memory, after one read of the input, so files come from the page cache. Standard output is discarded unless the job is to write a file, so a long sequence costs its making, not its delivery.
+- **The tool alone.** zebrac starts each tool through zexec, a small static program that notes the time and peak memory of the tool. Measured from the runner, no process could look smaller than the runner, about 3.5 MiB, or faster than its start. The hardware counters are zebrac's. The kernel's peak can lag by up to 0.5 MiB.
+- **Medians.** A number is the median of a case's runs. A multiple over several files is their geometric mean. A bar in the figures of time against memory is the 95% confidence interval of a median over cases: it says how much a tool varies from job to job, not from run to run.
+- **As documented.** Each tool is called the way its own documentation shows for the job, with the options the job needs and its defaults for the rest. The one exception is SeqKit's `stats` and `seq`, which are told to use one thread, since every tool has one CPU. What makes a tool slow or large is left as it is, and nothing here works around it.
+- **Whole jobs and parts.** A tool that does part of a job is marked. It is named as the fastest only where no other tool does the whole job.
+- **Builds.** z-fasta is the released kind, for any CPU with AVX2. samtools, seqtk, fastahack, and the programs around noodles and rust-bio are compiled for this machine; SeqKit is its project's own release.
 
 ## What is checked
 
@@ -140,16 +150,17 @@ Every option of the command line and every call of the package, with the Zig tes
 - They are measurements of these commands on these files, not a claim about a library or a project. A benchmark can expose a bottleneck, or hide one nobody has found yet.
 - Four real files, all human or Swiss-Prot. A plant genome or a metagenome may behave differently.
 - Uncompressed FASTA only, which is what z-fasta reads. samtools, noodles, and pyfaidx also read BGZF.
-- noodles and rust-bio are libraries; their times are those of a small program around them, in [`tools/wrappers`](../tools/wrappers). It parses arguments and prints, and for `stats` it also counts, since neither library has such a report. rust-bio has no indexer, so it is not on the `index` page.
+- noodles and rust-bio are libraries; their times are those of a small program around them, in [`tools/wrappers`](../tools/wrappers). It makes the calls the library's documentation shows, parses arguments, and prints. For `stats` it also counts, since neither library has such a report. A program that uses a library's lower-level calls may be faster or need less memory. rust-bio has no indexer, so it is not on the `index` page.
+- pyfaidx is a Python package. Every call starts Python and loads it, which is most of the time of a short lookup; a script that keeps it open pays that once.
 - One CPU. A tool with threads may do better with them; none of the jobs here offers any for FASTA except SeqKit's.
 
 ## Size of the programs
 
 | Tool      | Version |      Bytes |
 | --------- | ------: | ---------: |
-| z-fasta   |   0.4.2 |    926,120 |
-| noodles   |  0.70.0 |    384,496 |
-| rust-bio  |   4.2.2 |    395,056 |
+| z-fasta   |   0.4.2 |    927,880 |
+| noodles   |  0.70.0 |    383,320 |
+| rust-bio  |   4.2.2 |    394,664 |
 | samtools  |    1.25 |  2,182,424 |
 | seqtk     |     1.5 |     98,032 |
 | bedtools  |  2.31.1 |  2,102,264 |

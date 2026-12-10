@@ -2,17 +2,17 @@
 
 No FASTA tool is the right choice for every job, and z-fasta covers a small part of the ground: uncompressed FASTA, on the command line or from Zig. Start with the format you have and the output you need, then take the smallest tool that fits both.
 
-| You have or need                                     | Start with                                    |
-| ---------------------------------------------------- | --------------------------------------------- |
-| a bgzipped reference                                 | samtools                                      |
-| GFF, VCF, or the blocks of a BED12 row               | bedtools                                      |
+| You have or need                                     | Start with                                                             |
+| ---------------------------------------------------- | ---------------------------------------------------------------------- |
+| a bgzipped reference                                 | samtools                                                               |
+| GFF, VCF, or the blocks of a BED12 row               | bedtools                                                               |
 | FASTQ                                                | SeqKit, seqtk, or [z-fastq](https://github.com/eneskemalergin/z-fastq) |
-| to filter, rename, sort, sample, or convert          | SeqKit                                        |
-| sequences inside a Python program                    | pyfaidx                                       |
-| a file with uneven lines, read as it is              | z-fasta                                       |
-| to know what is wrong with a FASTA                   | z-fasta                                       |
-| thousands of regions from a large uncompressed FASTA | z-fasta                                       |
-| N50, GC, and composition in one report               | z-fasta                                       |
+| to filter, rename, sort, sample, or convert          | SeqKit                                                                 |
+| sequences inside a Python program                    | pyfaidx                                                                |
+| a file with uneven lines, read as it is              | z-fasta                                                                |
+| to know what is wrong with a FASTA                   | z-fasta                                                                |
+| thousands of regions from a large uncompressed FASTA | z-fasta                                                                |
+| N50, GC, and composition in one report               | z-fasta                                                                |
 
 ## samtools faidx
 

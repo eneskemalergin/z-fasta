@@ -84,20 +84,20 @@ If the option itself is misspelled, z-fasta cannot know which form you wanted, a
 
 ## Reading the object
 
-| Field                         | What it tells you                                                    |
-| ----------------------------- | -------------------------------------------------------------------- |
-| `kind`                        | `failure`, or `summary` when the run succeeded                       |
-| `accepted`                    | `true` when the work is complete and nothing blocks its use; under `--strict`, warnings do |
-| `operation`                   | the command; `work_complete` and `complete` say whether it finished  |
-| `failure.primary`             | the failure itself                                                   |
-| `failure.primary.code`        | what to branch on; the message is not in the object                  |
-| `failure.primary.source`      | which input, by its role; `sources` gives the file names             |
-| `failure.primary.location`    | byte offset from 0, line and column from 1                           |
-| `failure.primary.record`, `request` | which record or request, from 1                                |
-| `failure.primary.data`        | the facts, in fields the list below names                            |
-| `failure.secondary`           | up to two later problems, such as a temporary file that stayed       |
-| `outputs`                     | how far each output got; `may_be_partial` marks one not to trust     |
-| `catalog_revision`            | the version of the list of codes, separate from the program's        |
+| Field                               | What it tells you                                                                          |
+| ----------------------------------- | ------------------------------------------------------------------------------------------ |
+| `kind`                              | `failure`, or `summary` when the run succeeded                                             |
+| `accepted`                          | `true` when the work is complete and nothing blocks its use; under `--strict`, warnings do |
+| `operation`                         | the command; `work_complete` and `complete` say whether it finished                        |
+| `failure.primary`                   | the failure itself                                                                         |
+| `failure.primary.code`              | what to branch on; the message is not in the object                                        |
+| `failure.primary.source`            | which input, by its role; `sources` gives the file names                                   |
+| `failure.primary.location`          | byte offset from 0, line and column from 1                                                 |
+| `failure.primary.record`, `request` | which record or request, from 1                                                            |
+| `failure.primary.data`              | the facts, in fields the list below names                                                  |
+| `failure.secondary`                 | up to two later problems, such as a temporary file that stayed                             |
+| `outputs`                           | how far each output got; `may_be_partial` marks one not to trust                           |
+| `catalog_revision`                  | the version of the list of codes, separate from the program's                              |
 
 - **A field that is `null`** was not known. z-fasta does not guess.
 - **Counts, lengths, and positions are strings**, even small ones, because many JSON readers round integers past 2^53. A byte value or a version is a number.

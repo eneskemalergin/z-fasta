@@ -5,6 +5,7 @@ source "$(dirname -- "$0")/../lib/bench.sh"
 job "indexing FASTA files"
 
 lane z-fasta subject
+label z-fasta "z-fasta .fai"
 lane z-fasta-zfi subject "z-fasta's own format, which its other commands read first"
 lane noodles complete
 lane samtools complete
@@ -194,11 +195,11 @@ Indexing happens once per file, before any region can be read from it. There are
 
 ## Findings
 
-- **A genome:** 3.1 billion bases take $(rep value fai human-genome z-fasta time). The fastest other tool is $(rep lead fai human-genome) that, and samtools takes $(rep value fai human-genome samtools time).
-- **Many records:** Swiss-Prot, 575,748 proteins, takes $(rep value fai swissprot z-fasta time); the fastest other tool is $(rep lead fai swissprot).
-- **Memory:** $(rep range fai z-fasta memory) for a \`.fai\`, whatever the file, and $(rep range fai z-fasta-zfi memory) for a \`.zfi\`, whose table of names is built in memory.
+- **A genome:** a \`.fai\` for 3.1 billion bases takes $(rep value fai human-genome z-fasta time). The fastest other tool is $(rep lead fai human-genome) that, and samtools takes $(rep value fai human-genome samtools time).
+- **Many records:** a \`.fai\` for Swiss-Prot, 575,748 proteins, takes $(rep value fai swissprot z-fasta time); the fastest other tool is $(rep lead fai swissprot).
+- **Memory:** writing a \`.fai\` takes $(rep range fai z-fasta memory), whatever the file. Writing a \`.zfi\` takes $(rep range fai z-fasta-zfi memory real) on the real files and $(rep value fai records-1m z-fasta-zfi memory) with 1,000,000 records, since its table of names is built in memory.
 - **A \`.zfi\` costs about the same:** $(rep value fai human-genome z-fasta-zfi time) for the genome and $(rep value fai swissprot z-fasta-zfi time) for Swiss-Prot.
-- **Files a \`.fai\` cannot describe:** z-fasta refuses them and points to the \`.zfi\`. Some of them still get a \`.fai\` from $(rep answered), and it leads to the wrong bases.
+- **Files a \`.fai\` cannot describe:** z-fasta refuses them and points to the \`.zfi\`. No \`.fai\` for them can be right, but some still get one from $(rep answered), with exit status 0.
 
 $(picture isocost "Time and peak memory of each indexer relative to z-fasta")
 ## Compared tools
@@ -224,13 +225,17 @@ $(picture size "Time and peak memory of indexing as the file grows from 1 MiB to
 Then the number of records, always in 100 MiB:
 
 $(picture records "Time and peak memory of indexing as the number of records grows from 100 to 1,000,000")
-A line that is flat on the left of the second figure and climbs on the right belongs to a tool that pays for records. Its memory climbs too when it keeps every row until the end.
+A line that is flat on the left of the second figure and climbs on the right belongs to a tool that pays for records. Its memory climbs too when it keeps something for each until the end: every row in most tools, the table of names in z-fasta's \`.zfi\`. z-fasta's \`.fai\` keeps nothing.
 
 ## \`.fai\` or \`.zfi\`
 
 $(sizes_table)
 
-A \`.zfi\` also holds a table that leads from a name to its record, which is what makes [a lookup](../get/README.md) cost the same on any file. A file with uneven lines can only have a \`.zfi\`; indexing 100 MiB of sequence in uneven lines takes $(rep value uneven uneven z-fasta-zfi time) and $(rep value uneven uneven z-fasta-zfi memory).
+A \`.zfi\` also holds a table that leads from a name to its record, which is what makes [a lookup](../get/README.md) cost the same on any file. A file with uneven lines can only have a \`.zfi\`, which keeps the place of every line:
+
+$(rep times uneven)
+
+It peaks at $(rep value uneven uneven z-fasta-zfi memory).
 
 ## Where z-fasta is not ahead
 

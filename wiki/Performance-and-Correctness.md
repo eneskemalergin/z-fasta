@@ -14,29 +14,29 @@ The expected answer never comes from z-fasta or from a tool it is compared with.
 
 ## How fast it is
 
-One run of each job on one CPU, with the file already in the disk cache. The other tool is the fastest one that does the whole job, and its time and memory are given as multiples of z-fasta's. *(part)* marks a job no other tool here does whole.
+Each job on one CPU, the median of several runs, with the file already in the page cache. z-fasta writes a `.fai` in the index jobs, as the others do, and reads its own `.zfi` in the rest. The other tool is the fastest one that does the whole job, and its time and memory are given as multiples of z-fasta's. *(part)* marks a job no other tool here does whole.
 
 <!-- benchmarks: jobs -->
 
 | Job                           | z-fasta time | z-fasta memory | Fastest other tool | Its time | Its memory |
 | ----------------------------- | -----------: | -------------: | ------------------ | -------: | ---------: |
-| Index a genome                |       298 ms |        0.9 MiB | SeqKit             |    3.52x |      22.4x |
-| Index transcripts             |       126 ms |        0.9 MiB | noodles            |    2.74x |      54.3x |
-| One region of a genome        |       0.4 ms |        0.6 MiB | noodles            |    2.20x |      3.52x |
-| One region of transcripts     |       0.5 ms |        0.6 MiB | noodles            |     259x |      76.5x |
-| 10,000 regions of transcripts |      22.9 ms |        2.3 MiB | rust-bio           |    16.7x |      41.6x |
-| 1,000 proteins by name        |       3.6 ms |        0.9 MiB | samtools           |    99.9x |      85.1x |
-| A whole chromosome            |      22.7 ms |        0.9 MiB | rust-bio           |    11.0x |       277x |
-| Statistics of a genome        |       500 ms |        0.9 MiB | rust-bio           |    17.1x |       277x |
-| Statistics of proteins        |       178 ms |        2.8 MiB | noodles            |    4.89x |      30.6x |
-| Validate a genome             |       362 ms |        0.8 MiB | SeqKit (part)      |    19.5x |     1,181x |
+| Index a genome (.fai)         |       302 ms |        0.8 MiB | SeqKit             |    3.45x |      23.0x |
+| Index transcripts (.fai)      |       127 ms |        0.8 MiB | noodles            |    2.60x |      56.7x |
+| One region of a genome        |       0.5 ms |        0.6 MiB | noodles            |    2.43x |      3.76x |
+| One region of transcripts     |       0.4 ms |        0.6 MiB | noodles            |     188x |      81.2x |
+| 10,000 regions of transcripts |      24.8 ms |        2.3 MiB | rust-bio           |    14.3x |      41.1x |
+| 1,000 proteins by name        |       3.6 ms |        0.8 MiB | samtools           |     114x |      88.7x |
+| A whole chromosome            |      25.8 ms |        0.8 MiB | samtools           |    10.3x |       290x |
+| Statistics of a genome        |       451 ms |        0.8 MiB | rust-bio           |    13.2x |       289x |
+| Statistics of proteins        |       174 ms |        3.1 MiB | rust-bio           |    4.88x |      14.7x |
+| Validate a genome             |       362 ms |        0.8 MiB | SeqKit (part)      |    19.2x |     1,158x |
 
 <p align="center">
   <a href="https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/README.md">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/results/figures/lookup-dark.png?raw=1">
       <source media="(prefers-color-scheme: light)" srcset="https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/results/figures/lookup-light.png?raw=1">
-      <img src="https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/results/figures/lookup-light.png?raw=1" alt="Time and peak memory of getting one region from a FASTA, for ten tools, as the number of records in the file grows from 100 to 1,000,000. Every other indexed tool climbs; z-fasta stays level." width="100%">
+      <img src="https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/results/figures/lookup-light.png?raw=1" alt="Time and peak memory of getting one region from a FASTA, for ten tools, as the number of records in the file grows from 100 to 1,000,000. Every tool that reads a .fai climbs, z-fasta too, though it stays lowest; with a .zfi z-fasta stays level." width="100%">
     </picture>
   </a>
 </p>
@@ -51,17 +51,17 @@ Every call pays for starting up and finding the index before the first base arri
 
 <!-- benchmarks: regions -->
 
-| Tool           | Human genome: first region | each more | Human transcripts: first region | each more | Human proteome: first region | each more |
-| -------------- | -------------------------: | --------: | ------------------------------: | --------: | ---------------------------: | --------: |
-| z-fasta        |                     0.5 ms |   1.32 us |                          0.5 ms |   2.24 us |                       0.5 ms |   1.40 us |
-| z-fasta (.fai) |                     0.5 ms |   1.28 us |                          8.0 ms |   2.25 us |                       0.7 ms |   1.50 us |
-| noodles        |                     1.0 ms |   2.41 us |                         83.3 ms | 461.76 us |                       5.5 ms |  47.68 us |
-| rust-bio       |                     0.9 ms |   1.99 us |                          303 ms |   7.91 us |                       9.7 ms |   2.27 us |
-| samtools       |                     1.1 ms |   6.11 us |                          297 ms |   9.88 us |                      10.6 ms |   6.23 us |
-| seqtk          |                     1.36 s |   2.03 us |                          218 ms |   7.61 us |                       7.7 ms |   1.31 us |
-| bedtools       |                     2.1 ms |   8.30 us |                          628 ms |  14.89 us |                      24.6 ms |  10.00 us |
-| SeqKit         |                    16.4 ms |   3.53 us |                          419 ms |  18.41 us |                      31.2 ms |   4.31 us |
-| pyfaidx        |                    60.6 ms |  55.59 us |                          1.28 s |  59.96 us |                       130 ms |  59.38 us |
+| Tool         | Human genome: first region | each more | Human transcripts: first region | each more | Human proteome: first region | each more |
+| ------------ | -------------------------: | --------: | ------------------------------: | --------: | ---------------------------: | --------: |
+| z-fasta .zfi |                     0.5 ms |   1.31 us |                          0.5 ms |   2.44 us |                       0.6 ms |   1.71 us |
+| z-fasta .fai |                     0.5 ms |   1.30 us |                          8.0 ms |   2.44 us |                       0.8 ms |   1.74 us |
+| noodles      |                     1.0 ms |   2.43 us |                         80.3 ms | 486.64 us |                       7.6 ms |  47.63 us |
+| rust-bio     |                     0.9 ms |   2.03 us |                          309 ms |   4.54 us |                      14.7 ms |   2.16 us |
+| samtools     |                     1.1 ms |   6.35 us |                          301 ms |   9.30 us |                      16.1 ms |   6.87 us |
+| seqtk        |                     1.36 s |     ~0 us |                          221 ms |   4.60 us |                      10.6 ms |   1.71 us |
+| bedtools     |                     2.2 ms |   8.36 us |                          648 ms |  17.22 us |                      37.1 ms |  10.15 us |
+| SeqKit       |                    16.6 ms |   3.73 us |                          429 ms |  24.82 us |                      47.4 ms |   3.71 us |
+| pyfaidx      |                    61.5 ms |  54.14 us |                          1.21 s |  85.81 us |                       190 ms |  57.48 us |
 <!-- end of regions -->
 
 So ask for regions together. A thousand calls for one region each cost a thousand starts; one call with a table costs one:

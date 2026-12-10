@@ -107,17 +107,17 @@ The release runs are index `20261122_081415`, GET `20261122_084205`, stats `2026
 
 These sizes describe the Linux x86_64 tool bundle used for the 0.4.1 reports. Compiler versions, link mode, debug information, stripping, and dependency versions all change the sizes. Every compiled executable in this historical table was stripped. The table compares that build bundle; it does not rank the projects.
 
-| Command | Version | Bytes |
-| --- | --- | ---: |
-| `z-fasta` | 0.4.1 | 933,608 |
-| `noodles` | noodles-fasta 0.69.0 | 450,192 |
-| `rustbio` | rust-bio 4.2.2 | 482,728 |
-| `samtools` | 1.25 | 881,520 |
-| `bedtools` | 2.31.1 | 2,098,216 |
-| `seqkit` | 2.14.0 | 20,476,064 |
-| `seqtk` | 1.5-r133 | 77,600 |
-| `fastahack` | 1.0.0 | 89,664 |
-| `zebrac` | 0.6.2 | 588,584 |
+| Command     | Version              |      Bytes |
+| ----------- | -------------------- | ---------: |
+| `z-fasta`   | 0.4.1                |    933,608 |
+| `noodles`   | noodles-fasta 0.69.0 |    450,192 |
+| `rustbio`   | rust-bio 4.2.2       |    482,728 |
+| `samtools`  | 1.25                 |    881,520 |
+| `bedtools`  | 2.31.1               |  2,098,216 |
+| `seqkit`    | 2.14.0               | 20,476,064 |
+| `seqtk`     | 1.5-r133             |     77,600 |
+| `fastahack` | 1.0.0                |     89,664 |
+| `zebrac`    | 0.6.2                |    588,584 |
 
 - `z-fasta` is the Zig `ReleaseFast` build, stripped; `noodles` and `rustbio` are the local wrappers; `samtools` is built with HTSlib 1.25; `seqkit` is the upstream Linux amd64 release binary; `zebrac` is a static stripped binary.
 - `faidx` (pyfaidx 0.9.2.3) has no binary size: `tools/bin/faidx` is a 17-byte symlink into `tools/venv`, and the actual command is a Python entry point with its environment and installed package outside that link.

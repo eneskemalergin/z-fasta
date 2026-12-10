@@ -88,8 +88,10 @@ def records(path):
 
 
 def median(values):
+    """The whole number z-fasta prints, and the exact one, since a tool may round a half up."""
     middle = len(values) // 2
-    return values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) // 2
+    twice = 2 * values[middle] if len(values) % 2 else values[middle - 1] + values[middle]
+    return twice // 2, twice / 2
 
 
 def rounded(numerator, denominator, places):
@@ -109,9 +111,9 @@ def facts(path):
         yield f"{which}_name", names[lengths.index(length)]
     yield "mean", total // len(lengths)
     yield "mean_exact", f"{total / len(lengths):.6f}"
-    yield "q1", median(up[:half] or up)
-    yield "median", median(up)
-    yield "q3", median(up[-half:] if half else up)
+    for field, part in (("q1", up[:half] or up), ("median", up), ("q3", up[-half:] if half else up)):
+        yield field, median(part)[0]
+        yield f"{field}_exact", median(part)[1]
     yield "range", up[-1] - up[0]
     for share in (50, 90):
         seen = 0
@@ -147,8 +149,8 @@ def reported(tool, text, protein):
         head, row = (line.split("\t") for line in text.splitlines()[:2])
         cell = dict(zip(head, row))
         for field, column in dict(indexed_records="num_seqs", total_symbols="sum_len", shortest_length="min_len", longest_length="max_len",
-                                  q1="Q1", median="Q2", q3="Q3", n50="N50", l50="N50_num").items():
-            yield field, cell[column], 0.5 if field in ("q1", "median", "q3") else 0
+                                  q1_exact="Q1", median_exact="Q2", q3_exact="Q3", n50="N50", l50="N50_num").items():
+            yield field, cell[column], 0.5 if field.endswith("_exact") else 0
         yield "mean_exact", cell["avg_len"], 0.05
         if not protein:
             yield "gc_of_all", cell["GC(%)"], 0.005
@@ -179,7 +181,7 @@ def check(path, tool):
             return f"wrong: {field} not expected"
         if str(value) != want and not (tolerance and abs(float(value) - float(want)) <= tolerance + 1e-9):
             return f"wrong: {field}"
-        seen.add(dict(mean_exact="mean", gc_of_all="gc").get(field, field))
+        seen.add("gc" if field == "gc_of_all" else field.removesuffix("_exact"))
     groups = [name for name, fields in GROUPS.items() if seen.issuperset(fields)]
     return "accept\ngroups " + "/".join(groups) if seen else "wrong: no report"
 
