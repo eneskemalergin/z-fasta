@@ -3,9 +3,9 @@
 //! `IndexedReader` opens a FASTA and its sidecar once and fetches many intervals from it: a
 //! present `.zfi` is preferred, an explicit selection never falls back, and a `.zfi` is checked
 //! as its records are used. `lookup` returns the first record with a name, and `RecordInfo.name`
-//! borrows the reader until `deinit`. Intervals are zero-based half-open and never clipped;
-//! `fetchInto` checks everything before writing `dst`, but a later read failure can leave a
-//! prefix. A reader is not safe for concurrent use, and its `io` must outlive it.
+//! lasts until the next call. Intervals are zero-based half-open and never clipped; `fetchInto`
+//! checks everything before writing `dst`, but a later read failure can leave a prefix. A reader
+//! is not safe for concurrent use, and its `io` must outlive it.
 //! `RecordReader` streams every record of a FASTA from any `std.Io.Reader`, by `index`'s rules.
 //! `validation` checks a FASTA stream in one pass, and can write a repaired copy in the same pass.
 
@@ -79,7 +79,7 @@ pub const IndexedReader = struct {
             return null;
         }
         const rec = try self.index.checkedRecord(ordinal, failure);
-        const name = try self.index.checkedName(ordinal, failure);
+        const name = try self.index.recordName(ordinal, failure);
         failure.succeed();
         return .{ .ordinal = ordinal, .name = name, .length = rec.seq_len };
     }

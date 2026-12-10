@@ -128,7 +128,7 @@ pub fn writeJson(writer: *std.Io.Writer, failure: *const diagnostics.Failure, op
     }
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
-    try field(&json, "catalog_revision", "0.4.1-1");
+    try field(&json, "catalog_revision", "0.5.0-1");
     try json.objectField("producer");
     try json.beginObject();
     try field(&json, "name", "z-fasta");
@@ -748,7 +748,8 @@ fn textFinding(writer: *std.Io.Writer, failure: *const diagnostics.Failure, find
         try textLocation(writer, first.at);
     }
     if (first.at.source == .zfi or first.at.source == .fai) {
-        try writer.print("; first at {s} entry {d}", .{ @tagName(first.at.source.?), first.at.record.? });
+        const index = @tagName(first.at.source.?);
+        if (first.at.record) |record| try writer.print("; first at {s} entry {d}", .{ index, record }) else try writer.print(" at {s} offset {d}", .{ index, first.at.location.offset.? });
     } else if (first.at.record) |record| try writer.print(", record {d}", .{record});
     if (first.identifier) |identifier| {
         try writer.writeByte(' ');
@@ -854,7 +855,6 @@ fn message(code: diagnostics.Code) []const u8 {
         .@"index.identifier_too_long" => "Identifier exceeds the selected index limit.",
         .@"index.sequence_line_too_long" => "Sequence line exceeds its width limit.",
         .@"index.record_count_limit_exceeded" => "Record count exceeds the selected index limit.",
-        .@"index.side_table_offset_limit_exceeded" => "Side-table offset exceeds its encoded limit.",
         .@"index.source_timestamp_out_of_range" => "Source timestamp is outside the ZFI range.",
         .@"index.nonuniform_fai" => "Record has a nonuniform layout that FAI cannot represent.",
         .@"index.not_found" => "No index was found for the FASTA input.",
@@ -862,30 +862,20 @@ fn message(code: diagnostics.Code) []const u8 {
         .@"index.invalid_magic" => "Index signature does not match the expected magic.",
         .@"index.unsupported_version" => "ZFI version is unsupported.",
         .@"index.truncated" => "A required index section extends beyond available bytes.",
-        .@"index.name_footer_missing" => "Index does not end with its source identity and name-table footer.",
-        .@"index.name_table_invalid" => "Index name-lookup table does not match its records.",
-        .@"index.name_blob_out_of_bounds" => "Name blob extends outside its permitted region.",
-        .@"index.name_out_of_bounds" => "Record name lies outside the index name blob.",
+        .@"index.checksum_mismatch" => "Index section does not match its check, so the file is damaged.",
         .@"index.zero_sequence_length" => "Indexed record has zero sequence length.",
         .@"index.invalid_line_geometry" => "Uniform line geometry is invalid.",
         .@"index.sequence_offset_out_of_bounds" => "Sequence offset is outside the source byte bound.",
         .@"index.sequence_span_out_of_bounds" => "Indexed sequence extends beyond the source byte bound.",
-        .@"index.arithmetic_overflow" => "Index arithmetic exceeds the wire numeric range.",
         .@"index.fai.field_missing" => "A required FAI field is missing or empty.",
         .@"index.fai.invalid_integer" => "FAI field must contain unsigned decimal digits.",
         .@"index.fai.integer_out_of_range" => "FAI integer exceeds its accepted range.",
-        .@"index.side_table_offset_out_of_bounds" => "Side-table offset is outside its permitted region.",
-        .@"index.side_table_misaligned" => "Side-table offset is misaligned.",
-        .@"index.side_table_empty" => "Nonuniform record has an empty side table.",
-        .@"index.side_table_order_invalid" => "Side table is out of order or overlaps its predecessor.",
-        .@"index.side_base_start_mismatch" => "Side-table base prefix differs from the expected value.",
-        .@"index.side_line_geometry_invalid" => "Side-table entry has invalid line geometry.",
-        .@"index.side_first_offset_mismatch" => "First side entry differs from the sequence offset.",
-        .@"index.side_line_order_invalid" => "Side-table line is out of order or overlaps its predecessor.",
-        .@"index.side_sequence_length_mismatch" => "Side-table bases differ from the indexed length.",
+        .@"index.side_table_invalid" => "Side-table entry does not fit the record or the FASTA.",
         .@"index.older_than_source" => "Index modification time is earlier than the FASTA time.",
         .@"index.source_size_mismatch" => "Index source size differs from the FASTA size.",
         .@"index.source_mtime_mismatch" => "Index source timestamp differs from the FASTA time.",
+        .@"pair.header_mismatch" => "FASTA does not have the indexed record's header at its place.",
+        .@"pair.section_mismatch" => "Index section differs from the FASTA.",
         .@"pair.region_length_mismatch" => "Selected region yielded fewer symbols than requested.",
         .@"pair.total_length_mismatch" => "Observed composition total differs from the indexed total.",
         .@"pair.record_missing_from_index" => "FASTA record has no index entry.",
@@ -893,7 +883,7 @@ fn message(code: diagnostics.Code) []const u8 {
         .@"pair.sequence_length_mismatch" => "Indexed sequence length differs from the FASTA.",
         .@"pair.sequence_offset_mismatch" => "Indexed sequence offset differs from the FASTA.",
         .@"pair.line_geometry_mismatch" => "Indexed line layout differs from the FASTA.",
-        .@"pair.side_table_mismatch" => "Indexed side table differs from the FASTA lines.",
+        .@"pair.side_table_mismatch" => "Indexed side table differs from the FASTA's lines.",
         .@"request.no_regions" => "No executable requests were found.",
         .@"request.sequence_not_found" => "Sequence was not found in the selected lookup.",
         .@"request.start_before_one" => "Inclusive request start must be at least one.",

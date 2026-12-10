@@ -212,20 +212,30 @@ fn checkReportAllocations(allocator: std.mem.Allocator, data: []const u8) !void 
     try std.testing.expectEqual(reporting.Validation.Completion.complete, report.completion);
 }
 
-fn scanZfi(allocator: std.mem.Allocator, data: []const u8) !main.indexer.ZfiIndex {
-    return main.indexer.scanZfiData(allocator, data);
+const Layout = struct { records: u64 = 0, symbols: u64 = 0, side_tables: u64 = 0 };
+
+fn indexedLayout(allocator: std.mem.Allocator, data: []const u8) !Layout {
+    const Sink = struct {
+        fn emit(layout: *Layout, record: main.fasta.ScannedRecord) !void {
+            layout.records += 1;
+            layout.symbols += record.seq_len;
+            layout.side_tables += @intFromBool(record.side_table.len != 0);
+        }
+    };
+    var reader = std.Io.Reader.fixed(data);
+    var read_buf: [4096]u8 = undefined;
+    var layout = Layout{};
+    var failure: diagnostics.Failure = undefined;
+    failure.reset(.index);
+    _ = try main.indexer.scanFastaReader(allocator, &reader, &read_buf, .{ .collect_side_tables = true, .failure = &failure }, &layout, Sink.emit);
+    return layout;
 }
 
 fn expectFixPreservesRegion(allocator: std.mem.Allocator, stem: []const u8, broken: []const u8, region: []const u8, expected: []const u8) !void {
-    var broken_index = try scanZfi(allocator, broken);
-    defer broken_index.deinit(allocator);
-    try std.testing.expect(broken_index.side_tables.items.len > 0);
+    try std.testing.expect((try indexedLayout(allocator, broken)).side_tables > 0);
     const fixed = try repairBytes(allocator, broken, 4);
     defer allocator.free(fixed);
-    var fixed_index = try scanZfi(allocator, fixed);
-    defer fixed_index.deinit(allocator);
-    for (fixed_index.records.items) |record| try std.testing.expect(record.isUniformWidth());
-    try std.testing.expectEqual(@as(usize, 0), fixed_index.side_tables.items.len);
+    try std.testing.expectEqual(@as(u64, 0), (try indexedLayout(allocator, fixed)).side_tables);
 
     const broken_stem = try std.fmt.allocPrint(allocator, "{s}-broken", .{stem});
     const fixed_stem = try std.fmt.allocPrint(allocator, "{s}-fixed", .{stem});
@@ -856,12 +866,9 @@ test "[integration] - [validate]: agrees with index on records and symbols" {
         } else 0;
         try std.testing.expect(found >= 1);
     }
-    var index = try scanZfi(allocator, data);
-    defer index.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 5), index.records.items.len);
-    var indexed_symbols: u64 = 0;
-    for (index.records.items) |record| indexed_symbols += record.seq_len;
-    try std.testing.expectEqual(indexed_symbols, report.examined.symbols);
+    const layout = try indexedLayout(allocator, data);
+    try std.testing.expectEqual(@as(u64, 5), layout.records);
+    try std.testing.expectEqual(layout.symbols, report.examined.symbols);
 }
 
 test "[cli] - [validate]: rejects unknown options regardless of position" {
@@ -1407,13 +1414,6 @@ fn runValidateForAllocationCheck(allocator: std.mem.Allocator, path: []const u8,
     };
 }
 
-fn writeIndexedPair(allocator: std.mem.Allocator, stem: []const u8, fasta: []const u8, indexed: []const u8) ![]u8 {
-    try std.testing.expectEqual(fasta.len, indexed.len);
-    const path = try writeFastaArtifact(allocator, stem, fasta);
-    try writeZfi(allocator, path, indexed);
-    return path;
-}
-
 fn deletePair(allocator: std.mem.Allocator, path: []const u8, suffix: []const u8) void {
     const sidecar = std.fmt.allocPrint(allocator, "{s}{s}", .{ path, suffix }) catch return;
     std.Io.Dir.cwd().deleteFile(io, sidecar) catch {};
@@ -1445,8 +1445,9 @@ test "[cli] - [validate index]: matches the records index writes" {
     const allocator = arena.allocator();
     const data = ">e\n>b desc\nACGT\nAC\n>b\nAAAA\n>c\nGG\nG\nGGG\n";
     {
-        const path = try writeIndexedPair(allocator, "validate-index-clean", data, data);
+        const path = try writeFastaArtifact(allocator, "validate-index-clean", data);
         defer deletePair(allocator, path, ".zfi");
+        try writeZfi(allocator, path, data);
         const expected = try std.fmt.allocPrint(allocator,
             \\INVALID {s}: 1 error in 1 code, 2 warnings in 2 codes; 1 of 4 records with errors, 2 with warnings
             \\warning [fasta.empty_record] 1 record; first at line 1 column 1, record 1 "e": FASTA record contains no sequence symbols.
@@ -1521,8 +1522,57 @@ test "[cli] - [validate index]: reports each difference from the index" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const cases = [_]struct { indexed: []const u8, fasta: []const u8, findings: []const u8, summary: []const u8 }{
+    const cases = [_]struct { format: enum { zfi, fai } = .zfi, indexed: []const u8, fasta: []const u8, findings: []const u8, summary: []const u8 }{
         .{
+            .indexed = ">a\nAC\n>b\nGT\n>a\nTT\n",
+            .fasta = ">b\nAC\n>a\nGT\n>a\nTT\n",
+            .findings =
+            \\INVALID {s}: 2 errors in 2 codes, 0 warnings in 0 codes; 1 of 3 records with errors, 0 with warnings
+            \\error [fasta.duplicate_identifier] 1 record; first at line 5 column 2, record 3 "a": Identifier duplicates an earlier record. First defined at line 3 column 2.
+            \\error [pair.section_mismatch] at zfi offset 136: Index section differs from the FASTA. section=name_table
+            \\
+            ,
+            .summary = "examined 18 bytes, 6 lines, 3 records, 6 symbols; nucleotide alphabet chosen from 6 symbols; zfi index: 3 of 3 entries matched",
+        },
+        .{
+            .indexed = "\n>a\nACGT\n",
+            .fasta = ">ab\nACGT\n",
+            .findings =
+            \\INVALID {s}: 2 errors in 2 codes, 0 warnings in 0 codes; 1 of 1 record with errors, 0 with warnings
+            \\error [pair.header_mismatch] 1 record; first at line 1 column 1, record 1 "ab": FASTA does not have the indexed record's header at its place.
+            \\error [pair.section_mismatch] at zfi offset 104: Index section differs from the FASTA. section=name_table
+            \\
+            ,
+            .summary = "examined 9 bytes, 2 lines, 1 record, 4 symbols; nucleotide alphabet chosen from 4 symbols; zfi index: 1 of 1 entry matched",
+        },
+        .{
+            .indexed = ">a\nAC\n>b\nGT\n>c\nT\n",
+            .fasta = ">a\nAC\n>bb d\nGTTT\n",
+            .findings =
+            \\INVALID {s}: 4 errors in 4 codes, 0 warnings in 0 codes; 1 of 2 records with errors, 0 with warnings
+            \\error [pair.record_missing_from_fasta] 1 record; first at zfi entry 3: Index entry has no FASTA record.
+            \\error [pair.sequence_length_mismatch] 1 record; first at line 3 column 1, record 2 "bb": Indexed sequence length differs from the FASTA. indexed_length=2 observed_length=4
+            \\error [pair.sequence_offset_mismatch] 1 record; first at line 3 column 1, record 2 "bb": Indexed sequence offset differs from the FASTA. indexed_offset=9 observed_offset=12
+            \\error [pair.line_geometry_mismatch] 1 record; first at line 3 column 1, record 2 "bb": Indexed line layout differs from the FASTA. indexed_line_bases=2 indexed_line_bytes=3 indexed_layout=uniform observed_line_bases=4 observed_line_bytes=5 observed_layout=uniform
+            \\
+            ,
+            .summary = "examined 17 bytes, 4 lines, 2 records, 6 symbols; nucleotide alphabet chosen from 6 symbols; zfi index: 2 of 3 entries matched",
+        },
+        .{
+            .indexed = ">a\nACCC\nGGGGA\n",
+            .fasta = ">a\nAC\n>b\nT\n>c\n",
+            .findings =
+            \\INVALID {s}: 3 errors in 3 codes, 1 warning in 1 code; 2 of 3 records with errors, 1 with warnings
+            \\warning [fasta.empty_record] 1 record; first at line 5 column 1, record 3 "c": FASTA record contains no sequence symbols.
+            \\error [pair.record_missing_from_index] 1 record; first at line 3 column 1, record 2 "b": FASTA record has no index entry.
+            \\error [pair.sequence_length_mismatch] 1 record; first at line 1 column 1, record 1 "a": Indexed sequence length differs from the FASTA. indexed_length=9 observed_length=2
+            \\error [pair.line_geometry_mismatch] 1 record; first at line 1 column 1, record 1 "a": Indexed line layout differs from the FASTA. indexed_line_bases=0 indexed_line_bytes=0 indexed_layout=side_table observed_line_bases=2 observed_line_bytes=3 observed_layout=uniform
+            \\
+            ,
+            .summary = "examined 14 bytes, 5 lines, 3 records, 3 symbols; nucleotide alphabet chosen from 3 symbols; zfi index: 1 of 1 entry matched",
+        },
+        .{
+            .format = .fai,
             .indexed = ">a\nAC\n>b\nGT\n>a\nTT\n",
             .fasta = ">b\nAC\n>a\nGT\n>a\nTT\n",
             .findings =
@@ -1531,18 +1581,19 @@ test "[cli] - [validate index]: reports each difference from the index" {
             \\error [pair.sequence_offset_mismatch] 2 records; first at line 1 column 1, record 1 "b": Indexed sequence offset differs from the FASTA. indexed_offset=9 observed_offset=3
             \\
             ,
-            .summary = "examined 18 bytes, 6 lines, 3 records, 6 symbols; nucleotide alphabet chosen from 6 symbols; zfi index: 3 of 3 entries matched",
+            .summary = "examined 18 bytes, 6 lines, 3 records, 6 symbols; nucleotide alphabet chosen from 6 symbols; fai index: 3 of 3 entries matched",
         },
         .{
+            .format = .fai,
             .indexed = ">a\nAC\n>b\nGT\n",
             .fasta = ">a\nAC\n>c\nGT\n",
             .findings =
             \\INVALID {s}: 2 errors in 2 codes, 0 warnings in 0 codes; 1 of 2 records with errors, 0 with warnings
             \\error [pair.record_missing_from_index] 1 record; first at line 3 column 1, record 2 "c": FASTA record has no index entry.
-            \\error [pair.record_missing_from_fasta] 1 record; first at zfi entry 2 "b": Index entry has no FASTA record.
+            \\error [pair.record_missing_from_fasta] 1 record; first at fai entry 2 "b": Index entry has no FASTA record.
             \\
             ,
-            .summary = "examined 12 bytes, 4 lines, 2 records, 4 symbols; nucleotide alphabet chosen from 4 symbols; zfi index: 1 of 2 entries matched",
+            .summary = "examined 12 bytes, 4 lines, 2 records, 4 symbols; nucleotide alphabet chosen from 4 symbols; fai index: 1 of 2 entries matched",
         },
         .{
             .indexed = ">a\nACGT\n>b\nG\n",
@@ -1573,18 +1624,27 @@ test "[cli] - [validate index]: reports each difference from the index" {
             .findings =
             \\INVALID {s}: 1 error in 1 code, 1 warning in 1 code; 1 of 1 record with errors, 1 with warnings
             \\warning [format.inconsistent_wrapping] 1 record; first at line 3 column 1, record 1 "a": Sequence line width differs from the record's wrap width. expected_width=2 actual_width=3
-            \\error [pair.side_table_mismatch] 1 record; first at line 1 column 1, record 1 "a": Indexed side table differs from the FASTA lines. indexed_lines=3 observed_lines=3 line=2
+            \\error [pair.side_table_mismatch] 1 record; first at line 1 column 1, record 1 "a": Indexed side table differs from the FASTA's lines. indexed_entries=3 observed_entries=3 entry=2
             \\
             ,
             .summary = "examined 13 bytes, 4 lines, 1 record, 7 symbols; nucleotide alphabet chosen from 7 symbols; zfi index: 1 of 1 entry matched",
         },
     };
     for (cases) |case| {
-        const path = try writeIndexedPair(allocator, "validate-index-mismatch", case.fasta, case.indexed);
-        defer deletePair(allocator, path, ".zfi");
+        const suffix = if (case.format == .zfi) ".zfi" else ".fai";
+        const path = try writeFastaArtifact(allocator, "validate-index-mismatch", case.fasta);
+        defer deletePair(allocator, path, suffix);
+        if (case.format == .zfi) {
+            try std.testing.expectEqual(case.fasta.len, case.indexed.len);
+            try writeZfi(allocator, path, case.indexed);
+        } else {
+            var fai = std.Io.Writer.Allocating.init(allocator);
+            _ = try main.indexer.scanFaiData(allocator, case.indexed, &fai.writer);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}.fai", .{path}), .data = fai.written() });
+        }
         const expected = try std.fmt.allocPrint(allocator, "{s}complete: {s}\n", .{ try std.mem.replaceOwned(u8, allocator, case.findings, "{s}", path), case.summary });
         try expectCliResult(allocator, &.{ ZFASTA_BIN, "validate", "--index", path }, 1, expected, "");
-        try expectCliResult(allocator, &.{ ZFASTA_BIN, "validate", try std.fmt.allocPrint(allocator, "--index={s}.zfi", .{path}), path }, 1, expected, "");
+        try expectCliResult(allocator, &.{ ZFASTA_BIN, "validate", try std.fmt.allocPrint(allocator, "--index={s}{s}", .{ path, suffix }), path }, 1, expected, "");
     }
 }
 
@@ -1691,25 +1751,20 @@ test "[cli] - [validate index]: needs a file and a loadable index" {
     try writeZfi(allocator, stale, ">a\nAC\n");
     try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "validate", "--index", stale }, .@"index.source_size_mismatch");
 
-    const damaged = try writeFastaArtifact(allocator, "validate-index-damaged", ">a\nACGT\n>b\nGG\n");
-    defer deletePair(allocator, damaged, ".zfi");
-    try writeZfi(allocator, damaged, ">a\nACGT\n>b\nGG\n");
-    {
-        const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{damaged});
-        const file = try std.Io.Dir.cwd().openFile(io, zfi_path, .{ .mode = .read_write });
-        defer file.close(io);
-        try file.writePositionalAll(io, &std.mem.toBytes(@as(u32, 0)), @sizeOf(main.index_format.ZfiHeader) + main.index_format.ZFI_INDEX_RECORD_BYTES + 19);
-    }
+    var damaged = try support.ZfiFile.create(allocator, "validate-index-damaged", ">a\nACGT\n>b\nGG\n");
+    defer damaged.remove();
+    damaged.section("RECS").?[16] ^= 1;
+    try damaged.save();
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
-    const result = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ ZFASTA_BIN, "validate", "--index", "--error-format=json", damaged } });
+    const result = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ ZFASTA_BIN, "validate", "--index", "--error-format=json", damaged.fasta_path } });
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
     try std.testing.expectEqualStrings(try std.fmt.allocPrint(allocator,
         \\INTERRUPTED {s}: no findings
         \\interrupted: examined 14 bytes, 4 lines, 2 records (1 completed), 6 symbols; nucleotide alphabet chosen from 6 symbols; zfi index: 1 of 1 entry matched
         \\
-    , .{damaged}), result.stdout);
-    try support.expectDiagnostic(allocator, result.stderr, .@"index.invalid_line_geometry");
+    , .{damaged.fasta_path}), result.stdout);
+    try support.expectDiagnostic(allocator, result.stderr, .@"index.checksum_mismatch");
     try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "validate", "--index=zig-cache/test-artifacts/definitely-missing.zfi", stale }, .@"io.file_not_found");
 
     const hint = "\nhint: Correct the command arguments; use --help for accepted options.\n";

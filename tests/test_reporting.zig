@@ -99,7 +99,7 @@ test "[unit] - [reporting]: machine facts preserve wide values and publication s
     defer parsed.deinit();
     const envelope = parsed.value;
     try testing.expect(envelope.object.get("schema_version") == null);
-    try testing.expectEqualStrings("0.4.1-1", object(envelope, "catalog_revision").string);
+    try testing.expectEqualStrings("0.5.0-1", object(envelope, "catalog_revision").string);
     try testing.expectEqualStrings("0.3.5", object(object(envelope, "producer"), "version").string);
     try testing.expect(!object(envelope, "accepted").bool);
     try testing.expect(object(object(envelope, "operation"), "work_complete").bool);
@@ -202,7 +202,7 @@ test "[property] - [reporting]: every code fits both budgets with full sources a
         defer parsed.deinit();
         const primary = object(object(parsed.value, "failure"), "primary");
         try testing.expectEqualStrings(member.name, object(primary, "code").string);
-        try testing.expectEqual(@as(usize, 16), object(parsed.value, "sources").array.items.len);
+        try testing.expectEqual(std.enums.values(diagnostics.SourceId).len, object(parsed.value, "sources").array.items.len);
         try testing.expect(object(object(parsed.value, "failure"), "secondary_truncated").bool);
         var text_writer = std.Io.Writer.fixed(&text_buffer);
         reporting.writeText(&text_writer, &failure) catch |err| {

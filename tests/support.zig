@@ -89,7 +89,7 @@ pub fn expectDiagnostic(allocator: std.mem.Allocator, bytes: []const u8, code: m
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     const object = parsed.value.object;
-    try std.testing.expectEqualStrings("0.4.1-1", object.get("catalog_revision").?.string);
+    try std.testing.expectEqualStrings("0.5.0-1", object.get("catalog_revision").?.string);
     try std.testing.expectEqualStrings("failure", object.get("kind").?.string);
     try std.testing.expect(!object.get("accepted").?.bool);
     try std.testing.expect(!object.get("operation").?.object.get("complete").?.bool);
@@ -164,19 +164,82 @@ pub fn writeFastaArtifact(allocator: std.mem.Allocator, stem: []const u8, data: 
     return path;
 }
 
-pub fn writeZfi(
-    allocator: std.mem.Allocator,
-    fasta_path: []const u8,
-    data: []const u8,
-) !void {
-    const io = std.testing.io;
-    var index = try main.indexer.scanZfiData(allocator, data);
-    defer index.deinit(allocator);
-
-    var path_buffer: [4096]u8 = undefined;
-    const zfi_path = try std.fmt.bufPrint(&path_buffer, "{s}.zfi", .{fasta_path});
-    try main.indexer.writeZfiIndexFile(io, zfi_path, &index, data.len, try statMtimeNs(fasta_path));
+pub fn writeZfi(allocator: std.mem.Allocator, fasta_path: []const u8, data: []const u8) !void {
+    var file = try ZfiFile.create(allocator, "indexed-copy", data);
+    defer file.remove();
+    std.mem.writeInt(u64, file.bytes[16..24], try statMtimeNs(fasta_path), .little);
+    file.sealFront();
+    const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{fasta_path});
+    defer allocator.free(zfi_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = zfi_path, .data = file.bytes });
 }
+
+pub const ZfiFile = struct {
+    allocator: std.mem.Allocator,
+    fasta_path: []u8,
+    zfi_path: []u8,
+    bytes: []u8,
+
+    pub fn create(allocator: std.mem.Allocator, stem: []const u8, data: []const u8) !ZfiFile {
+        const io = std.testing.io;
+        const fasta_path = try writeFastaArtifact(allocator, stem, data);
+        errdefer allocator.free(fasta_path);
+        errdefer std.Io.Dir.cwd().deleteFile(io, fasta_path) catch {};
+        const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{fasta_path});
+        errdefer allocator.free(zfi_path);
+        errdefer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
+        var failure: diagnostics.Failure = undefined;
+        _ = try main.indexer.runIndex(allocator, io, .empty, fasta_path, .{}, &failure);
+        return .{ .allocator = allocator, .fasta_path = fasta_path, .zfi_path = zfi_path, .bytes = try readRequiredFile(allocator, zfi_path) };
+    }
+
+    pub fn remove(self: *ZfiFile) void {
+        const cwd = std.Io.Dir.cwd();
+        cwd.deleteFile(std.testing.io, self.fasta_path) catch {};
+        cwd.deleteFile(std.testing.io, self.zfi_path) catch {};
+        self.allocator.free(self.fasta_path);
+        self.allocator.free(self.zfi_path);
+        self.allocator.free(self.bytes);
+    }
+
+    pub fn save(self: *const ZfiFile) !void {
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = self.zfi_path, .data = self.bytes });
+    }
+
+    fn checkOffset(self: *const ZfiFile) usize {
+        return 32 + 16 * std.mem.readInt(u32, self.bytes[24..28], .little);
+    }
+
+    pub fn section(self: *const ZfiFile, tag: *const [4]u8) ?[]u8 {
+        var start: u64 = self.checkOffset() + 8;
+        var entry: usize = 32;
+        while (entry < self.checkOffset()) : (entry += 16) {
+            const len = std.mem.readInt(u64, self.bytes[entry + 8 ..][0..8], .little);
+            if (std.mem.eql(u8, self.bytes[entry..][0..4], tag)) return self.bytes[@intCast(start)..][0..@intCast(len)];
+            start = std.mem.alignForward(u64, start + len, 8);
+        }
+        return null;
+    }
+
+    fn seal(bytes: []u8, seed: u64, start: usize, end: usize, at: usize) void {
+        std.mem.writeInt(u64, bytes[at..][0..8], std.hash.XxHash3.hash(seed, bytes[start..end]), .little);
+    }
+
+    pub fn sealFront(self: *ZfiFile) void {
+        seal(self.bytes, 0, 0, self.checkOffset(), self.checkOffset());
+    }
+
+    pub fn sealSideTable(self: *ZfiFile, offset: usize) void {
+        const table = self.section("SIDE").?[offset..];
+        const runs = std.mem.readInt(u64, table[8..16], .little);
+        seal(table, runs, 16, @intCast(16 + 24 * runs), 0);
+    }
+
+    pub fn sealNameBlock(self: *ZfiFile, block: usize) void {
+        const table = self.section("NAME").?[block * 512 ..];
+        seal(table, block, 8, @min(512, table.len), 0);
+    }
+};
 
 pub fn captureExtractRegion(
     allocator: std.mem.Allocator,

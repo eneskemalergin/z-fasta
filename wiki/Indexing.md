@@ -85,7 +85,7 @@ A `.zfi` is written to a temporary file in the same folder and renamed into plac
 
 `--emit-fai` has the same care: the rows go to a temporary file first and reach standard output only after the whole FASTA has been read.
 
-Large inputs use temporary disk space for names and side tables, in the first writable folder of `TMPDIR`, `TEMP`, `TMP`, `/tmp`, and the current folder.
+Above 131,072 records, or 1 MiB of side tables, a `.zfi` run also needs temporary disk space, less than the size of the index. It takes the first writable folder of `TMPDIR`, `TEMP`, `TMP`, `/tmp`, and the current folder.
 
 ## Check an index against its FASTA
 
@@ -115,12 +115,16 @@ $ echo $?
 | -------------------------------- | ------------------------------------------------ |
 | `pair.record_missing_from_index` | a record the index lacks                         |
 | `pair.record_missing_from_fasta` | an entry the FASTA has no record for             |
+| `pair.header_mismatch`           | the byte where the record's header starts        |
 | `pair.sequence_length_mismatch`  | the number of bases                              |
 | `pair.sequence_offset_mismatch`  | the byte of the first base                       |
 | `pair.line_geometry_mismatch`    | the line width, or whether the lines are even    |
-| `pair.side_table_mismatch`       | a line in the side table                         |
+| `pair.side_table_mismatch`       | a row of the side table                          |
+| `pair.section_mismatch`          | the table of names, as a whole                   |
 
-Each is an error, counted once per record, and each means `get` could return the wrong bases. Rebuild the index. Two differences are not reported, because they are not faults: a record without bases, which no index holds, and later records with a repeated name, which samtools leaves out.
+Each is an error, and each means `get` could fail or return the wrong bases. Rebuild the index. The last one is counted once for the file, the others once per record: the rows of a `.fai` are paired with the records by name, while a `.zfi` holds no names, so its entries are compared in file order and its table of names as a whole.
+
+Two differences are not reported, because they are not faults: a record without bases, which no index holds, and later records with a repeated name, which samtools leaves out.
 
 A missing or [stale](Index-Formats#stale-indexes) index stops the check before it starts. A damaged row or entry stops it at that record: the report then begins with `INTERRUPTED`, and the reason is on standard error. `--index` needs a file and cannot check standard input.
 

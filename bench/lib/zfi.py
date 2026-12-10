@@ -2,32 +2,71 @@
 
     zfi.py INDEX FASTA
 
-Decodes the records, names, and side tables of a version 2 .zfi and compares
-them with the .fai truth beside FASTA, or with a scan of FASTA when no .fai can
-describe it. Prints accept, or "wrong: " and the first difference.
+Decodes the records and side tables of a version 3 .zfi, reads each name in the
+FASTA where the index puts the record's header, and compares them with the .fai
+truth beside FASTA, or with a scan of FASTA when no .fai can describe it. The
+name table must lead to each record once. Prints accept, or "wrong: " and the
+first difference.
 """
 
+import mmap
+import re
 import struct
 import sys
 from itertools import zip_longest
 from pathlib import Path
 
+HEADER, SECTION = struct.Struct("<4sIQQII"), struct.Struct("<4sIQ")
+NAME = re.compile(rb">([^ \t\r\n]*)")
 
-def records(data, count):
-    """(name, length, offset, line bases, line bytes), or a record's side-table lines in place of the last two."""
-    table = 4 * (count + count // 4 + 1)
-    blob_size = int.from_bytes(data[-8:], "little")
-    blob = len(data) - 24 - table - blob_size
-    for a, b, c in struct.iter_unpack("<QQQ", data[16 : 16 + 24 * count]):
-        length, at = b & (1 << 48) - 1, b >> 48 | (c & (1 << 24) - 1) << 16
-        name = data[blob + at : blob + at + (a >> 48)]
-        if c >> 63:
-            start = c >> 24 & (1 << 39) - 1
-            lines = int.from_bytes(data[start : start + 8], "little")
-            yield name, length, a & (1 << 48) - 1, list(struct.iter_unpack("<QQII", data[start + 8 : start + 8 + 24 * lines]))
+
+def low(value, bits):
+    return value & (1 << bits) - 1
+
+
+def sections(data):
+    """The bytes of each section, by its tag."""
+    at = HEADER.size + SECTION.size * HEADER.unpack_from(data)[4] + 8
+    found = {}
+    for entry in range(HEADER.size, at - 8, SECTION.size):
+        tag, _, size = SECTION.unpack_from(data, entry)
+        found[tag] = data[at : at + size]
+        at += size + -size % 8
+    return found
+
+
+def lines(sides, at, length):
+    """(first base, offset, bytes, bases) of each line, from the runs of equal lines that a side table holds."""
+    count = int.from_bytes(sides[at + 8 : at + 16], "little")
+    runs = list(struct.iter_unpack("<QQII", sides[at + 16 : at + 16 + 24 * count]))
+    out = []
+    for (first, offset, width, bases), end in zip(runs, [run[0] for run in runs[1:]] + [length]):
+        out += [(first + i * bases, offset + i * width, width, bases) for i in range((end - first) // bases)]
+    return out
+
+
+def records(parts, text):
+    """(name, length, offset, line bases, line bytes), or a record's lines in place of the last two."""
+    for a, b in struct.iter_unpack("<QQ", parts[b"RECS"]):
+        check = a ^ b
+        check ^= check >> 32
+        check ^= check >> 16
+        header, length, shape = low(a, 44), low(b, 40), a >> 44 | low(b >> 40, 14) << 20
+        name = NAME.match(text, header)
+        if low(check ^ check >> 8, 8) != 0xA5 or not name:
+            yield None
+        elif b >> 55 & 1:
+            table = lines(parts[b"SIDE"], 8 * shape, length)
+            yield name[1], length, table[0][1], table
         else:
-            bases = c >> 24 & (1 << 32) - 1
-            yield name, length, a & (1 << 48) - 1, bases, bases + (c >> 56 & 127)
+            bases = shape >> 16 or length
+            yield name[1], length, header + low(shape, 16), bases, bases + 1 + (b >> 54 & 1)
+
+
+def named(table, count):
+    """Whether the slots of a name table hold each record's number once."""
+    ordinals = (low(slot, count.bit_length()) for at in range(0, len(table), 512) for slot, in struct.iter_unpack("<I", table[at + 8 : at + 512]))
+    return sorted(filter(None, ordinals)) == list(range(1, count + 1))
 
 
 def described(index):
@@ -38,19 +77,19 @@ def described(index):
 
 def scanned(fasta):
     """The same facts from the FASTA: every line of a record that holds bases."""
-    name, lines, at, total = None, [], 0, 0
+    name, found, at, total = None, [], 0, 0
     with open(fasta, "rb") as file:
         for line in file:
             if line.startswith(b">"):
-                if lines:
-                    yield name, total, lines[0][1], lines
-                name, lines, total = (line[1:].split() or [b""])[0], [], 0
+                if found:
+                    yield name, total, found[0][1], found
+                name, found, total = NAME.match(line)[1], [], 0
             elif bases := len(line.translate(None, b" \t\r\n")):
-                lines.append((total, at, len(line), bases))
+                found.append((total, at, len(line), bases))
                 total += bases
             at += len(line)
-    if lines:
-        yield name, total, lines[0][1], lines
+    if found:
+        yield name, total, found[0][1], found
 
 
 def same(got, want):
@@ -68,16 +107,17 @@ def same(got, want):
 
 def main(index, fasta):
     data = Path(index).read_bytes()
-    magic, count, source = struct.unpack_from("<4sIQ", data)
-    if magic != b"ZFI\x02" or data[-24:-20] != b"ZFID" or data[-12:-8] != b"ZFNM":
-        return "wrong: not a version 2 .zfi"
+    magic, count, source, *_ = HEADER.unpack_from(data)
+    if magic != b"ZFI\x03":
+        return "wrong: not a version 3 .zfi"
     if source != Path(fasta).stat().st_size:
         return "wrong: another file's size"
-    truth = Path(f"{fasta}.fai")
-    for at, (got, want) in enumerate(zip_longest(records(data, count), described(truth) if truth.exists() else scanned(fasta)), 1):
-        if not same(got, want):
-            return f"wrong: record {at}"
-    return "accept"
+    parts, truth = sections(data), Path(f"{fasta}.fai")
+    with open(fasta, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as text:
+        for at, (got, want) in enumerate(zip_longest(records(parts, text), described(truth) if truth.exists() else scanned(fasta)), 1):
+            if not same(got, want):
+                return f"wrong: record {at}"
+    return "accept" if len(parts[b"RECS"]) == 16 * count and named(parts[b"NAME"], count) else "wrong: the name table"
 
 
 if __name__ == "__main__":

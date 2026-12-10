@@ -187,6 +187,64 @@ test "[property] - [indexed reader]: FAI, uniform ZFI and non-uniform ZFI agree"
     }
 }
 
+test "[property] - [indexed reader]: calls in any order give each record its own name and letters" {
+    const RECORDS = 600;
+    const LONGEST_NAMES = [_]usize{ 60, 60, 60, 60, 60, 60, 300, 9000 };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture = try Fixture.init(arena);
+    defer fixture.deinit(arena);
+    var prng = std.Random.DefaultPrng.init(testing.random_seed);
+    const random = prng.random();
+
+    var fasta: std.ArrayList(u8) = .empty;
+    var names: [RECORDS][]u8 = undefined;
+    var sequences: [RECORDS][]u8 = undefined;
+    for (&names, &sequences, 0..) |*name, *sequence, i| {
+        name.* = try arena.alloc(u8, random.intRangeAtMost(usize, 4, LONGEST_NAMES[random.uintLessThan(usize, LONGEST_NAMES.len)]));
+        @memset(name.*, 'n');
+        _ = try std.fmt.bufPrint(name.*, "{d}", .{i});
+        sequence.* = try arena.alloc(u8, random.intRangeAtMost(usize, 1, if (random.uintLessThan(u8, 8) == 0) 9000 else 300));
+        for (sequence.*) |*letter| letter.* = "ACGT"[random.uintLessThan(usize, 4)];
+        try fasta.append(arena, '>');
+        try fasta.appendSlice(arena, name.*);
+        try fasta.append(arena, ' ');
+        try fasta.appendNTimes(arena, 'd', if (random.uintLessThan(u8, 20) == 0) random.uintLessThan(usize, 9000) else 5);
+        const width = random.intRangeAtMost(usize, 1, 80);
+        const odd_line = random.uintLessThan(usize, 200);
+        for (sequence.*, 0..) |letter, at| {
+            if (at % width == 0 or at == odd_line) try fasta.append(arena, '\n');
+            try fasta.append(arena, letter);
+        }
+        try fasta.append(arena, '\n');
+    }
+    try fixture.write("ref.fa", fasta.items);
+    const path = try fixture.path(arena, "ref.fa");
+    try runCli(arena, &.{ ZFASTA_BIN, "index", path }, null);
+
+    var failure: diagnostics.Failure = undefined;
+    var reader = try zfasta.IndexedReader.open(testing.allocator, io, path, .{}, &failure);
+    defer reader.deinit();
+    const letters = try arena.alloc(u8, 9000);
+    var ordinal: usize = 0;
+    for (0..3000) |_| {
+        errdefer std.debug.print("indexed reader mismatch: seed={d}, record={d}\n", .{ testing.random_seed, ordinal });
+        const info = (if (random.boolean()) try reader.record(ordinal, &failure) else try reader.lookup(names[ordinal], &failure)).?;
+        try testing.expectEqual(ordinal, info.ordinal);
+        try testing.expectEqualStrings(names[ordinal], info.name);
+        try testing.expectEqual(sequences[ordinal].len, info.length);
+        const start = random.uintAtMost(usize, sequences[ordinal].len);
+        const end = random.intRangeAtMost(usize, start, sequences[ordinal].len);
+        try testing.expectEqualStrings(sequences[ordinal][start..end], try reader.fetchInto(ordinal, .{ .start = start, .end = end }, letters, &failure));
+        ordinal = switch (random.uintLessThan(u8, 5)) {
+            0 => random.uintLessThan(usize, RECORDS),
+            1 => ordinal,
+            else => (ordinal + 1) % RECORDS,
+        };
+    }
+}
+
 test "[edge] - [indexed reader]: strict intervals fail before changing the destination" {
     const allocator = testing.allocator;
     var fixture = try Fixture.init(allocator);
@@ -242,8 +300,8 @@ test "[failure] - [indexed reader]: opens a damaged .zfi and reports the record 
     try runCli(allocator, &.{ ZFASTA_BIN, "index", fasta }, null);
     const zfi = try fixture.tmp.dir.readFileAlloc(io, "ref.fa.zfi", allocator, .unlimited);
     defer allocator.free(zfi);
-    zfi[16 + 24 + 6] = 0xff;
-    zfi[16 + 24 + 7] = 0xff;
+    const records = 32 + 16 * @as(usize, zfi[24]) + 8;
+    zfi[records + 16] ^= 1;
     try fixture.write("ref.fa.zfi", zfi);
 
     var failure: diagnostics.Failure = undefined;
@@ -251,7 +309,7 @@ test "[failure] - [indexed reader]: opens a damaged .zfi and reports the record 
     defer reader.deinit();
     try testing.expectEqualStrings("a", (try reader.record(0, &failure)).?.name);
     try testing.expectError(error.InvalidIndex, reader.record(1, &failure));
-    try expectCode(.@"index.name_out_of_bounds", &failure);
+    try expectCode(.@"index.checksum_mismatch", &failure);
     var buf: [8]u8 = undefined;
     try testing.expectError(error.InvalidIndex, reader.fetchInto(1, .{ .start = 0, .end = 7 }, &buf, &failure));
     try testing.expectEqualStrings("ACGTA", try fetch(&reader, "a", .{ .start = 0, .end = 5 }, &buf));

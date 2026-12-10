@@ -29,13 +29,13 @@ hint: Rebuild the index after confirming the intended FASTA input.
 
 ### The index no longer fits
 
-`index.source_size_mismatch` and `index.source_mtime_mismatch` come from a `.zfi`, and `index.older_than_source` from a `.fai`. The FASTA changed after it was indexed. Run `z-fasta index` again.
+`index.source_size_mismatch` and `index.source_mtime_mismatch` come from a `.zfi`, and `index.older_than_source` from a `.fai`. The FASTA changed after it was indexed. `pair.header_mismatch` means the same: its size and time still match, but a record's header is not where the index has it. Run `z-fasta index` again.
 
 If a new `.fai` still counts as too old, the FASTA is dated in the future. Set its date to now with `touch example.fa` and make the `.fai` again, or use a `.zfi`, which does not mind.
 
 ### The index is damaged
 
-Any other `index.` code while reading, such as `index.truncated` or `index.invalid_magic`. `index.unsupported_version` means that another version of z-fasta wrote it. Either way, index the FASTA again. A `.zfi` that is present is always the one used, so a good `.fai` beside a damaged `.zfi` does not help until the `.zfi` is replaced or removed ([Index formats](Index-Formats#which-index-is-used)).
+Any other `index.` code while reading, such as `index.checksum_mismatch` or `index.truncated`. `index.unsupported_version` means that another version of z-fasta wrote it. Either way, index the FASTA again. A `.zfi` that is present is always the one used, so a good `.fai` beside a damaged `.zfi` does not help until the `.zfi` is replaced or removed ([Index formats](Index-Formats#which-index-is-used)).
 
 `index` replaces its file only when the new one is complete, so an interrupted run is not the cause. A copy that was cut short, or a failing disk, is more likely.
 

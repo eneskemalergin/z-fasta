@@ -189,7 +189,8 @@ if [[ -x "$bench/../zig-out/bin/z-fasta" ]]; then
     ln -s -- "$fa" "$work/bin/l.fa"
     "$bench/../zig-out/bin/z-fasta" index "$work/bin/l.fa" >/dev/null 2>&1
     [[ "$(python3 -I "$bench/lib/zfi.py" "$work/bin/l.fa.zfi" "$fa")" == accept ]] || fail 'zfi: a right index'
-    printf '\007' | dd of="$work/bin/l.fa.zfi" bs=1 seek=24 conv=notrunc status=none
+    # A length changed in two bytes, which keeps the record's check right.
+    python3 -I -c 'import sys; d = bytearray(open(sys.argv[1], "rb").read()); at = 48 + 16 * d[24]; d[at] ^= 1; d[at + 1] ^= 1; open(sys.argv[1], "wb").write(d)' "$work/bin/l.fa.zfi"
     [[ "$(python3 -I "$bench/lib/zfi.py" "$work/bin/l.fa.zfi" "$fa")" == 'wrong: record 1' ]] || fail 'zfi: a changed length'
     # Every option of validate on eighty proteins, and with a tool that drops --strict.
     awk 'BEGIN { srand(1); for (i = 0; i < 80; i++) { printf ">sp|P%d|X_HUMAN protein %d\n", i, i; for (l = 0; l < 4; l++) { s = ""; for (j = 0; j < 60; j++) s = s substr("ACDEFGHIKLMNPQRSTVWY", 1 + int(rand() * 20), 1); print s } } }' >"$work/bin/p.fa"

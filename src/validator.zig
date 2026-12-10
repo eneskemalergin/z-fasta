@@ -6,8 +6,8 @@
 //! `--fix` wraps at a fixed width, refuses content it cannot keep, and publishes atomically, from
 //! a regular file only if it is unchanged; after a failed `repair` the caller discards the output,
 //! and a failed `validate` reports what it examined. `--index` runs `index`'s scanner on the same
-//! windows and compares each record with the loaded index. `Pair` must not move once open, and
-//! the name set starts only once `Scan` has its final address, which its failures read.
+//! windows: a `.zfi` is compared in file order, then its name table; a `.fai` by name. `Pair` must
+//! not move once open, and the name set starts only once `Scan` has its final address.
 
 const std = @import("std");
 
@@ -201,6 +201,8 @@ const REPORT_CODES = [_]diagnostics.Code{
     .@"format.leading_bom",
     .@"format.missing_terminal_newline",
     .@"format.mixed_line_endings",
+    .@"pair.header_mismatch",
+    .@"pair.section_mismatch",
     .@"pair.record_missing_from_index",
     .@"pair.record_missing_from_fasta",
     .@"pair.sequence_length_mismatch",
@@ -589,6 +591,8 @@ comptime {
 }
 const NO_ENTRY = std.math.maxInt(u32);
 
+const LineRun = index_format.LineRun;
+
 const Pair = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -597,6 +601,7 @@ const Pair = struct {
     selection: index_format.IndexSelection,
     stream: *index_format.EntryStream,
     head: ?*const index_format.EntryStream.Entry = null,
+    name_table: ?index_format.NameTable.Builder = null,
     catalog: ?index_format.LoadedIndex = null,
     lookup: ?Lookup = null,
     scanner: fasta.RecordScannerWith(ScanDiag),
@@ -617,7 +622,12 @@ const Pair = struct {
         const stream = allocator.create(index_format.EntryStream) catch return failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = .reader_buffer, .requested_bytes = @sizeOf(index_format.EntryStream) } }, .stage = .allocate, .cause = .{ .zig = error.OutOfMemory } });
         errdefer allocator.destroy(stream);
         try stream.open(allocator, io, fasta_path, selection, failure);
-        const format: diagnostics.Format = if (stream.source == .zfi) .zfi else .fai;
+        errdefer stream.close();
+        const format: diagnostics.Format = if (stream.index.source == .zfi) .zfi else .fai;
+        const name_table = if (stream.recordCount()) |count|
+            index_format.NameTable.Builder.init(allocator, count) catch return failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = .name_map } }, .stage = .allocate, .at = .{ .source = .zfi }, .cause = .{ .zig = error.OutOfMemory } })
+        else
+            null;
         self.* = .{
             .allocator = allocator,
             .io = io,
@@ -625,11 +635,13 @@ const Pair = struct {
             .fasta_path = fasta_path,
             .selection = selection,
             .stream = stream,
+            .name_table = name_table,
             .scanner = .{ .allocator = allocator, .collect_side_tables = format == .zfi, .skip_long_names = true, .diag = .{ .failure = failure, .format = format } },
         };
     }
 
     fn deinit(self: *Pair) void {
+        if (self.name_table) |*table| table.deinit(self.allocator);
         self.stream.close();
         self.allocator.destroy(self.stream);
         self.scanner.name.deinit(self.allocator);
@@ -647,10 +659,15 @@ const Pair = struct {
     }
 
     fn source(self: *const Pair) diagnostics.SourceId {
-        return if (self.stream.source == .zfi) .zfi else .fai;
+        return if (self.stream.index.source == .zfi) .zfi else .fai;
     }
 
     fn associate(self: *Pair, name: []const u8, duplicate: bool) diagnostics.Error!Association {
+        if (self.name_table) |*table| {
+            const entry = try self.stream.next() orelse return .missing;
+            table.insert(name);
+            return .{ .entry = entry.record };
+        }
         if (self.lookup == null) {
             if (self.head == null) self.head = try self.stream.next();
             if (self.head) |head| {
@@ -675,7 +692,12 @@ const Pair = struct {
     }
 
     fn buildLookup(self: *Pair) diagnostics.Error!void {
-        self.catalog = try index_format.loadIndex(self.allocator, self.io, self.fasta_path, self.selection, .catalog, self.failure);
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const fai_path = switch (self.selection) {
+            .fai => |path| path,
+            else => std.fmt.bufPrint(&path_buffer, "{s}.fai", .{self.fasta_path}) catch return self.failure.fail(.{ .details = .{ .@"io.invalid_path" = .{ .reason = .too_long, .limit_bytes = path_buffer.len } }, .stage = .open, .at = .{ .source = .fai } }),
+        };
+        self.catalog = try index_format.loadIndex(self.allocator, self.io, self.fasta_path, .{ .fai = fai_path }, .catalog, self.failure);
         const catalog = &self.catalog.?;
         const entries = catalog.records.len();
         if (entries >= NO_ENTRY) return self.failure.fail(.{ .details = .{ .@"resource.capacity_limit_exceeded" = .{ .capacity_role = .name_map, .limit = NO_ENTRY - 1, .required = .{ .exact = entries } } }, .stage = .allocate, .at = .{ .source = self.source() } });
@@ -688,29 +710,23 @@ const Pair = struct {
         var entry = entries;
         while (entry > 0) {
             entry -= 1;
-            const slot = lookup.heads.getOrPutAssumeCapacity(catalog.recordName(entry).?);
+            const slot = lookup.heads.getOrPutAssumeCapacity(catalog.records.get(entry).getName(catalog.fai_data.?));
             lookup.next[entry] = if (slot.found_existing) slot.value_ptr.* else NO_ENTRY;
             slot.value_ptr.* = @intCast(entry);
         }
         lookup.taken.setRangeValue(.{ .start = 0, .end = self.taken_in_order }, true);
         self.lookup = lookup;
     }
-
-    fn sideTableDifference(self: *Pair, record: index_format.IndexRecord, observed: []const u8) diagnostics.Error!?diagnostics.SideTableMismatch {
-        const lines = (observed.len - @sizeOf(u64)) / @sizeOf(fasta.LineEntry);
-        const mapped: ?[]const index_format.SideTableLine = if (self.catalog) |*catalog| catalog.sideTableLines(record) else null;
-        const indexed: u64 = if (mapped) |table| table.len else try self.stream.sideLineCount(record);
-        for (0..@min(lines, indexed)) |k| {
-            const line = std.mem.bytesToValue(fasta.LineEntry, observed[@sizeOf(u64) + k * @sizeOf(fasta.LineEntry) ..][0..@sizeOf(fasta.LineEntry)]);
-            const entry = if (mapped) |table| table[k] else try self.stream.sideLine(record, k);
-            if (line.base_start != entry.base_start or line.byte_offset != entry.byte_offset or line.line_bytes != entry.line_bytes or line.line_bases != entry.line_bases) {
-                return .{ .indexed_lines = indexed, .observed_lines = lines, .line = k + 1 };
-            }
-        }
-        if (lines == indexed) return null;
-        return .{ .indexed_lines = indexed, .observed_lines = lines, .line = @min(lines, indexed) + 1 };
-    }
 };
+
+fn sideTableDifference(indexed: []const LineRun, observed: []const LineRun) ?diagnostics.SideTableMismatch {
+    const shared = @min(indexed.len, observed.len);
+    const same = for (indexed[0..shared], observed[0..shared], 0..) |a, b, i| {
+        if (!std.meta.eql(a, b)) break i;
+    } else shared;
+    if (same == indexed.len and same == observed.len) return null;
+    return .{ .indexed_entries = indexed.len, .observed_entries = observed.len, .entry = same + 1 };
+}
 
 const Scan = struct {
     allocator: std.mem.Allocator,
@@ -1325,21 +1341,30 @@ const Scan = struct {
             const lookup = &pair.lookup.?;
             for (0..catalog.records.len()) |entry| {
                 if (lookup.taken.isSet(entry)) continue;
-                const offset = if (pair.source() == .zfi) @sizeOf(index_format.ZfiHeader) + entry * index_format.ZFI_INDEX_RECORD_BYTES else catalog.records.get(entry).name_offset;
-                self.countMissingEntry(offset, entry + 1, catalog.recordName(entry).?);
+                const record = catalog.records.get(entry);
+                self.countMissingEntry(record.name_offset, entry + 1, record.getName(catalog.fai_data.?));
             }
             return;
         }
         if (pair.head) |head| self.countMissingEntry(head.offset, head.ordinal, head.name);
         pair.head = null;
         while (try pair.stream.next()) |entry| self.countMissingEntry(entry.offset, entry.ordinal, entry.name);
+        if (pair.name_table) |*table| {
+            if (pair.matched != pair.stream.recordCount().?) return;
+            if (try pair.stream.nameTableDifference(table.finish())) |at| self.countIndexFinding(.{ .@"pair.section_mismatch" = .{ .section = .name_table } }, at, null);
+        }
     }
 
     fn countMissingEntry(self: *Scan, offset: u64, ordinal: u64, name: []const u8) void {
-        const finding = &self.report.findings[comptime reportSlot(.@"pair.record_missing_from_fasta")];
+        const at = diagnostics.Reference{ .source = self.pair.?.source(), .location = .{ .offset = offset }, .record = ordinal };
+        self.countIndexFinding(.{ .@"pair.record_missing_from_fasta" = {} }, at, if (self.pair.?.name_table == null) .init(name) else null);
+    }
+
+    fn countIndexFinding(self: *Scan, details: diagnostics.Details, at: diagnostics.Reference, identifier: ?reporting.Identifier) void {
+        const finding = &self.report.findings[REPORT_SLOTS[@intFromEnum(std.meta.activeTag(details))].?];
         finding.occurrences += 1;
-        finding.records += 1;
-        if (finding.first == null) finding.first = .{ .details = .{ .@"pair.record_missing_from_fasta" = {} }, .at = .{ .source = self.pair.?.source(), .location = .{ .offset = offset }, .record = ordinal }, .identifier = .init(name) };
+        if (at.record != null) finding.records += 1;
+        if (finding.first == null) finding.first = .{ .details = details, .at = at, .identifier = identifier };
     }
 
     fn compareRecord(self: *Scan, record: fasta.ScannedRecord) anyerror!void {
@@ -1356,14 +1381,20 @@ const Scan = struct {
         };
         pair.matched += 1;
         if (entry.seq_len != record.seq_len) self.count(.{ .@"pair.sequence_length_mismatch" = .{ .indexed_length = entry.seq_len, .observed_length = record.seq_len } }, at);
-        if (entry.seq_offset != record.seq_offset) self.count(.{ .@"pair.sequence_offset_mismatch" = .{ .indexed_offset = entry.seq_offset, .observed_offset = record.seq_offset } }, at);
+        if (entry.seq_offset != record.seq_offset) {
+            self.count(.{ .@"pair.sequence_offset_mismatch" = .{ .indexed_offset = entry.seq_offset, .observed_offset = record.seq_offset } }, at);
+        } else if (pair.name_table != null and entry.name_offset != record.header_offset + 1) {
+            self.count(.{ .@"pair.header_mismatch" = {} }, at);
+        }
+        var storage: [2]LineRun = undefined;
+        const side_table: []const LineRun = if (pair.name_table == null or index_format.ZfiRecord.withoutSideTable(record) != null) &.{} else index_format.lineRuns(record, &storage);
         const indexed_layout: diagnostics.LineLayout = if (entry.isUniformWidth()) .uniform else .side_table;
-        const observed_layout: diagnostics.LineLayout = if (record.uses_uniform_formula) .uniform else .side_table;
+        const observed_layout: diagnostics.LineLayout = if (record.uses_uniform_formula and side_table.len == 0) .uniform else .side_table;
         const geometry_differs = indexed_layout == .uniform and (entry.line_bases != record.line_bases or entry.line_bytes != record.line_bytes);
         if (indexed_layout != observed_layout or geometry_differs) {
             self.count(.{ .@"pair.line_geometry_mismatch" = .{ .indexed_line_bases = entry.line_bases, .indexed_line_bytes = entry.line_bytes, .indexed_layout = indexed_layout, .observed_line_bases = record.line_bases, .observed_line_bytes = record.line_bytes, .observed_layout = observed_layout } }, at);
         } else if (indexed_layout == .side_table) {
-            if (try pair.sideTableDifference(entry, record.side_table)) |mismatch| self.count(.{ .@"pair.side_table_mismatch" = mismatch }, at);
+            if (sideTableDifference(entry.side_table, side_table)) |mismatch| self.count(.{ .@"pair.side_table_mismatch" = mismatch }, at);
         }
     }
 

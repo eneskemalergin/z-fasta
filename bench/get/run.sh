@@ -197,7 +197,7 @@ beyond	reject	plain	r1	40	50	a range past the end of the record
 unknown	reject	plain	nope	0	5	an unknown name
 oneunknown	reject	plain	badlist	-	-	an unknown name in a list of known ones
 cutindex	reject	cutindex	r2	0	5	an index cut short
-offindex	reject	offindex	r2	0	5	an index that points past the end of the file
+offindex	reject	offindex	r2	0	5	an index whose place for the record is damaged
 stale	reject	stale	r2	0	5	an index older than the FASTA
 clipped	policy	plain	r1	20	40	a range that runs 15 bases past the end
 dupname	policy	dupname	d	0	12	a name used by two records, 4 and 12 bases
@@ -211,7 +211,8 @@ unknown	request.sequence_not_found
 oneunknown	request.sequence_not_found
 cutindex	index.truncated
 z-fasta-fai:cutindex	index.fai.field_missing
-offindex	index.sequence_offset_out_of_bounds
+offindex	index.checksum_mismatch
+z-fasta-fai:offindex	index.sequence_offset_out_of_bounds
 stale	index.source_size_mismatch
 z-fasta-fai:stale	index.older_than_source
 CODES
@@ -249,12 +250,14 @@ make_get_edges() {
     for f in across:TACGGT last:A colon:CCCG crlf:TACGGT lower:gtnnGT 'symbols:MKV*-LLA' 'listed:TTACAGA CCCC CGG' cutindex:GATTA offindex:GATTA stale:GATTA; do
         python3 -I "$BENCH/lib/requests.py" --sum ${f#*:} >"$e/${f%%:*}.sum"
     done
-    # The .zfi of each file, then the same damage: cut in half, and a record
-    # that points past the end (byte 64 starts the third record's offset).
+    # The .zfi of each file, then the same damage: cut in half, and a wrong
+    # place for the third record. Byte 24 holds the number of sections, and the
+    # records, 16 bytes each, follow the list of sections and its check.
     for f in $files; do rm -f -- "$(zfi_link "$e/z-fasta/$f.fa").key"; printf '%s\n' "$e/z-fasta/$f.fa"; done | make_zfi 2>/dev/null
     zfi="$(zfi_link "$e/z-fasta/cutindex.fa").zfi"
     truncate -s "$(($(stat -c%s -- "$zfi") / 2))" -- "$zfi"
-    printf '\377\377\377' | dd of="$(zfi_link "$e/z-fasta/offindex.fa").zfi" bs=1 seek=64 conv=notrunc status=none
+    zfi="$(zfi_link "$e/z-fasta/offindex.fa").zfi"
+    printf '\377\377\377' | dd of="$zfi" bs=1 seek="$((40 + 16 * $(od -An -tu4 -j24 -N4 -- "$zfi") + 32))" conv=notrunc status=none
     # The FASTA of the stale case gained a line after its indexes were made.
     for lane in "${LANES[@]}"; do
         touch -d '1 hour ago' -- "$e/$lane/stale.fa.fai"

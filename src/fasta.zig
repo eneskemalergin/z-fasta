@@ -432,7 +432,7 @@ pub const RecordReader = struct {
     }
 };
 
-pub const LineEntry = extern struct {
+pub const LineRun = extern struct {
     base_start: u64,
     byte_offset: u64,
     line_bytes: u32,
@@ -448,9 +448,9 @@ pub const ScannedRecord = struct {
     line_bases: u32,
     line_bytes: u32,
     uses_uniform_formula: bool,
-    side_table: []const u8,
-    nonuniform_reason: diagnostics.NonuniformReason,
-    nonuniform_line: ?diagnostics.Geometry,
+    side_table: []const LineRun = &.{},
+    nonuniform_reason: diagnostics.NonuniformReason = .nonuniform_layout,
+    nonuniform_line: ?diagnostics.Geometry = null,
 };
 
 pub fn RecordScannerWith(comptime Diag: type) type {
@@ -488,19 +488,14 @@ pub fn RecordScannerWith(comptime Diag: type) type {
         pending_pre_lf_bytes: u32 = 0,
         pending_pre_lf_ends_with_cr: bool = false,
         pending_line_file_offset: u64 = 0,
-        side_table: std.ArrayList(u8) = .empty,
-        side_base_start: u64 = 0,
+        side_table: std.ArrayList(LineRun) = .empty,
+        side_table_bases: u64 = 0,
+        side_table_end: u64 = 0,
         side_table_active: bool = false,
-        deferred_side_line: ?struct {
-            bases: u32,
-            actual_bytes: u32,
-            line_file_offset: u64,
-        } = null,
-        deferred_short_tail: ?struct {
-            bases: u32,
-            actual_bytes: u32,
-            line_file_offset: u64,
-        } = null,
+        first_uniform_line: ?SideLine = null,
+        deferred_short_tail: ?SideLine = null,
+
+        const SideLine = struct { bases: u32, bytes: u32, offset: u64 };
 
         fn recordDiagnostics(self: *const Self) Diag {
             var diag = self.diag;
@@ -509,27 +504,12 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             return diag;
         }
 
-        fn ensureSideTableHeader(self: *Self) !void {
-            if (self.side_table.items.len >= @sizeOf(u64)) return;
-            var line_count: u64 = 0;
-            self.side_table.appendSlice(self.allocator, std.mem.asBytes(&line_count)) catch return self.recordDiagnostics().oom(.side_tables, @sizeOf(u64));
-        }
-
-        fn activateSideTable(self: *Self, lines_to_materialize: u64) !void {
+        fn activateSideTable(self: *Self, uniform_lines: u64) !void {
             if (self.side_table_active) return;
             self.side_table_active = true;
-            try self.ensureSideTableHeader();
-            if (lines_to_materialize == 0) {
-                self.deferred_side_line = null;
-                return;
-            }
-            const first = self.deferred_side_line orelse return self.recordDiagnostics().consistency(.missing_side_table);
-            var i: u64 = 0;
-            while (i < lines_to_materialize) : (i += 1) {
-                const off = first.line_file_offset + i * @as(u64, first.actual_bytes);
-                try self.appendSideTableLine(first.bases, first.actual_bytes, off);
-            }
-            self.deferred_side_line = null;
+            if (uniform_lines == 0) return;
+            const first = self.first_uniform_line orelse return self.recordDiagnostics().consistency(.missing_side_table);
+            try self.appendLines(first, uniform_lines);
         }
 
         fn startHeader(self: *Self, header_start_offset: u64) !void {
@@ -548,42 +528,27 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             self.line_builder = .{};
             self.clearPendingLine();
             self.pending_line_file_offset = 0;
-            self.side_base_start = 0;
+            self.side_table_bases = 0;
+            self.side_table_end = 0;
             self.side_table.clearRetainingCapacity();
             self.side_table_active = false;
-            self.deferred_side_line = null;
+            self.first_uniform_line = null;
             self.deferred_short_tail = null;
         }
 
-        fn appendSideTableLine(
-            self: *Self,
-            bases: u32,
-            actual_bytes: u32,
-            line_file_offset: u64,
-        ) !void {
-            const entry = LineEntry{
-                .base_start = self.side_base_start,
-                .byte_offset = line_file_offset,
-                .line_bytes = actual_bytes,
-                .line_bases = bases,
-            };
-            self.side_table.appendSlice(self.allocator, std.mem.asBytes(&entry)) catch return self.recordDiagnostics().oom(.side_tables, @sizeOf(LineEntry));
-            self.side_base_start += bases;
-        }
-
-        fn appendDeferredTailAndLine(
-            self: *Self,
-            metrics_line_count: u64,
-            bases: u32,
-            actual_bytes: u32,
-            line_file_offset: u64,
-        ) !void {
-            const short = self.deferred_short_tail orelse return self.recordDiagnostics().consistency(.missing_side_table);
-            self.deferred_short_tail = null;
-            if (metrics_line_count < 2) return self.recordDiagnostics().consistency(.missing_side_table);
-            try self.activateSideTable(metrics_line_count - 2);
-            try self.appendSideTableLine(short.bases, short.actual_bytes, short.line_file_offset);
-            try self.appendSideTableLine(bases, actual_bytes, line_file_offset);
+        fn appendLines(self: *Self, line: SideLine, count: u64) !void {
+            const continues = if (self.side_table.getLastOrNull()) |run|
+                line.offset == self.side_table_end and line.bases == run.line_bases and line.bytes == run.line_bytes
+            else
+                false;
+            if (!continues) self.side_table.append(self.allocator, .{
+                .base_start = self.side_table_bases,
+                .byte_offset = line.offset,
+                .line_bytes = line.bytes,
+                .line_bases = line.bases,
+            }) catch return self.recordDiagnostics().oom(.side_tables, @sizeOf(LineRun));
+            self.side_table_bases += count * line.bases;
+            self.side_table_end = line.offset + count * line.bytes;
         }
 
         fn recordSequenceLine(
@@ -607,19 +572,17 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             const dense = metrics.first_content_dense and isDenseLineGeometry(metrics.line_bases, metrics.line_bytes);
             const can_use_formula = metrics.is_uniform_width and matches_stride and dense;
 
+            const line = SideLine{ .bases = bases, .bytes = actual_bytes, .offset = line_file_offset };
             if (can_use_formula) {
-                if (metrics.line_count == 1) {
-                    self.deferred_side_line = .{
-                        .bases = bases,
-                        .actual_bytes = actual_bytes,
-                        .line_file_offset = line_file_offset,
-                    };
-                }
+                if (metrics.line_count == 1) self.first_uniform_line = line;
                 return;
             }
 
-            if (self.deferred_short_tail != null) {
-                try self.appendDeferredTailAndLine(metrics.line_count, bases, actual_bytes, line_file_offset);
+            if (self.deferred_short_tail) |short| {
+                self.deferred_short_tail = null;
+                try self.activateSideTable(metrics.line_count - 2);
+                try self.appendLines(short, 1);
+                try self.appendLines(line, 1);
                 return;
             }
 
@@ -630,16 +593,12 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                 content_len <= self.line_builder.first_content_len and
                 actual_bytes <= self.line_builder.first_actual_bytes + 1;
             if (short_ok_if_final) {
-                self.deferred_short_tail = .{
-                    .bases = bases,
-                    .actual_bytes = actual_bytes,
-                    .line_file_offset = line_file_offset,
-                };
+                self.deferred_short_tail = line;
                 return;
             }
 
             try self.activateSideTable(metrics.line_count - 1);
-            try self.appendSideTableLine(bases, actual_bytes, line_file_offset);
+            try self.appendLines(line, 1);
         }
 
         fn noteSeqOffset(self: *Self, line_file_offset: u64) void {
@@ -678,6 +637,19 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             self.line_builder.pending_has_lf = true;
             self.line_builder.have_pending = true;
             self.at_line_start = true;
+        }
+
+        fn extendLastRun(self: *Self, data: []const u8, offset: u64) !usize {
+            const run = self.side_table.getLastOrNull() orelse return 0;
+            if (offset != self.side_table_end or self.side_table_bases - run.base_start < 2 * @as(u64, run.line_bases)) return 0;
+            const dense = countDenseLines(Bases, data, 0, run.line_bases, run.line_bytes, self.dense_block_lines);
+            self.dense_block_lines = dense.block_lines;
+            if (dense.lines == 0) return 0;
+            try self.appendLines(.{ .bases = run.line_bases, .bytes = run.line_bytes, .offset = offset }, dense.lines);
+            self.line_builder.metrics.seq_len += dense.lines * @as(u64, run.line_bases);
+            self.line_builder.metrics.line_count += dense.lines;
+            self.line_builder.blank_after_bases = false;
+            return dense.lines * @as(usize, run.line_bytes);
         }
 
         fn ingestSequenceLine(
@@ -769,26 +741,15 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                 return;
             }
 
-            var side_table_slice: []const u8 = &.{};
-            if (seq_info.uses_uniform_formula) {
-                self.deferred_short_tail = null;
-            } else if (self.collect_side_tables) {
+            if (!seq_info.uses_uniform_formula and self.collect_side_tables and !self.side_table_active) {
                 if (self.deferred_short_tail) |short| {
-                    if (!self.side_table_active) {
-                        if (metrics.line_count < 1) return self.recordDiagnostics().consistency(.missing_side_table);
-                        try self.activateSideTable(metrics.line_count - 1);
-                        try self.appendSideTableLine(short.bases, short.actual_bytes, short.line_file_offset);
-                    }
-                    self.deferred_short_tail = null;
-                } else if (!self.side_table_active) {
+                    try self.activateSideTable(metrics.line_count - 1);
+                    try self.appendLines(short, 1);
+                } else {
                     try self.activateSideTable(metrics.line_count);
                 }
-                if (!self.side_table_active) {
-                    return self.recordDiagnostics().consistency(.missing_side_table);
-                }
-                @memcpy(self.side_table.items[0..@sizeOf(u64)], std.mem.asBytes(&metrics.line_count));
-                side_table_slice = self.side_table.items;
             }
+            self.deferred_short_tail = null;
             if (self.name_too_long) return;
             try emit(ctx, .{
                 .name = self.name.items,
@@ -799,7 +760,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                 .line_bases = metrics.line_bases,
                 .line_bytes = metrics.line_bytes,
                 .uses_uniform_formula = seq_info.uses_uniform_formula,
-                .side_table = side_table_slice,
+                .side_table = self.side_table.items,
                 .nonuniform_reason = if (!metrics.first_content_dense) .sequence_whitespace else self.line_builder.nonuniform_reason,
                 .nonuniform_line = if (!metrics.first_content_dense) null else self.line_builder.nonuniform_line,
             });
@@ -830,9 +791,6 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                 .line_bases = record.line_bases,
                 .line_bytes = record.line_bases + 1,
                 .uses_uniform_formula = true,
-                .side_table = &.{},
-                .nonuniform_reason = .nonuniform_layout,
-                .nonuniform_line = null,
             });
             return record.next_header;
         }
@@ -939,6 +897,14 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                             );
                             return;
                         }
+                    }
+                }
+
+                if (state.at_line_start) {
+                    const taken = try state.extendLastRun(data[i..], file_offset + i);
+                    if (taken != 0) {
+                        i += taken;
+                        continue;
                     }
                 }
 

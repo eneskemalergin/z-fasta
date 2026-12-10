@@ -1,165 +1,210 @@
 //! Loads and checks `.zfi` and `.fai` sidecars; owns the `.zfi` byte layout and `LoadedIndex`.
 //! A present `.zfi` wins, else `.fai`, unless one is selected. A `.zfi` fails when its stored
-//! FASTA size or mtime differs, a `.fai` when it is older than the FASTA. `.zfi` version 2 is
-//! little-endian and read in place: header, 24-byte records, side tables, name blob, name table
-//! (slot placement is part of the format), FASTA mtime, blob length. Records are checked at load
-//! (`catalog`, `stats_scan`) or when first reached. Loaders never reset the `Failure`.
-//! `LoadedIndex.deinit` releases the FASTA, mappings, and arena, which names and records borrow;
-//! a `requested` load borrows the caller's names, and prefetched lookups the request names until
-//! `clearPrefetch`. `ZfiOnDemand` and an open `EntryStream` must not move. A stream entry lasts
-//! until the next call; after `openWithFasta` a `.zfi` entry has no name, so call `entryName`.
+//! FASTA size or mtime differs, a `.fai` when it is older than the FASTA. `.zfi` version 3 is
+//! little-endian: a header that lists the sections and carries a check, 16-byte records, side
+//! tables, and the name table, whose slot placement is part of the format. It stores no names: a
+//! table entry is a claim, and only the header line in the FASTA proves it. A name read there
+//! lasts until the next lookup; records and side tables last until `LoadedIndex.deinit`, which
+//! releases the FASTA too, and in an `EntryStream` until the next entry. Loaders never reset the
+//! `Failure`; an open `EntryStream` must not move. `Zfi.facts` is inline because handing back its
+//! 48-byte result through memory costs more than the rest of the call.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const fasta = @import("fasta.zig");
 const platform = @import("platform.zig");
 pub const diagnostics = @import("diagnostics");
 
-pub const ZFI_MAGIC: [4]u8 = .{ 'Z', 'F', 'I', 0x02 };
+pub const LineRun = fasta.LineRun;
 
-pub const MAX_SIDE_TABLE_OFFSET = (1 << 39) - 1;
-pub const MAX_ZFI_SOURCE_OFFSET = (1 << 48) - 1;
-pub const MAX_ZFI_NAME_OFFSET = (1 << 40) - 1;
+pub const ZFI_MAGIC: [4]u8 = .{ 'Z', 'F', 'I', 0x03 };
 
-pub const ZFI_NAME_FOOTER_MAGIC: [4]u8 = .{ 'Z', 'F', 'N', 'M' };
+pub const MAX_ZFI_SOURCE_BYTES = (1 << 44) - 1;
 
-pub const ZFI_HEADER_BYTES: usize = 16;
-pub const ZFI_INDEX_RECORD_BYTES: usize = 24;
-pub const ZFI_SIDE_TABLE_LINE_BYTES: usize = 24;
+pub const ZfiHeader = extern struct {
+    magic: [4]u8 = ZFI_MAGIC,
+    record_count: u32,
+    source_size: u64,
+    source_mtime_ns: u64,
+    section_count: u32 = SECTIONS.len,
+    zero: u32 = 0,
+};
 
-pub const ZFI_NAME_FOOTER_BYTES: usize = 12;
+pub const ZfiSection = extern struct {
+    tag: [4]u8,
+    zero: u32 = 0,
+    length: u64,
+};
 
-pub const ZFI_SOURCE_ID_MAGIC: [4]u8 = .{ 'Z', 'F', 'I', 'D' };
-pub const ZFI_SOURCE_ID_BYTES: usize = 12;
+const Section = diagnostics.Section;
 
-pub fn encodeZfiNameFooter(name_blob_len: u64) [ZFI_NAME_FOOTER_BYTES]u8 {
-    var out: [ZFI_NAME_FOOTER_BYTES]u8 = undefined;
-    @memcpy(out[0..4], &ZFI_NAME_FOOTER_MAGIC);
-    std.mem.writeInt(u64, out[4..12], name_blob_len, .little);
-    return out;
+const SECTIONS = [_]struct { id: Section, tag: [4]u8 }{
+    .{ .id = .records, .tag = "RECS".* },
+    .{ .id = .side_tables, .tag = "SIDE".* },
+    .{ .id = .name_table, .tag = "NAME".* },
+};
+
+pub const ZFI_FRONT_BYTES = @sizeOf(ZfiHeader) + SECTIONS.len * @sizeOf(ZfiSection) + @sizeOf(u64);
+
+pub const SectionLengths = [SECTIONS.len]u64;
+
+pub fn encodeZfiFront(record_count: u32, source_size: u64, source_mtime_ns: u64, lengths: SectionLengths) [ZFI_FRONT_BYTES]u8 {
+    var front: [ZFI_FRONT_BYTES]u8 = undefined;
+    const header = ZfiHeader{ .record_count = record_count, .source_size = source_size, .source_mtime_ns = source_mtime_ns };
+    front[0..@sizeOf(ZfiHeader)].* = std.mem.toBytes(header);
+    for (SECTIONS, lengths, 0..) |section, length, i| {
+        front[@sizeOf(ZfiHeader) + i * @sizeOf(ZfiSection) ..][0..@sizeOf(ZfiSection)].* = std.mem.toBytes(ZfiSection{ .tag = section.tag, .length = length });
+    }
+    const check_start = ZFI_FRONT_BYTES - @sizeOf(u64);
+    std.mem.writeInt(u64, front[check_start..], checksum(0, front[0..check_start]), .little);
+    return front;
 }
 
-pub fn encodeZfiSourceId(source_mtime_ns: u64) [ZFI_SOURCE_ID_BYTES]u8 {
-    var out: [ZFI_SOURCE_ID_BYTES]u8 = undefined;
-    @memcpy(out[0..4], &ZFI_SOURCE_ID_MAGIC);
-    std.mem.writeInt(u64, out[4..12], source_mtime_ns, .little);
-    return out;
+pub fn sectionPadding(length: u64) u64 {
+    return std.mem.alignForward(u64, length, SECTION_ALIGNMENT) - length;
 }
 
 pub fn timestampToNs(ts: std.Io.Timestamp) error{TimestampOutOfRange}!u64 {
     return std.math.cast(u64, ts.nanoseconds) orelse error.TimestampOutOfRange;
 }
 
-pub const ZfiHeader = extern struct {
-    magic: [4]u8,
-    record_count: u32,
-    source_size: u64,
+pub const ZfiRecord = extern struct {
+    words: [2]u64,
+
+    pub const Facts = struct {
+        header_offset: u64,
+        seq_len: u64,
+        shape: union(enum) { lines: Lines, side_table: u64 },
+
+        fn bytesOnDisk(self: Facts) u64 {
+            const lines = switch (self.shape) {
+                .lines => |lines| lines,
+                .side_table => return std.math.maxInt(u64),
+            };
+            return lines.gap + self.seq_len + self.seq_len / @max(lines.line_bases, 1) * (1 + @as(u64, @intFromBool(lines.crlf)));
+        }
+    };
+    pub const Lines = struct { gap: u64, line_bases: u64, crlf: bool };
+
+    const OFFSET_BITS = 44;
+    const LENGTH_BITS = 40;
+    const GAP_BITS = 16;
+    const SHAPE_BITS = 34;
+    const SHAPE_LOW_BITS = 64 - OFFSET_BITS;
+    const CRLF_BIT = 54;
+    const SIDE_TABLE_BIT = 55;
+    const CHECK = 0xA5;
+
+    pub const MAX_SEQUENCE_LENGTH = low(LENGTH_BITS);
+    pub const MAX_GAP = low(GAP_BITS);
+    pub const MAX_LINE_BASES = low(SHAPE_BITS - GAP_BITS);
+    pub const MAX_SIDE_TABLE_OFFSET = low(SHAPE_BITS) * SECTION_ALIGNMENT;
+
+    fn low(comptime bits: u6) u64 {
+        return (1 << bits) - 1;
+    }
+
+    pub fn encode(facts: Facts) ?ZfiRecord {
+        if (facts.header_offset > MAX_ZFI_SOURCE_BYTES or facts.seq_len > MAX_SEQUENCE_LENGTH) return null;
+        const shape: u64, const flags: u64 = switch (facts.shape) {
+            .lines => |lines| lines: {
+                const line_bases = if (facts.seq_len <= lines.line_bases) 0 else lines.line_bases;
+                if (lines.gap > MAX_GAP or line_bases > MAX_LINE_BASES) return null;
+                break :lines .{ lines.gap | line_bases << GAP_BITS, @as(u64, @intFromBool(lines.crlf)) << CRLF_BIT };
+            },
+            .side_table => |offset| table: {
+                std.debug.assert(offset % SECTION_ALIGNMENT == 0);
+                if (offset > MAX_SIDE_TABLE_OFFSET) return null;
+                break :table .{ offset / SECTION_ALIGNMENT, 1 << SIDE_TABLE_BIT };
+            },
+        };
+        var words = [2]u64{ facts.header_offset | shape << OFFSET_BITS, facts.seq_len | shape >> SHAPE_LOW_BITS << LENGTH_BITS | flags };
+        words[1] |= @as(u64, parity(words) ^ CHECK) << 56;
+        return .{ .words = words };
+    }
+
+    pub fn withoutSideTable(record: fasta.ScannedRecord) ?ZfiRecord {
+        if (!record.uses_uniform_formula) return null;
+        return encode(.{ .header_offset = record.header_offset, .seq_len = record.seq_len, .shape = .{ .lines = .{
+            .gap = record.seq_offset - record.header_offset,
+            .line_bases = record.line_bases,
+            .crlf = record.line_bytes - record.line_bases == 2,
+        } } });
+    }
+
+    pub fn decode(self: ZfiRecord) ?Facts {
+        const words = self.words;
+        if (parity(words) != CHECK) return null;
+        const shape = words[0] >> OFFSET_BITS | (words[1] >> LENGTH_BITS & low(SHAPE_BITS - SHAPE_LOW_BITS)) << SHAPE_LOW_BITS;
+        const seq_len = words[1] & MAX_SEQUENCE_LENGTH;
+        const line_bases = shape >> GAP_BITS;
+        return .{
+            .header_offset = words[0] & MAX_ZFI_SOURCE_BYTES,
+            .seq_len = seq_len,
+            .shape = if (words[1] >> SIDE_TABLE_BIT & 1 != 0)
+                .{ .side_table = shape * SECTION_ALIGNMENT }
+            else
+                .{ .lines = .{ .gap = shape & MAX_GAP, .line_bases = if (line_bases == 0) seq_len else line_bases, .crlf = words[1] >> CRLF_BIT & 1 != 0 } },
+        };
+    }
+
+    fn parity(words: [2]u64) u8 {
+        const bytes: @Vector(16, u8) = @bitCast(words);
+        return @reduce(.Xor, bytes);
+    }
 };
 
-pub const SideTableLine = extern struct {
-    base_start: u64,
-    byte_offset: u64,
-    line_bytes: u32,
-    line_bases: u32,
+pub const SideTableHead = extern struct {
+    check: u64,
+    run_count: u64,
+
+    pub fn of(runs: []const LineRun) SideTableHead {
+        return .{ .check = checksum(runs.len, std.mem.sliceAsBytes(runs)), .run_count = runs.len };
+    }
 };
 
-pub const IndexRecord = extern struct {
-    name_offset: u64,
-    name_len: u16,
-    flags_and_offset: [6]u8 = .{0} ** 6,
+pub fn lineRuns(record: fasta.ScannedRecord, storage: *[2]LineRun) []const LineRun {
+    if (!record.uses_uniform_formula) return record.side_table;
+    const last_line = (record.seq_len - 1) % record.line_bases + 1;
+    const lines = (record.seq_len - last_line) / record.line_bases;
+    storage.* = .{
+        .{ .base_start = 0, .byte_offset = record.seq_offset, .line_bytes = record.line_bytes, .line_bases = record.line_bases },
+        .{ .base_start = record.seq_len - last_line, .byte_offset = record.seq_offset + lines * record.line_bytes, .line_bytes = @intCast(last_line), .line_bases = @intCast(last_line) },
+    };
+    return storage[@intFromBool(lines == 0)..];
+}
+
+pub const IndexRecord = struct {
+    name_offset: u64 = 0,
+    name_len: u16 = 0,
     seq_offset: u64,
     seq_len: u64,
     line_bases: u32,
     line_bytes: u32,
+    side_table: []const LineRun = &.{},
 
     pub fn getName(self: IndexRecord, data: []const u8) []const u8 {
-        return data[self.name_offset..][0..self.name_len];
+        return data[@intCast(self.name_offset)..][0..self.name_len];
     }
 
     pub fn isUniformWidth(self: IndexRecord) bool {
-        return (self.flags_and_offset[0] & NON_UNIFORM_WIDTH_FLAG) == 0;
-    }
-
-    pub fn sideTableOffset(self: IndexRecord) u64 {
-        var offset: u64 = 0;
-        inline for (0..SIDE_TABLE_OFFSET_BYTES) |i| {
-            offset |= @as(u64, self.flags_and_offset[i + 1]) << (i * 8);
-        }
-        return offset;
-    }
-
-    pub fn markNonUniform(self: *IndexRecord, offset: u64) !void {
-        if (offset > MAX_SIDE_TABLE_OFFSET) return error.SideTableOffsetTooLarge;
-        self.flags_and_offset = .{0} ** 6;
-        self.flags_and_offset[0] = NON_UNIFORM_WIDTH_FLAG;
-        inline for (0..SIDE_TABLE_OFFSET_BYTES) |i| {
-            self.flags_and_offset[i + 1] = @intCast((offset >> (i * 8)) & 0xff);
-        }
-    }
-};
-
-pub fn encodeZfiHeader(header: ZfiHeader) [ZFI_HEADER_BYTES]u8 {
-    var out: [ZFI_HEADER_BYTES]u8 = undefined;
-    @memcpy(out[0..4], &header.magic);
-    std.mem.writeInt(u32, out[4..8], header.record_count, .little);
-    std.mem.writeInt(u64, out[8..16], header.source_size, .little);
-    return out;
-}
-
-pub const ZfiRecord = extern struct {
-    words: [3]u64,
-
-    pub fn encode(rec: IndexRecord) ZfiRecord {
-        std.debug.assert(rec.seq_offset <= MAX_ZFI_SOURCE_OFFSET and rec.seq_len <= MAX_ZFI_SOURCE_OFFSET and rec.name_offset <= MAX_ZFI_NAME_OFFSET);
-        const layout: u64 = if (rec.isUniformWidth()) blk: {
-            std.debug.assert(rec.line_bytes >= rec.line_bases and rec.line_bytes - rec.line_bases <= 127);
-            break :blk @as(u64, rec.line_bases) | @as(u64, rec.line_bytes - rec.line_bases) << 32;
-        } else rec.sideTableOffset() | 1 << 39;
-        return .{ .words = .{
-            rec.seq_offset | @as(u64, rec.name_len) << 48,
-            rec.seq_len | rec.name_offset << 48,
-            rec.name_offset >> 16 | layout << 24,
-        } };
-    }
-
-    pub fn decode(self: ZfiRecord) IndexRecord {
-        const w = self.words;
-        var rec = IndexRecord{
-            .name_offset = w[1] >> 48 | (w[2] & 0xFF_FFFF) << 16,
-            .name_len = @truncate(w[0] >> 48),
-            .seq_offset = w[0] & MAX_ZFI_SOURCE_OFFSET,
-            .seq_len = w[1] & MAX_ZFI_SOURCE_OFFSET,
-            .line_bases = 0,
-            .line_bytes = 0,
-        };
-        const layout = w[2] >> 24;
-        if (layout >> 39 == 0) {
-            rec.line_bases = @truncate(layout);
-            rec.line_bytes = rec.line_bases +| @as(u32, @intCast(layout >> 32 & 0x7F));
-        } else {
-            rec.markNonUniform(layout & MAX_SIDE_TABLE_OFFSET) catch unreachable;
-        }
-        return rec;
+        return self.side_table.len == 0;
     }
 };
 
 pub const Records = union(enum) {
-    mapped: []const ZfiRecord,
     owned: []const IndexRecord,
     on_demand: usize,
 
     pub fn len(self: Records) usize {
         return switch (self) {
             .on_demand => |count| count,
-            inline else => |items| items.len,
+            .owned => |items| items.len,
         };
     }
 
     pub fn get(self: Records, index: usize) IndexRecord {
-        return switch (self) {
-            .mapped => |items| items[index].decode(),
-            .owned => |items| items[index],
-            .on_demand => unreachable,
-        };
+        return self.owned[index];
     }
 };
 
@@ -182,6 +227,41 @@ pub const NameTable = struct {
 
     fn fingerprint(name_hash: u64, ordinal_bits: u6) u64 {
         return name_hash & ((@as(u64, 1) << @intCast(32 - @as(u7, ordinal_bits))) - 1);
+    }
+
+    const BLOCK_BYTES = 512;
+    const BLOCK_CHECK_BYTES = @sizeOf(u64);
+    const BLOCK_SLOTS = (BLOCK_BYTES - BLOCK_CHECK_BYTES) / @sizeOf(u32);
+
+    pub fn storedBytes(record_count: u64) u64 {
+        const slots = slotCount(record_count);
+        return slots * @sizeOf(u32) + (slots + BLOCK_SLOTS - 1) / BLOCK_SLOTS * BLOCK_CHECK_BYTES;
+    }
+
+    pub fn write(slots: []const u32, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        var blocks = std.mem.window(u32, slots, BLOCK_SLOTS, BLOCK_SLOTS);
+        var index: u64 = 0;
+        while (blocks.next()) |block| : (index += 1) {
+            const bytes = std.mem.sliceAsBytes(block);
+            try writer.writeInt(u64, checksum(index, bytes), .little);
+            try writer.writeAll(bytes);
+        }
+    }
+
+    fn checkedSlots(block: []const u8, index: u64) ?[]const u8 {
+        const slots = block[BLOCK_CHECK_BYTES..];
+        return if (checksum(index, slots) == std.mem.readInt(u64, block[0..BLOCK_CHECK_BYTES], .little)) slots else null;
+    }
+
+    const Entry = struct { ordinal: usize, fingerprint: u64 };
+
+    fn entryOf(slot_value: u32, record_count: u64) error{DamagedSlot}!?Entry {
+        if (slot_value == 0) return null;
+        const ordinal_bits = ordinalBits(record_count);
+        const value: u64 = slot_value;
+        const ordinal_plus_one = value & ((@as(u64, 1) << ordinal_bits) - 1);
+        if (ordinal_plus_one == 0 or ordinal_plus_one > record_count) return error.DamagedSlot;
+        return .{ .ordinal = @intCast(ordinal_plus_one - 1), .fingerprint = value >> ordinal_bits };
     }
 
     pub const Builder = struct {
@@ -303,136 +383,114 @@ pub const LoadMode = union(enum) {
     catalog,
     stats_scan,
     requested: []const []const u8,
-    stream: StreamTarget,
+    stream,
     on_access,
 };
 
-const StreamTarget = struct { entries: *EntryStream, check_name_table: bool = true };
+pub const NameClaim = struct {
+    state: enum { unknown, missing, by_hash, proven } = .unknown,
+    ordinal: u32 = 0,
+    record: ?ZfiRecord = null,
+
+    pub fn headerOffset(self: NameClaim) ?u64 {
+        const facts = (self.record orelse return null).decode() orelse return null;
+        return facts.header_offset;
+    }
+};
 
 pub const LoadedIndex = struct {
     io: std.Io,
     fasta_file: std.Io.File,
-    zfi_map: ?std.Io.File.MemoryMap = null,
-    fai_map: ?std.Io.File.MemoryMap = null,
+    fasta_size: u64,
+    source: IndexSource,
     records: Records,
+    arena: std.heap.ArenaAllocator,
+    zfi: ?*Zfi = null,
+    fai_file: ?std.Io.File = null,
+    fai_map: ?std.Io.File.MemoryMap = null,
+    fai_data: ?platform.MappedBytes = null,
+    fai_lines: []const FaiLine = &.{},
+    checked_records: []usize = &.{},
     name_map: ?std.StringHashMapUnmanaged(u32) = null,
     name_slices: []const []const u8 = &.{},
-    name_blob: ?[]const u8 = null,
-    fai_data: ?platform.MappedBytes = null,
-    fasta_size: u64,
-    zfi_data: ?[]align(@alignOf(SideTableLine)) const u8,
-    zfi_side_start: usize = 0,
-    zfi_side_end: usize = 0,
-    name_table: []const u8 = &.{},
-    name_table_offset: usize = 0,
-    on_demand: ?*ZfiOnDemand = null,
-    checked_records: []usize = &.{},
-    fai_lines: []const FaiLine = &.{},
-    source: IndexSource,
-    arena: std.heap.ArenaAllocator,
 
     pub const IndexSource = enum { zfi, fai };
 
-    pub fn checkedRecord(self: *const LoadedIndex, rec_idx: usize, failure: *diagnostics.Failure) diagnostics.Error!IndexRecord {
-        var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi } };
-        if (self.on_demand) |zfi| return zfi.checked(rec_idx, &context);
-        if (self.fai_lines.len != 0) return self.checkedFaiRecord(rec_idx, &context);
-        const rec = self.records.get(rec_idx);
-        if (self.checked_records.len == 0) return rec;
-        const word = &self.checked_records[rec_idx / @bitSizeOf(usize)];
-        const bit = @as(usize, 1) << @intCast(rec_idx % @bitSizeOf(usize));
-        if (word.* & bit != 0) return rec;
-        _ = try checkZfiRecord(self.zfi_data.?, rec, rec_idx, self.fasta_size, self.name_blob.?.len, self.zfi_side_start, self.zfi_side_end, &context);
-        word.* |= bit;
-        return rec;
+    pub fn deinit(self: *LoadedIndex) void {
+        if (self.zfi) |zfi| zfi.destroy();
+        if (self.fai_map) |*map| map.destroy(self.io);
+        if (self.fai_file) |file| file.close(self.io);
+        self.arena.deinit();
+        self.fasta_file.close(self.io);
+    }
+
+    pub fn checkedRecord(self: *const LoadedIndex, ordinal: usize, failure: *diagnostics.Failure) diagnostics.Error!IndexRecord {
+        if (self.zfi) |zfi| {
+            var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi } };
+            return zfi.locate(ordinal, try zfi.facts(ordinal, &context), &context);
+        }
+        if (self.fai_lines.len == 0) return self.records.get(ordinal);
+        var context = Diagnostics{ .failure = failure, .at = .{ .source = .fai } };
+        return self.checkedFaiRecord(ordinal, &context);
     }
 
     pub fn findName(self: *const LoadedIndex, name: []const u8, failure: *diagnostics.Failure) diagnostics.Error!?usize {
-        if (self.on_demand) |zfi| {
+        const zfi = self.zfi orelse return self.lookupName(name);
+        var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi } };
+        return zfi.find(name, &context);
+    }
+
+    pub fn recordName(self: *const LoadedIndex, ordinal: usize, failure: *diagnostics.Failure) diagnostics.Error![]const u8 {
+        if (self.zfi) |zfi| {
             var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi } };
-            return zfi.find(name, &context);
+            return zfi.headers.name(try zfi.facts(ordinal, &context), ordinal, &context);
         }
-        if (self.name_table.len == 0) return self.lookupName(name);
+        if (self.name_slices.len != 0) return self.name_slices[ordinal];
+        if (self.fai_lines.len != 0) return faiLineName(self.fai_data.?[self.fai_lines[ordinal].offset..]);
+        return self.records.get(ordinal).getName(self.fai_data.?);
+    }
+
+    pub fn claimNames(self: *const LoadedIndex, allocator: std.mem.Allocator, names: []const []const u8, owners: []u32, claims: []NameClaim, buffer: []u8) error{OutOfMemory}!void {
+        if (self.zfi) |zfi| try zfi.claimNames(allocator, names, owners, claims, buffer);
+    }
+
+    pub fn claimedRecord(self: *const LoadedIndex, claim: NameClaim, failure: *diagnostics.Failure) diagnostics.Error!IndexRecord {
+        const record = claim.record orelse return self.checkedRecord(claim.ordinal, failure);
+        const zfi = self.zfi.?;
+        var context = Diagnostics{ .failure = failure, .at = zfi.reference(claim.ordinal) };
+        return zfi.locate(claim.ordinal, record.decode() orelse return context.damaged(.records), &context);
+    }
+
+    pub fn settleClaim(self: *const LoadedIndex, claim: *NameClaim, name: []const u8, nearby: []const u8, nearby_start: u64, failure: *diagnostics.Failure) diagnostics.Error!void {
+        const zfi = self.zfi.?;
         var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi } };
-        switch (self.probeName(name)) {
-            .found => |ordinal| return ordinal,
-            .missing => return null,
-            .invalid_slot => |slot| {
-                context.at.location.offset = self.name_table_offset + slot * 4;
-                return context.fail(.{ .@"index.name_table_invalid" = .{ .slot = slot } });
-            },
-            .invalid_name => |ordinal| {
-                context.at = recordReference(ordinal);
-                return context.fail(nameExtentDefect(self.records.get(ordinal), self.name_blob.?.len).?);
-            },
+        const header_offset = claim.headerOffset().?;
+        const seen = header_offset >= nearby_start and header_offset - nearby_start < nearby.len and
+            headerNames(nearby[@intCast(header_offset - nearby_start)..], name);
+        if (seen or zfi.headers.names(header_offset, name) or try zfi.isNamed(claim.ordinal, claim.record.?.decode().?, name, &context)) {
+            claim.state = .proven;
+        } else if (try zfi.find(name, &context)) |ordinal| {
+            claim.* = .{ .state = .proven, .ordinal = @intCast(ordinal) };
+        } else {
+            claim.* = .{ .state = .missing };
         }
     }
 
-    pub fn prefetchNames(self: *const LoadedIndex, names: []const []const u8, buffer: []u8) void {
-        const zfi = self.on_demand orelse return;
-        zfi.prefetch(names, buffer) catch zfi.clearPrefetch();
+    pub fn fastaBytesAt(self: *const LoadedIndex, start: u64) ?[]const u8 {
+        const zfi = self.zfi orelse return null;
+        return zfi.headers.from(start);
     }
 
-    pub fn findNameAt(self: *const LoadedIndex, request: usize, name: []const u8, failure: *diagnostics.Failure) diagnostics.Error!?usize {
-        const zfi = self.on_demand orelse return self.findName(name, failure);
-        var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi } };
-        return zfi.findAt(request, name, &context);
-    }
-
-    pub fn clearPrefetch(self: *const LoadedIndex) void {
-        if (self.on_demand) |zfi| zfi.clearPrefetch();
-    }
-
-    const Probe = union(enum) { found: usize, missing, invalid_slot: u64, invalid_name: usize };
-
-    fn probeName(self: *const LoadedIndex, name: []const u8) Probe {
-        const count: u64 = self.records.len();
-        const slots = self.name_table.len / 4;
-        const ordinal_bits = NameTable.ordinalBits(count);
-        const name_hash = NameTable.hash(name);
-        const wanted = NameTable.fingerprint(name_hash, ordinal_bits);
-        var slot = NameTable.home(name_hash, slots);
-        for (0..slots) |_| {
-            const value: u64 = std.mem.readInt(u32, self.name_table[@intCast(slot * 4)..][0..4], .little);
-            if (value == 0) return .missing;
-            const ordinal_plus_one = value & ((@as(u64, 1) << ordinal_bits) - 1);
-            if (ordinal_plus_one == 0 or ordinal_plus_one > count) return .{ .invalid_slot = slot };
-            if (value >> ordinal_bits == wanted) {
-                const ordinal: usize = @intCast(ordinal_plus_one - 1);
-                const rec = self.records.get(ordinal);
-                if (nameExtentDefect(rec, self.name_blob.?.len) != null) return .{ .invalid_name = ordinal };
-                if (std.mem.eql(u8, rec.getName(self.name_blob.?), name)) return .{ .found = ordinal };
-            }
-            slot = if (slot + 1 == slots) 0 else slot + 1;
+    pub fn lookupName(self: *const LoadedIndex, name: []const u8) ?usize {
+        if (self.name_map) |name_map| return name_map.get(name) orelse return null;
+        if (self.name_slices.len != 0) {
+            for (self.name_slices, 0..) |candidate, i| if (std.mem.eql(u8, candidate, name)) return i;
+            return null;
         }
-        return .missing;
-    }
-
-    fn recordNameData(self: *const LoadedIndex) []const u8 {
-        return if (self.source == .zfi) self.name_blob.? else self.fai_data.?;
-    }
-
-    pub fn recordName(self: *const LoadedIndex, rec_idx: usize) ?[]const u8 {
-        if (rec_idx >= self.records.len() or self.on_demand != null) return null;
-        if (self.name_slices.len > 0) {
-            return self.name_slices[rec_idx];
+        for (0..self.records.len()) |i| {
+            if (std.mem.eql(u8, self.records.get(i).getName(self.fai_data orelse return null), name)) return i;
         }
-        if (self.fai_lines.len != 0) return faiLineName(self.fai_data.?[self.fai_lines[rec_idx].offset..]);
-        const rec = self.records.get(rec_idx);
-        if (self.source == .zfi) {
-            if (nameExtentDefect(rec, self.name_blob.?.len) != null) return null;
-            return rec.getName(self.name_blob.?);
-        }
-        if (self.fai_data) |data| return rec.getName(data);
         return null;
-    }
-
-    pub fn checkedName(self: *const LoadedIndex, rec_idx: usize, failure: *diagnostics.Failure) diagnostics.Error![]const u8 {
-        return self.recordName(rec_idx) orelse failure.fail(.{
-            .details = .{ .@"internal.consistency_failed" = .{ .component = .index_loader, .check = .retained_name } },
-            .stage = .resolve,
-            .at = .{ .source = if (self.source == .zfi) .zfi else .fai, .record = rec_idx + 1 },
-        });
     }
 
     fn checkedFaiRecord(self: *const LoadedIndex, rec_idx: usize, context: *Diagnostics) diagnostics.Error!IndexRecord {
@@ -450,426 +508,490 @@ pub const LoadedIndex = struct {
         }
         return rec;
     }
+};
 
-    pub fn deinit(self: *LoadedIndex) void {
-        if (self.on_demand) |zfi| {
-            zfi.file.close(self.io);
-            zfi.arena.deinit();
-            zfi.prefetch_arena.deinit();
-            zfi.backing_allocator.destroy(zfi);
-        }
-        if (self.zfi_map) |*m| m.destroy(self.io);
-        if (self.fai_map) |*m| m.destroy(self.io);
-        self.arena.deinit();
-        self.fasta_file.close(self.io);
+const HeaderLines = struct {
+    io: std.Io,
+    file: std.Io.File,
+    size: u64,
+    allocator: std.mem.Allocator,
+    window: []const u8 = &.{},
+    window_start: u64 = 0,
+    long: []u8 = &.{},
+    short: [4096]u8 = undefined,
+    kept: [KEPT_NAMES]KeptName = undefined,
+    is_kept: std.StaticBitSet(KEPT_NAMES) = .initEmpty(),
+
+    const KEPT_NAMES = 256;
+    const KeptName = struct { header_offset: u64, len: u8, bytes: [55]u8 };
+    const LONGEST_HEADER_START = fasta.MAX_NAME_BYTES + 2;
+
+    fn from(self: *const HeaderLines, start: u64) ?[]const u8 {
+        if (start < self.window_start or start - self.window_start >= self.window.len) return null;
+        return self.window[@intCast(start - self.window_start)..];
     }
 
-    pub fn lookupName(self: *const LoadedIndex, name: []const u8) ?usize {
-        if (self.on_demand != null) {
-            var failure: diagnostics.Failure = undefined;
-            failure.reset(.get);
-            return self.findName(name, &failure) catch null;
-        }
-        if (self.name_table.len != 0) return switch (self.probeName(name)) {
-            .found => |ordinal| ordinal,
-            else => null,
-        };
-        if (self.name_map) |name_map| {
-            const rec_idx = name_map.get(name) orelse return null;
-            return rec_idx;
-        }
+    fn name(self: *HeaderLines, record: ZfiRecord.Facts, ordinal: usize, context: *Diagnostics) diagnostics.Error![]const u8 {
+        const start = record.header_offset;
+        if (self.nameWithin(start)) |found| return found;
+        const slot = ordinal % KEPT_NAMES;
+        const kept = &self.kept[slot];
+        if (self.is_kept.isSet(slot) and kept.header_offset == start) return kept.bytes[0..kept.len];
+        if (start >= self.size) return self.mismatch(start, ordinal, context);
 
-        if (self.name_slices.len > 0) {
-            for (self.name_slices, 0..) |rec_name, i| {
-                if (std.mem.eql(u8, rec_name, name)) {
-                    return i;
-                }
-            }
-            return null;
+        const found = try self.readName(start, self.windowFor(record), context) orelse
+            try self.readName(start, LONGEST_HEADER_START, context) orelse
+            return self.mismatch(start, ordinal, context);
+        if (found.len <= kept.bytes.len) {
+            kept.header_offset = start;
+            kept.len = @intCast(found.len);
+            @memcpy(kept.bytes[0..found.len], found);
+            self.is_kept.set(slot);
         }
-
-        for (0..self.records.len()) |i| {
-            if (std.mem.eql(u8, self.records.get(i).getName(self.recordNameData()), name)) return i;
-        }
-        return null;
+        return found;
     }
 
-    pub fn sideTableLines(self: *const LoadedIndex, rec: IndexRecord) []const SideTableLine {
-        if (rec.isUniformWidth()) return &.{};
-        if (self.on_demand) |zfi| return zfi.sideTable(rec) orelse &.{};
-        const zfi = self.zfi_data orelse return &.{};
-        const offset = std.math.cast(usize, rec.sideTableOffset()) orelse return &.{};
-        if (offset < self.zfi_side_start or offset >= self.zfi_side_end) return &.{};
-        if (offset % @alignOf(u64) != 0) return &.{};
-        const count_end = std.math.add(usize, offset, @sizeOf(u64)) catch return &.{};
-        if (count_end > self.zfi_side_end) return &.{};
-        const count_ptr: *const u64 = @ptrCast(@alignCast(zfi[offset..].ptr));
-        const line_count = std.math.cast(usize, count_ptr.*) orelse return &.{};
-        const table_bytes = std.math.mul(usize, line_count, @sizeOf(SideTableLine)) catch return &.{};
-        const table_end = std.math.add(usize, count_end, table_bytes) catch return &.{};
-        if (line_count == 0 or table_end > self.zfi_side_end) return &.{};
-        if (count_end % @alignOf(SideTableLine) != 0) return &.{};
-        return @as(
-            [*]const SideTableLine,
-            @ptrCast(@alignCast(zfi[count_end..].ptr)),
-        )[0..line_count];
+    fn windowFor(self: *const HeaderLines, record: ZfiRecord.Facts) u64 {
+        const goes_forward = self.window.len != 0 and record.header_offset >= self.window_start and
+            record.header_offset - self.window_start <= self.window.len + self.short.len;
+        return if (goes_forward) @max(self.short.len, 4 * self.window.len) else @min(self.short.len, record.bytesOnDisk());
+    }
+
+    fn readName(self: *HeaderLines, start: u64, wanted: u64, context: *Diagnostics) diagnostics.Error!?[]const u8 {
+        if (wanted > self.short.len and self.long.len == 0) self.long = self.allocator.alloc(u8, LONGEST_HEADER_START) catch return context.allocation(.names, LONGEST_HEADER_START);
+        const buffer = if (wanted > self.short.len) self.long else &self.short;
+        const bytes = buffer[0..@intCast(@min(buffer.len, wanted, self.size - start))];
+        self.window = &.{};
+        const got = std.Io.File.readPositionalAll(self.file, self.io, bytes, start) catch |err| return context.fastaRead(start, bytes.len, null, err);
+        if (got != bytes.len) return context.fastaRead(start, bytes.len, got, null);
+        self.window = bytes;
+        self.window_start = start;
+        return self.nameWithin(start);
+    }
+
+    fn names(self: *const HeaderLines, header_offset: u64, expected: []const u8) bool {
+        if (self.from(header_offset)) |bytes| return headerNames(bytes, expected);
+        var buffer: [256]u8 = undefined;
+        if (expected.len + 2 > buffer.len) return false;
+        const got = std.Io.File.readPositionalAll(self.file, self.io, buffer[0 .. expected.len + 2], header_offset) catch return false;
+        return headerNames(buffer[0..got], expected);
+    }
+
+    fn mismatch(_: *const HeaderLines, header_offset: u64, ordinal: usize, context: *Diagnostics) diagnostics.Error {
+        @branchHint(.cold);
+        context.at = .{ .source = .fasta, .location = .{ .offset = header_offset }, .record = ordinal + 1 };
+        return context.fail(.{ .@"pair.header_mismatch" = {} });
+    }
+
+    fn nameWithin(self: *const HeaderLines, header_offset: u64) ?[]const u8 {
+        const bytes = self.from(header_offset) orelse return null;
+        if (bytes[0] != '>') return null;
+        const end = fasta.findNameDelimiter(bytes, 1);
+        return if (end == bytes.len) null else bytes[1..end];
     }
 };
 
-const ZfiOnDemand = struct {
+fn headerNames(header: []const u8, name: []const u8) bool {
+    return header.len >= name.len + 2 and header[0] == '>' and std.mem.eql(u8, header[1..][0..name.len], name) and fasta.isNameDelimiter(header[name.len + 1]);
+}
+
+const Extent = struct { start: u64 = 0, len: u64 = 0 };
+
+const ZfiLayout = struct {
+    record_count: u32,
+    sections: std.EnumArray(Section, Extent) = .initFill(.{}),
+
+    const MAX_SECTIONS = 64;
+
+    fn read(front: []const u8, zfi_size: u64, fasta_stat: std.Io.File.Stat, context: *Diagnostics) diagnostics.Error!ZfiLayout {
+        if (front.len >= ZFI_MAGIC.len) try checkZfiMagic(front[0..ZFI_MAGIC.len].*, context);
+        context.at.location.offset = 0;
+        if (front.len < @sizeOf(ZfiHeader)) return context.truncated(.header, @sizeOf(ZfiHeader), zfi_size);
+        const header = std.mem.bytesToValue(ZfiHeader, front[0..@sizeOf(ZfiHeader)]);
+        if (header.section_count > MAX_SECTIONS) return context.damaged(.header);
+        const check_start = @sizeOf(ZfiHeader) + @as(usize, header.section_count) * @sizeOf(ZfiSection);
+        const front_end = check_start + @sizeOf(u64);
+        if (front.len < front_end) return context.truncated(.header, front_end, zfi_size);
+        if (checksum(0, front[0..check_start]) != std.mem.readInt(u64, front[check_start..][0..8], .little)) return context.damaged(.header);
+
+        context.at.location.offset = @offsetOf(ZfiHeader, "source_size");
+        if (header.source_size != fasta_stat.size) return context.fail(.{ .@"index.source_size_mismatch" = .{ .stored_bytes = header.source_size, .actual_bytes = fasta_stat.size } });
+        context.at.location.offset = @offsetOf(ZfiHeader, "source_mtime_ns");
+        const mtime_ns = fasta_stat.mtime.nanoseconds;
+        if (mtime_ns != header.source_mtime_ns) return context.fail(.{ .@"index.source_mtime_mismatch" = .{ .stored_mtime_ns = header.source_mtime_ns, .actual_mtime_ns = mtime_ns } });
+        context.at.location.offset = @offsetOf(ZfiHeader, "record_count");
+        if (header.record_count == 0) return context.fail(.{ .@"index.no_records" = .{ .format = .zfi } });
+
+        var layout = ZfiLayout{ .record_count = header.record_count };
+        var start: u64 = front_end;
+        for (0..header.section_count) |i| {
+            const entry = std.mem.bytesToValue(ZfiSection, front[@sizeOf(ZfiHeader) + i * @sizeOf(ZfiSection) ..][0..@sizeOf(ZfiSection)]);
+            const id = sectionOf(entry.tag);
+            context.at.location.offset = start;
+            const end = std.math.add(u64, start, entry.length) catch std.math.maxInt(u64);
+            if (end > zfi_size) return context.truncated(id orelse .unknown, end, zfi_size);
+            if (id) |known| layout.sections.set(known, .{ .start = start, .len = entry.length });
+            start = end + sectionPadding(end);
+        }
+        try layout.require(.records, @as(u64, header.record_count) * @sizeOf(ZfiRecord), context);
+        try layout.require(.name_table, NameTable.storedBytes(header.record_count), context);
+        return layout;
+    }
+
+    fn require(self: *const ZfiLayout, id: Section, bytes: u64, context: *Diagnostics) diagnostics.Error!void {
+        const section = self.sections.get(id);
+        if (section.len >= bytes) return;
+        context.at.location.offset = section.start;
+        return context.truncated(id, @as(u128, section.start) + bytes, section.start + section.len);
+    }
+
+    fn sectionOf(tag: [4]u8) ?Section {
+        for (SECTIONS) |section| if (std.mem.eql(u8, &section.tag, &tag)) return section.id;
+        return null;
+    }
+};
+
+const Zfi = struct {
     io: std.Io,
     file: std.Io.File,
-    backing_allocator: std.mem.Allocator,
+    map: ?std.Io.File.MemoryMap = null,
+    allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
-    record_count: u32,
     fasta_size: u64,
-    side_start: usize,
-    side_end: usize,
-    blob_start: usize,
-    blob_len: usize,
-    table_start: usize,
-    table_slots: u64,
-    side_tables: std.AutoHashMapUnmanaged(u64, CheckedSides) = .empty,
-    last: ?struct { index: usize, record: IndexRecord } = null,
-    prefetched: []const Prefetched = &.{},
-    prefetched_names: []const [*]const u8 = &.{},
-    prefetched_candidates: []const Candidate = &.{},
-    prefetch_arena: std.heap.ArenaAllocator,
-    name: [4096]u8 = undefined,
+    layout: ZfiLayout = undefined,
+    headers: HeaderLines,
+    side_tables: std.AutoHashMapUnmanaged(u64, CheckedTable) = .empty,
+    last_ordinal: ?usize = null,
+    last: ZfiRecord = undefined,
+    start: []const u8 = &.{},
+    start_bytes: [8192]u8 align(@alignOf(LineRun)) = undefined,
 
-    const PREFETCH_GAP_BYTES = 4096;
-    const PREFETCH_PROBE_SLOTS = 16;
+    const CheckedTable = struct { seq_len: u64, runs: []const LineRun };
+    const READ_GAP_BYTES = 4096;
 
-    const CheckedSides = struct { seq_offset: u64, seq_len: u64, lines: []const SideTableLine };
+    fn open(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, zfi_size: u64, fasta_file: std.Io.File, fasta_stat: std.Io.File.Stat, access: enum { read, mapped }, context: *Diagnostics) diagnostics.Error!*Zfi {
+        const self = allocator.create(Zfi) catch return context.allocation(.records, @sizeOf(Zfi));
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .io = io,
+            .file = file,
+            .allocator = allocator,
+            .arena = .init(allocator),
+            .fasta_size = fasta_stat.size,
+            .headers = .{ .io = io, .file = fasta_file, .size = fasta_stat.size, .allocator = allocator },
+        };
+        const wanted = self.start_bytes[0..@intCast(@min(self.start_bytes.len, zfi_size))];
+        const got = std.Io.File.readPositionalAll(file, io, wanted, 0) catch |err| return context.read(0, wanted.len, null, err);
+        if (got != wanted.len) return context.read(0, wanted.len, got, null);
+        self.start = wanted;
+        self.layout = try .read(wanted, zfi_size, fasta_stat, context);
+        if (access == .mapped) {
+            const size = std.math.cast(usize, zfi_size) orelse return context.capacity(.map_bytes, std.math.maxInt(usize), zfi_size);
+            self.map = platform.mapFileReadOnly(io, file, size) catch |err| return context.mapping(zfi_size, err);
+        }
+        return self;
+    }
 
-    const Prefetched = struct {
-        state: enum(u8) { unknown, missing, found } = .missing,
-        candidate: u32 = 0,
-    };
+    fn destroy(self: *Zfi) void {
+        if (self.map) |*map| map.destroy(self.io);
+        self.file.close(self.io);
+        self.arena.deinit();
+        self.allocator.free(self.headers.long);
+        self.allocator.destroy(self);
+    }
 
-    const Candidate = struct { request: u32, ordinal: u32, record: ZfiRecord = undefined };
-
-    fn read(self: *ZfiOnDemand, offset: u64, buffer: []u8, context: *Diagnostics) diagnostics.Error![]u8 {
+    fn read(self: *Zfi, offset: u64, buffer: []u8, context: *Diagnostics) diagnostics.Error![]const u8 {
+        if (self.map) |map| return map.memory[@intCast(offset)..][0..buffer.len];
+        if (offset + buffer.len <= self.start.len) return self.start[@intCast(offset)..][0..buffer.len];
         const got = std.Io.File.readPositionalAll(self.file, self.io, buffer, offset) catch |err| return context.read(offset, buffer.len, null, err);
         if (got != buffer.len) return context.read(offset, buffer.len, got, null);
         return buffer;
     }
 
-    fn record(self: *ZfiOnDemand, index: usize, context: *Diagnostics) diagnostics.Error!IndexRecord {
-        context.at = recordReference(index);
-        if (self.last) |last| if (last.index == index) return last.record;
-        var bytes: [ZFI_INDEX_RECORD_BYTES]u8 = undefined;
-        const rec = std.mem.bytesToValue(ZfiRecord, try self.read(ZFI_HEADER_BYTES + index * ZFI_INDEX_RECORD_BYTES, &bytes, context)).decode();
-        self.last = .{ .index = index, .record = rec };
-        return rec;
+    fn reference(self: *const Zfi, ordinal: usize) diagnostics.Reference {
+        return .{ .source = .zfi, .record = ordinal + 1, .location = .{ .offset = self.layout.sections.get(.records).start + ordinal * @sizeOf(ZfiRecord) } };
     }
 
-    fn checked(self: *ZfiOnDemand, index: usize, context: *Diagnostics) diagnostics.Error!IndexRecord {
-        const rec = try self.record(index, context);
-        try checkNameExtent(rec, self.blob_len, context);
-        if (rec.isUniformWidth()) {
-            try checkUniformGeometry(rec, self.fasta_size, context);
-            return rec;
+    inline fn facts(self: *Zfi, ordinal: usize, context: *Diagnostics) diagnostics.Error!ZfiRecord.Facts {
+        context.at.source = .zfi;
+        context.at.record = ordinal + 1;
+        context.at.location.offset = self.layout.sections.get(.records).start + ordinal * @sizeOf(ZfiRecord);
+        if (self.last_ordinal != ordinal) {
+            var buffer: [@sizeOf(ZfiRecord)]u8 = undefined;
+            self.last = std.mem.bytesToValue(ZfiRecord, try self.read(context.at.location.offset.?, &buffer, context));
+            self.last_ordinal = ordinal;
         }
-        try checkSequenceStart(rec, self.fasta_size, context);
-        const offset = rec.sideTableOffset();
-        if (self.side_tables.get(offset)) |sides| {
-            if (sides.seq_offset == rec.seq_offset and sides.seq_len == rec.seq_len) return rec;
-        }
-        const count_end = try sideTableExtent(rec, self.side_start, self.side_end, null, context);
-        context.at.location.offset = offset;
-        var count_bytes: [8]u8 = undefined;
-        const count = std.mem.readInt(u64, (try self.read(offset, &count_bytes, context))[0..8], .little);
-        const table_end = try sideTableExtent(rec, self.side_start, self.side_end, count, context);
-        const lines = self.arena.allocator().alloc(SideTableLine, @intCast(count)) catch return context.allocation(.side_tables, table_end - count_end);
-        context.at.location.offset = count_end;
-        _ = try self.read(count_end, std.mem.sliceAsBytes(lines), context);
-        try self.keepSideTable(rec, count_end, lines, context);
-        return rec;
+        return self.last.decode() orelse context.damaged(.records);
     }
 
-    fn keepSideTable(self: *ZfiOnDemand, rec: IndexRecord, count_end: usize, lines: []const SideTableLine, context: *Diagnostics) diagnostics.Error!void {
-        try checkSideTableLines(MappedSideTables{ .data = std.mem.sliceAsBytes(lines), .start = count_end }, rec, count_end, lines.len, self.fasta_size, context);
-        self.side_tables.put(self.arena.allocator(), rec.sideTableOffset(), .{ .seq_offset = rec.seq_offset, .seq_len = rec.seq_len, .lines = lines }) catch return context.allocation(.side_tables, null);
+    fn locate(self: *Zfi, ordinal: usize, found: ZfiRecord.Facts, context: *Diagnostics) diagnostics.Error!IndexRecord {
+        var record = IndexRecord{ .name_offset = found.header_offset + 1, .seq_offset = found.header_offset, .seq_len = found.seq_len, .line_bases = 0, .line_bytes = 0 };
+        switch (found.shape) {
+            .lines => |lines| {
+                record.seq_offset += lines.gap;
+                record.line_bases = std.math.cast(u32, lines.line_bases) orelse std.math.maxInt(u32);
+                record.line_bytes = record.line_bases +| 1 +| @intFromBool(lines.crlf);
+                if (record.line_bases != lines.line_bases or uniformGeometryDefect(record, self.fasta_size) != null) {
+                    context.at = self.reference(ordinal);
+                    return context.fail(uniformGeometryDefect(record, self.fasta_size) orelse .{ .@"index.checksum_mismatch" = .{ .section = .records } });
+                }
+            },
+            .side_table => |offset| {
+                context.at = self.reference(ordinal);
+                record.side_table = try self.sideTable(offset, found.seq_len, context);
+                record.seq_offset = record.side_table[0].byte_offset;
+            },
+        }
+        return record;
     }
 
-    fn prefetchSideTables(self: *ZfiOnDemand, keys: []u64, scratch: []u64, candidates: []const Candidate, buffer: []u8) error{OutOfMemory}!void {
-        radixSort(keys, scratch[0..keys.len], 24);
-        var failure: diagnostics.Failure = undefined;
-        failure.reset(.get);
-        var context = Diagnostics{ .failure = &failure, .at = .{ .source = .zfi } };
-        var i: usize = 0;
-        while (i < keys.len) {
-            const window_start: usize = @intCast(keys[i] >> 24);
-            var last = window_start;
-            var k = i + 1;
-            while (k < keys.len and (keys[k] >> 24) - last <= 4 * PREFETCH_GAP_BYTES and (keys[k] >> 24) - window_start < buffer.len) : (k += 1) last = @intCast(keys[k] >> 24);
-            const window_len = @min(buffer.len, self.side_end -| window_start, last - window_start + 4 * PREFETCH_GAP_BYTES);
-            const got = std.Io.File.readPositionalAll(self.file, self.io, buffer[0..window_len], window_start) catch 0;
-            if (got != window_len) return;
-            var j = i;
-            while (j < k) : (j += 1) {
-                const rec = candidates[@intCast(keys[j] & 0xFF_FFFF)].record.decode();
-                const offset: usize = @intCast(keys[j] >> 24);
-                const count_end = sideTableExtent(rec, self.side_start, self.side_end, null, &context) catch continue;
-                if (count_end - window_start > window_len) break;
-                const count = std.mem.readInt(u64, buffer[offset - window_start ..][0..8], .little);
-                const table_end = sideTableExtent(rec, self.side_start, self.side_end, count, &context) catch continue;
-                if (table_end - window_start > window_len) break;
-                const lines = try self.arena.allocator().alloc(SideTableLine, @intCast(count));
-                @memcpy(std.mem.sliceAsBytes(lines), buffer[count_end - window_start .. table_end - window_start]);
-                self.keepSideTable(rec, count_end, lines, &context) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-            }
-            i = @max(j, i + 1);
-        }
+    fn sideTable(self: *Zfi, offset: u64, seq_len: u64, context: *Diagnostics) diagnostics.Error![]const LineRun {
+        if (self.side_tables.get(offset)) |table| if (table.seq_len == seq_len) return table.runs;
+        const section = self.layout.sections.get(.side_tables);
+        const start = section.start + offset;
+        const section_end = section.start + section.len;
+        const runs_start = start + @sizeOf(SideTableHead);
+        context.at.location.offset = start;
+        if (runs_start > section_end) return context.truncated(.side_tables, runs_start, section_end);
+        var buffer: [@sizeOf(SideTableHead)]u8 = undefined;
+        const head = std.mem.bytesToValue(SideTableHead, try self.read(start, &buffer, context));
+        const runs_bytes = @as(u128, head.run_count) * @sizeOf(LineRun);
+        if (runs_start + runs_bytes > section_end) return context.truncated(.side_tables, runs_start + runs_bytes, section_end);
+        const runs: []const LineRun = if (self.map) |map|
+            @alignCast(std.mem.bytesAsSlice(LineRun, map.memory[@intCast(runs_start)..][0..@intCast(runs_bytes)]))
+        else owned: {
+            const owned = self.arena.allocator().alloc(LineRun, @intCast(head.run_count)) catch return context.allocation(.side_tables, @intCast(runs_bytes));
+            const bytes = std.mem.sliceAsBytes(owned);
+            const got = try self.read(runs_start, bytes, context);
+            if (got.ptr != bytes.ptr) @memcpy(bytes, got);
+            break :owned owned;
+        };
+        return self.keepSideTable(offset, seq_len, head, runs, context);
     }
 
-    fn prefetch(self: *ZfiOnDemand, names: []const []const u8, buffer: []u8) error{OutOfMemory}!void {
-        self.clearPrefetch();
-        const request_bits = 30;
-        if (names.len >= 1 << request_bits or buffer.len < std.math.maxInt(u16)) return;
-        const allocator = self.prefetch_arena.allocator();
-        const count: u64 = self.record_count;
-        const ordinal_bits = NameTable.ordinalBits(count);
-        const results = try allocator.alloc(Prefetched, names.len);
-        @memset(results, .{});
-        const wanted = try allocator.alloc(u32, names.len);
-        const keys = try allocator.alloc(u64, names.len);
-        var scratch = try allocator.alloc(u64, names.len);
-        for (names, wanted, keys, 0..) |name, *fingerprint, *key, i| {
-            const name_hash = NameTable.hash(name);
-            fingerprint.* = @intCast(NameTable.fingerprint(name_hash, ordinal_bits));
-            key.* = NameTable.home(name_hash, self.table_slots) << request_bits | i;
-        }
-        radixSort(keys, scratch, request_bits);
-
-        var candidates: std.ArrayList(Candidate) = .empty;
-        const buffer_slots = buffer.len / 4;
-        var window_start: u64 = 0;
-        var window_len: u64 = 0;
-        const leader = try allocator.alloc(u32, names.len);
-        var previous: ?u32 = null;
-        var previous_home: u64 = 0;
-        for (keys, 0..) |key, k| {
-            const request: u32 = @intCast(key & ((1 << request_bits) - 1));
-            var slot = key >> request_bits;
-            if (previous) |first| {
-                if (previous_home == slot and std.mem.eql(u8, names[first], names[request])) {
-                    leader[request] = first;
-                    continue;
-                }
-            }
-            leader[request] = request;
-            previous = request;
-            previous_home = slot;
-            var steps: u64 = 0;
-            while (true) : (steps += 1) {
-                if (slot == self.table_slots) slot = 0;
-                if (steps == self.table_slots) {
-                    results[request].state = .unknown;
-                    break;
-                }
-                if (slot < window_start or slot >= window_start + window_len) {
-                    var end = slot + PREFETCH_PROBE_SLOTS;
-                    var next = k + 1;
-                    while (next < keys.len) : (next += 1) {
-                        const home = keys[next] >> request_bits;
-                        if (home < slot or home > end + PREFETCH_GAP_BYTES / 4 or home + PREFETCH_PROBE_SLOTS - slot > buffer_slots) break;
-                        end = @max(end, home + PREFETCH_PROBE_SLOTS);
-                    }
-                    window_start = slot;
-                    window_len = @min(end, self.table_slots) - slot;
-                    const bytes = buffer[0..@intCast(window_len * 4)];
-                    const got = std.Io.File.readPositionalAll(self.file, self.io, bytes, self.table_start + slot * 4) catch 0;
-                    if (got != bytes.len) {
-                        window_len = 0;
-                        results[request].state = .unknown;
-                        break;
-                    }
-                }
-                const value: u64 = std.mem.readInt(u32, buffer[@intCast((slot - window_start) * 4)..][0..4], .little);
-                if (value == 0) break;
-                const ordinal_plus_one = value & ((@as(u64, 1) << ordinal_bits) - 1);
-                if (ordinal_plus_one == 0 or ordinal_plus_one > count) {
-                    results[request].state = .unknown;
-                    break;
-                }
-                if (value >> ordinal_bits == wanted[request]) {
-                    try candidates.append(allocator, .{ .request = request, .ordinal = @intCast(ordinal_plus_one - 1) });
-                    break;
-                }
-                slot += 1;
-            }
-        }
-        if (candidates.items.len >= 1 << 24) return self.clearPrefetch();
-
-        const order = try allocator.alloc(u64, candidates.items.len);
-        if (scratch.len < order.len) scratch = try allocator.alloc(u64, order.len);
-        for (order, candidates.items, 0..) |*key, candidate, c| key.* = @as(u64, candidate.ordinal) << 32 | c;
-        radixSort(order, scratch[0..order.len], 32);
-        var named: usize = 0;
-        var i: usize = 0;
-        while (i < order.len) {
-            const first: u64 = order[i] >> 32;
-            var j = i;
-            while (j + 1 < order.len) : (j += 1) {
-                const next = order[j + 1] >> 32;
-                if ((next - (order[j] >> 32)) * ZFI_INDEX_RECORD_BYTES > PREFETCH_GAP_BYTES or (next - first + 1) * ZFI_INDEX_RECORD_BYTES > buffer.len) break;
-            }
-            const span: usize = @intCast(((order[j] >> 32) - first + 1) * ZFI_INDEX_RECORD_BYTES);
-            const got = std.Io.File.readPositionalAll(self.file, self.io, buffer[0..span], ZFI_HEADER_BYTES + first * ZFI_INDEX_RECORD_BYTES) catch 0;
-            for (order[i .. j + 1]) |key| {
-                const candidate = &candidates.items[@intCast(key & 0xFFFF_FFFF)];
-                if (got != span) {
-                    results[candidate.request].state = .unknown;
-                    continue;
-                }
-                const at: usize = @intCast((candidate.ordinal - first) * ZFI_INDEX_RECORD_BYTES);
-                candidate.record = std.mem.bytesToValue(ZfiRecord, buffer[at..][0..ZFI_INDEX_RECORD_BYTES]);
-                const rec = candidate.record.decode();
-                if (nameExtentDefect(rec, self.blob_len) != null) {
-                    results[candidate.request].state = .unknown;
-                    continue;
-                }
-                if (rec.name_len != names[candidate.request].len) {
-                    results[candidate.request].state = .unknown;
-                    continue;
-                }
-                order[named] = rec.name_offset << 24 | (key & 0xFFFF_FFFF);
-                named += 1;
-            }
-            i = j + 1;
-        }
-
-        const matches = order[0..named];
-        radixSort(matches, scratch[0..named], 24);
-        const nameEnd = struct {
-            fn get(key: u64, all: []const Candidate, requested: []const []const u8) u64 {
-                return (key >> 24) + requested[all[@intCast(key & 0xFF_FFFF)].request].len;
-            }
-        }.get;
-        i = 0;
-        while (i < matches.len) {
-            const first = matches[i] >> 24;
-            var end = nameEnd(matches[i], candidates.items, names);
-            var j = i;
-            while (j + 1 < matches.len) : (j += 1) {
-                const next = matches[j + 1] >> 24;
-                const next_end = @max(end, nameEnd(matches[j + 1], candidates.items, names));
-                if (next > end + PREFETCH_GAP_BYTES or next_end - first > buffer.len) break;
-                end = next_end;
-            }
-            const span: usize = @intCast(end - first);
-            const got = std.Io.File.readPositionalAll(self.file, self.io, buffer[0..span], self.blob_start + first) catch 0;
-            for (matches[i .. j + 1]) |key| {
-                const candidate = candidates.items[@intCast(key & 0xFF_FFFF)];
-                const result = &results[candidate.request];
-                if (got != span) {
-                    result.state = .unknown;
-                    continue;
-                }
-                const name = names[candidate.request];
-                const stored = buffer[@intCast((key >> 24) - first)..][0..name.len];
-                if (result.state == .unknown) continue;
-                result.* = if (std.mem.eql(u8, stored, name)) .{ .state = .found, .candidate = @intCast(key & 0xFF_FFFF) } else .{ .state = .unknown };
-            }
-            i = j + 1;
-        }
-        var sides: std.ArrayList(u64) = .empty;
-        for (results, leader, 0..) |result, first, request| {
-            if (first != request or result.state != .found) continue;
-            const rec = candidates.items[result.candidate].record.decode();
-            if (rec.isUniformWidth() or self.side_tables.contains(rec.sideTableOffset())) continue;
-            try sides.append(allocator, rec.sideTableOffset() << 24 | result.candidate);
-        }
-        if (sides.items.len != 0) {
-            if (scratch.len < sides.items.len) scratch = try allocator.alloc(u64, sides.items.len);
-            try self.prefetchSideTables(sides.items, scratch, candidates.items, buffer);
-        }
-        for (results, leader, 0..) |*result, first, request| {
-            if (first != request) result.* = results[first];
-        }
-        const starts = try allocator.alloc([*]const u8, names.len);
-        for (starts, names) |*start, name| start.* = name.ptr;
-        self.prefetched_names = starts;
-        self.prefetched_candidates = candidates.items;
-        self.prefetched = results;
+    fn keepSideTable(self: *Zfi, offset: u64, seq_len: u64, head: SideTableHead, runs: []const LineRun, context: *Diagnostics) diagnostics.Error![]const LineRun {
+        if (SideTableHead.of(runs).check != head.check) return context.damaged(.side_tables);
+        if (sideTableDefect(runs, seq_len, self.fasta_size)) |entry| return context.fail(.{ .@"index.side_table_invalid" = .{ .entry = entry } });
+        self.side_tables.put(self.arena.allocator(), offset, .{ .seq_len = seq_len, .runs = runs }) catch return context.allocation(.side_tables, null);
+        return runs;
     }
 
-    fn clearPrefetch(self: *ZfiOnDemand) void {
-        self.prefetched = &.{};
-        self.prefetched_names = &.{};
-        self.prefetched_candidates = &.{};
-        _ = self.prefetch_arena.reset(.retain_capacity);
-        self.last = null;
+    fn forgetSideTables(self: *Zfi) void {
+        if (self.side_tables.count() == 0) return;
+        self.side_tables = .empty;
+        _ = self.arena.reset(.retain_capacity);
     }
 
-    fn findAt(self: *ZfiOnDemand, request: usize, name: []const u8, context: *Diagnostics) diagnostics.Error!?usize {
-        if (request < self.prefetched.len and self.prefetched_names[request] == name.ptr) {
-            const result = self.prefetched[request];
-            switch (result.state) {
-                .found => {
-                    const candidate = self.prefetched_candidates[result.candidate];
-                    self.last = .{ .index = candidate.ordinal, .record = candidate.record.decode() };
-                    return candidate.ordinal;
-                },
-                .missing => return null,
-                .unknown => {},
-            }
-        }
-        return self.find(name, context);
-    }
-
-    fn nameEquals(self: *ZfiOnDemand, offset: u64, name: []const u8, context: *Diagnostics) diagnostics.Error!bool {
-        var done: usize = 0;
-        while (done < name.len) {
-            const len = @min(self.name.len, name.len - done);
-            const stored = try self.read(self.blob_start + offset + done, self.name[0..len], context);
-            if (!std.mem.eql(u8, stored, name[done..][0..len])) return false;
-            done += len;
-        }
-        return true;
-    }
-
-    fn sideTable(self: *ZfiOnDemand, rec: IndexRecord) ?[]const SideTableLine {
-        const sides = self.side_tables.get(rec.sideTableOffset()) orelse return null;
-        if (sides.seq_offset != rec.seq_offset or sides.seq_len != rec.seq_len) return null;
-        return sides.lines;
-    }
-
-    fn find(self: *ZfiOnDemand, name: []const u8, context: *Diagnostics) diagnostics.Error!?usize {
-        const count: u64 = self.record_count;
-        const ordinal_bits = NameTable.ordinalBits(count);
+    fn find(self: *Zfi, name: []const u8, context: *Diagnostics) diagnostics.Error!?usize {
+        const count: u64 = self.layout.record_count;
+        const slot_count = NameTable.slotCount(count);
         const name_hash = NameTable.hash(name);
-        const wanted = NameTable.fingerprint(name_hash, ordinal_bits);
-        var slot = NameTable.home(name_hash, self.table_slots);
-        var window_buffer: [16]u32 = undefined;
-        var window: []const u32 = &.{};
-        var window_start: u64 = 0;
-        for (0..self.table_slots) |_| {
-            if (slot < window_start or slot >= window_start + window.len) {
-                const len = @min(window_buffer.len, self.table_slots - slot);
-                context.at = .{ .source = .zfi, .location = .{ .offset = self.table_start + slot * 4 } };
-                _ = try self.read(self.table_start + slot * 4, std.mem.sliceAsBytes(window_buffer[0..@intCast(len)]), context);
-                window = window_buffer[0..@intCast(len)];
-                window_start = slot;
+        const wanted = NameTable.fingerprint(name_hash, NameTable.ordinalBits(count));
+        var slot = NameTable.home(name_hash, slot_count);
+        var buffer: [NameTable.BLOCK_BYTES]u8 = undefined;
+        var slots: []const u8 = &.{};
+        var block: ?u64 = null;
+        for (0..slot_count) |_| {
+            if (block != slot / NameTable.BLOCK_SLOTS) {
+                block = slot / NameTable.BLOCK_SLOTS;
+                slots = try self.nameSlots(block.?, &buffer, context);
             }
-            const value: u64 = std.mem.littleToNative(u32, window[@intCast(slot - window_start)]);
-            if (value == 0) return null;
-            const ordinal_plus_one = value & ((@as(u64, 1) << ordinal_bits) - 1);
-            if (ordinal_plus_one == 0 or ordinal_plus_one > count) {
-                context.at = .{ .source = .zfi, .location = .{ .offset = self.table_start + slot * 4 } };
-                return context.fail(.{ .@"index.name_table_invalid" = .{ .slot = slot } });
+            const value = std.mem.readInt(u32, slots[@intCast(slot % NameTable.BLOCK_SLOTS * @sizeOf(u32))..][0..4], .little);
+            const entry = (NameTable.entryOf(value, count) catch return self.damagedNames(block.?, context)) orelse return null;
+            if (entry.fingerprint == wanted) {
+                const found = try self.facts(entry.ordinal, context);
+                if (try self.isNamed(entry.ordinal, found, name, context)) return entry.ordinal;
             }
-            if (value >> ordinal_bits == wanted) {
-                const ordinal: usize = @intCast(ordinal_plus_one - 1);
-                const rec = try self.record(ordinal, context);
-                try checkNameExtent(rec, self.blob_len, context);
-                if (rec.name_len == name.len and try self.nameEquals(rec.name_offset, name, context)) return ordinal;
-            }
-            slot = if (slot + 1 == self.table_slots) 0 else slot + 1;
+            slot = if (slot + 1 == slot_count) 0 else slot + 1;
         }
         return null;
+    }
+
+    fn nameBlocks(self: *const Zfi, first: u64, count: u64) Extent {
+        const table = self.layout.sections.get(.name_table);
+        const end = @min((first + count) * NameTable.BLOCK_BYTES, NameTable.storedBytes(self.layout.record_count));
+        return .{ .start = table.start + first * NameTable.BLOCK_BYTES, .len = end - first * NameTable.BLOCK_BYTES };
+    }
+
+    fn nameSlots(self: *Zfi, block: u64, buffer: *[NameTable.BLOCK_BYTES]u8, context: *Diagnostics) diagnostics.Error![]const u8 {
+        const extent = self.nameBlocks(block, 1);
+        context.at = .{ .source = .zfi, .location = .{ .offset = extent.start } };
+        return NameTable.checkedSlots(try self.read(extent.start, buffer[0..@intCast(extent.len)], context), block) orelse self.damagedNames(block, context);
+    }
+
+    fn damagedNames(self: *const Zfi, block: u64, context: *Diagnostics) diagnostics.Error {
+        @branchHint(.cold);
+        context.at = .{ .source = .zfi, .location = .{ .offset = self.nameBlocks(block, 1).start } };
+        return context.damaged(.name_table);
+    }
+
+    fn isNamed(self: *Zfi, ordinal: usize, record: ZfiRecord.Facts, name: []const u8, context: *Diagnostics) diagnostics.Error!bool {
+        const found = try self.headers.name(record, ordinal, context);
+        if (std.mem.eql(u8, found, name)) return true;
+        const bits = NameTable.ordinalBits(self.layout.record_count);
+        if (NameTable.fingerprint(NameTable.hash(found), bits) == NameTable.fingerprint(NameTable.hash(name), bits)) return false;
+        return self.headers.mismatch(record.header_offset, ordinal, context);
+    }
+
+    const REQUEST_BITS = 30;
+    const REQUEST_MASK = (1 << REQUEST_BITS) - 1;
+
+    fn claimNames(self: *Zfi, allocator: std.mem.Allocator, names: []const []const u8, owners: []u32, claims: []NameClaim, buffer: []u8) error{OutOfMemory}!void {
+        if (names.len > REQUEST_MASK) return;
+        const count: u64 = self.layout.record_count;
+        const bits = NameTable.ordinalBits(count);
+        const slots = NameTable.slotCount(count);
+        const wanted = try allocator.alloc(u32, names.len);
+        const keys = try allocator.alloc(u64, names.len);
+        const scratch = try allocator.alloc(u64, names.len);
+        for (names, wanted, keys, 0..) |name, *fingerprint, *key, i| {
+            const name_hash = NameTable.hash(name);
+            fingerprint.* = @intCast(NameTable.fingerprint(name_hash, bits));
+            key.* = NameTable.home(name_hash, slots) << REQUEST_BITS | i;
+        }
+        radixSort(keys, scratch, REQUEST_BITS);
+
+        var window = SlotWindow{ .zfi = self, .buffer = buffer, .slot_count = slots };
+        var claimed: usize = 0;
+        var previous: ?u64 = null;
+        for (0..keys.len) |k| {
+            const key = keys[k];
+            const request: u32 = @intCast(key & REQUEST_MASK);
+            if (previous) |earlier| {
+                const same: u32 = @intCast(earlier & REQUEST_MASK);
+                if (earlier >> REQUEST_BITS == key >> REQUEST_BITS and std.mem.eql(u8, names[same], names[request])) {
+                    owners[request] = same;
+                    continue;
+                }
+            }
+            previous = key;
+            claims[request] = window.claim(key >> REQUEST_BITS, wanted[request], keys[k + 1 ..]);
+            if (claims[request].state != .by_hash) continue;
+            keys[claimed] = @as(u64, claims[request].ordinal) << REQUEST_BITS | request;
+            claimed += 1;
+        }
+        self.readClaimedRecords(keys[0..claimed], scratch[0..claimed], claims, buffer);
+        try self.readClaimedSideTables(keys[0..claimed], scratch[0..claimed], claims, buffer);
+    }
+
+    const SlotWindow = struct {
+        zfi: *Zfi,
+        buffer: []u8,
+        slot_count: u64,
+        first: u64 = 0,
+        blocks: u64 = 0,
+
+        const PROBE_SLOTS = 16;
+
+        fn claim(self: *SlotWindow, home: u64, wanted: u32, following: []const u64) NameClaim {
+            var slot = home;
+            for (0..self.slot_count) |_| {
+                const value = self.at(slot, following) orelse return .{};
+                const entry = (NameTable.entryOf(value, self.zfi.layout.record_count) catch return .{}) orelse return .{ .state = .missing };
+                if (entry.fingerprint == wanted) return .{ .state = .by_hash, .ordinal = @intCast(entry.ordinal) };
+                slot = if (slot + 1 == self.slot_count) 0 else slot + 1;
+            }
+            return .{};
+        }
+
+        fn at(self: *SlotWindow, slot: u64, following: []const u64) ?u32 {
+            const block = slot / NameTable.BLOCK_SLOTS;
+            if (block < self.first or block >= self.first + self.blocks) {
+                if (!self.load(slot, following)) return null;
+            }
+            const start = (block - self.first) * NameTable.BLOCK_BYTES + NameTable.BLOCK_CHECK_BYTES + slot % NameTable.BLOCK_SLOTS * @sizeOf(u32);
+            return std.mem.readInt(u32, self.buffer[@intCast(start)..][0..4], .little);
+        }
+
+        fn load(self: *SlotWindow, slot: u64, following: []const u64) bool {
+            const first = slot / NameTable.BLOCK_SLOTS;
+            const most = self.buffer.len / NameTable.BLOCK_BYTES;
+            var last = @min(slot + PROBE_SLOTS, self.slot_count) - 1;
+            for (following) |key| {
+                const next = @min((key >> REQUEST_BITS) + PROBE_SLOTS, self.slot_count) - 1;
+                if (next <= last) continue;
+                if (next > last + READ_GAP_BYTES / @sizeOf(u32) or next / NameTable.BLOCK_SLOTS - first >= most) break;
+                last = next;
+            }
+            self.blocks = 0;
+            const count = last / NameTable.BLOCK_SLOTS - first + 1;
+            const extent = self.zfi.nameBlocks(first, count);
+            const bytes = self.buffer[0..@intCast(extent.len)];
+            const got = std.Io.File.readPositionalAll(self.zfi.file, self.zfi.io, bytes, extent.start) catch 0;
+            if (got != bytes.len) return false;
+            var blocks = std.mem.window(u8, bytes, NameTable.BLOCK_BYTES, NameTable.BLOCK_BYTES);
+            var index = first;
+            while (blocks.next()) |block| : (index += 1) if (NameTable.checkedSlots(block, index) == null) return false;
+            self.first = first;
+            self.blocks = count;
+            return true;
+        }
+    };
+
+    fn readClaimedRecords(self: *Zfi, keys: []u64, scratch: []u64, claims: []NameClaim, buffer: []u8) void {
+        radixSort(keys, scratch, REQUEST_BITS);
+        const section = self.layout.sections.get(.records);
+        var i: usize = 0;
+        while (i < keys.len) {
+            const first = keys[i] >> REQUEST_BITS;
+            var end = i + 1;
+            while (end < keys.len) : (end += 1) {
+                const next = keys[end] >> REQUEST_BITS;
+                if ((next - (keys[end - 1] >> REQUEST_BITS)) * @sizeOf(ZfiRecord) > READ_GAP_BYTES or (next - first + 1) * @sizeOf(ZfiRecord) > buffer.len) break;
+            }
+            const bytes = buffer[0..@intCast(((keys[end - 1] >> REQUEST_BITS) - first + 1) * @sizeOf(ZfiRecord))];
+            const got = std.Io.File.readPositionalAll(self.file, self.io, bytes, section.start + first * @sizeOf(ZfiRecord)) catch 0;
+            for (keys[i..end]) |key| {
+                const claim = &claims[@intCast(key & REQUEST_MASK)];
+                const record = std.mem.bytesToValue(ZfiRecord, bytes[@intCast(((key >> REQUEST_BITS) - first) * @sizeOf(ZfiRecord))..][0..@sizeOf(ZfiRecord)]);
+                if (got == bytes.len and record.decode() != null) claim.record = record else claim.* = .{};
+            }
+            i = end;
+        }
+    }
+
+    fn readClaimedSideTables(self: *Zfi, keys: []u64, scratch: []u64, claims: []const NameClaim, buffer: []u8) error{OutOfMemory}!void {
+        var wanted: usize = 0;
+        for (0..keys.len) |k| {
+            const request = keys[k] & REQUEST_MASK;
+            const facts_ = (claims[@intCast(request)].record orelse continue).decode() orelse continue;
+            if (facts_.shape != .side_table or self.side_tables.contains(facts_.shape.side_table)) continue;
+            keys[wanted] = facts_.shape.side_table / SECTION_ALIGNMENT << REQUEST_BITS | request;
+            wanted += 1;
+        }
+        if (wanted == 0) return;
+        const tables = keys[0..wanted];
+        radixSort(tables, scratch[0..wanted], REQUEST_BITS);
+        const section = self.layout.sections.get(.side_tables);
+        const offsetOf = struct {
+            fn get(key: u64) u64 {
+                return (key >> REQUEST_BITS) * SECTION_ALIGNMENT;
+            }
+        }.get;
+        var ignored: diagnostics.Failure = undefined;
+        ignored.reset(.get);
+        var context = Diagnostics{ .failure = &ignored, .at = .{ .source = .zfi } };
+        var i: usize = 0;
+        while (i < tables.len) {
+            const first = offsetOf(tables[i]);
+            if (first >= section.len) return;
+            var end = i + 1;
+            while (end < tables.len and offsetOf(tables[end]) - offsetOf(tables[end - 1]) <= 4 * READ_GAP_BYTES and offsetOf(tables[end]) - first < buffer.len) end += 1;
+            const bytes = buffer[0..@intCast(@min(buffer.len, section.len - first, offsetOf(tables[end - 1]) - first + 4 * READ_GAP_BYTES))];
+            const got = std.Io.File.readPositionalAll(self.file, self.io, bytes, section.start + first) catch 0;
+            if (got != bytes.len) return;
+            for (tables[i..end]) |key| {
+                const table = bytes[@intCast(@min(bytes.len, offsetOf(key) - first))..];
+                if (table.len < @sizeOf(SideTableHead)) break;
+                const head = std.mem.bytesToValue(SideTableHead, table[0..@sizeOf(SideTableHead)]);
+                if (head.run_count > (table.len - @sizeOf(SideTableHead)) / @sizeOf(LineRun)) continue;
+                const runs = try self.arena.allocator().alloc(LineRun, @intCast(head.run_count));
+                @memcpy(std.mem.sliceAsBytes(runs), table[@sizeOf(SideTableHead)..][0 .. runs.len * @sizeOf(LineRun)]);
+                const seq_len = claims[@intCast(key & REQUEST_MASK)].record.?.decode().?.seq_len;
+                _ = self.keepSideTable(offsetOf(key), seq_len, head, runs, &context) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
+            i = end;
+        }
     }
 };
 
@@ -903,169 +1025,68 @@ fn radixSort(keys: []u64, scratch: []u64, low_bit: u7) void {
 }
 
 pub const EntryStream = struct {
-    io: std.Io,
-    file: std.Io.File,
-    source: LoadedIndex.IndexSource,
+    index: LoadedIndex,
     context: Diagnostics,
-    fasta_size: u64,
     reader: std.Io.File.Reader,
-    names: ZfiReadWindow = undefined,
-    sides: ZfiReadWindow = undefined,
-    buffers: [3][FAI_READER_BUFFER_BYTES]u8 = undefined,
-    records_end: usize = 0,
-    blob_start: usize = 0,
-    blob_len: usize = 0,
-    table_start: usize = 0,
-    table: ?NameTable.Builder = null,
-    allocator: std.mem.Allocator = undefined,
-    previous_side_end: usize = 0,
-    remaining: u32 = 0,
+    buffers: [2][FAI_READER_BUFFER_BYTES]u8 align(@alignOf(ZfiRecord)) = undefined,
     ordinal: u64 = 0,
     row: u64 = 0,
     entry: Entry = undefined,
 
-    pub const Entry = struct { record: IndexRecord, name: []const u8, offset: u64, ordinal: u64 };
+    pub const Entry = struct { record: IndexRecord, name: []const u8 = "", offset: u64, ordinal: u64 };
+
+    const RECORDS_PER_READ = FAI_READER_BUFFER_BYTES / @sizeOf(ZfiRecord);
 
     pub fn open(self: *EntryStream, allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, selection: IndexSelection, failure: *diagnostics.Failure) diagnostics.Error!void {
-        var shell = try loadIndex(allocator, io, fasta_path, selection, .{ .stream = .{ .entries = self } }, failure);
-        shell.deinit();
-    }
-
-    pub fn openWithFasta(self: *EntryStream, allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, selection: IndexSelection, failure: *diagnostics.Failure) diagnostics.Error!std.Io.File {
-        var shell = try loadIndex(allocator, io, fasta_path, selection, .{ .stream = .{ .entries = self, .check_name_table = false } }, failure);
-        shell.arena.deinit();
-        return shell.fasta_file;
+        const index = try loadIndex(allocator, io, fasta_path, selection, .stream, failure);
+        self.* = .{ .index = index, .context = .{ .failure = failure, .at = .{ .source = if (index.source == .zfi) .zfi else .fai } }, .reader = undefined };
+        if (index.fai_file) |file| self.reader = file.reader(io, &self.buffers[0]);
     }
 
     pub fn close(self: *EntryStream) void {
-        if (self.table) |*table| table.deinit(self.allocator);
-        self.file.close(self.io);
+        self.index.deinit();
         self.* = undefined;
     }
 
     pub fn next(self: *EntryStream) diagnostics.Error!?*const Entry {
-        return switch (self.source) {
-            .zfi => self.nextZfi(),
-            .fai => self.nextFai(),
-        };
+        return if (self.index.zfi) |zfi| self.nextZfi(zfi) else self.nextFai();
     }
 
-    pub fn entryName(self: *EntryStream, entry: *const Entry) diagnostics.Error![]const u8 {
-        if (self.source == .fai or self.table != null) return entry.name;
-        self.context.at = .{ .source = .zfi, .record = entry.ordinal, .location = .{ .offset = entry.offset } };
-        return self.names.take(self.blob_start + entry.record.name_offset, entry.record.name_len, &self.context);
+    pub fn recordCount(self: *const EntryStream) ?u32 {
+        return if (self.index.zfi) |zfi| zfi.layout.record_count else null;
     }
 
-    pub fn sideLineCount(self: *EntryStream, record: IndexRecord) diagnostics.Error!u64 {
-        return std.mem.readInt(u64, (try self.sides.take(record.sideTableOffset(), 8, &self.context))[0..8], .little);
-    }
-
-    pub fn sideLine(self: *EntryStream, record: IndexRecord, index: u64) diagnostics.Error!SideTableLine {
-        const offset = record.sideTableOffset() + 8 + index * @sizeOf(SideTableLine);
-        return std.mem.bytesToValue(SideTableLine, try self.sides.take(offset, @sizeOf(SideTableLine), &self.context));
-    }
-
-    fn start(self: *EntryStream, io: std.Io, file: std.Io.File, source: LoadedIndex.IndexSource, fasta_size: u64, context: *Diagnostics) void {
-        self.* = .{ .io = io, .file = file, .source = source, .context = context.*, .fasta_size = fasta_size, .reader = undefined };
-        self.reader = file.reader(io, &self.buffers[0]);
-    }
-
-    fn startZfi(self: *EntryStream, allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, zfi_size: u64, fasta_size: u64, fasta_mtime_ns: i96, check_name_table: bool, context: *Diagnostics) diagnostics.Error!void {
-        self.start(io, file, .zfi, fasta_size, context);
-        const size = std.math.cast(usize, zfi_size) orelse return context.capacity(.map_bytes, std.math.maxInt(usize), zfi_size);
-        context.at.location.offset = 0;
-        if (size < @sizeOf(ZfiHeader)) return context.truncated(.header, ZFI_HEADER_BYTES, size);
-        const header_bytes = self.reader.interface.takeArray(ZFI_HEADER_BYTES) catch |err| switch (err) {
-            error.ReadFailed => return context.ioFailure(.read, self.reader.err orelse err),
-            error.EndOfStream => return context.read(0, ZFI_HEADER_BYTES, self.reader.interface.buffered().len, null),
-        };
-        const header = std.mem.bytesToValue(ZfiHeader, header_bytes);
-        self.records_end = try checkZfiHeader(header, fasta_size, size, context);
-        self.names = .{ .file = self.file, .io = io, .buffer = &self.buffers[1] };
-        self.sides = .{ .file = self.file, .io = io, .buffer = &self.buffers[2] };
-        var tail: [ZFI_TRAILER_BYTES]u8 = undefined;
-        const tail_start = size - @min(tail.len, size);
-        const tail_bytes = tail[0 .. size - tail_start];
-        @memcpy(tail_bytes, try self.sides.take(tail_start, tail_bytes.len, context));
-        context.at = .{ .source = .zfi, .location = .{ .offset = size } };
-        const blob = switch (locateZfiNameBlob(tail_bytes, tail_start, size, header.record_count, self.records_end, context)) {
-            .invalid => |details| return context.fail(details),
-            .blob => |blob| blob,
-        };
-        context.at.location.offset = blob.trailing.source_mtime_offset;
-        try checkSourceTime(blob.trailing.source_mtime_ns, fasta_mtime_ns, context);
-        self.blob_start = blob.regions.blob_start;
-        self.blob_len = blob.regions.blob_len;
-        self.table_start = blob.regions.table_start;
-        self.allocator = allocator;
-        if (check_name_table) self.table = NameTable.Builder.init(allocator, header.record_count) catch return context.allocation(.name_map, blob.regions.table_len);
-        errdefer if (self.table) |*table| {
-            table.deinit(allocator);
-            self.table = null;
-        };
-        self.previous_side_end = self.records_end;
-        self.reader.seekTo(ZFI_HEADER_BYTES) catch |err| return context.ioFailure(.read, err);
-        self.remaining = header.record_count;
-    }
-
-    fn nextZfi(self: *EntryStream) diagnostics.Error!?*const Entry {
-        if (self.remaining == 0) {
-            if (self.table) |*table| {
-                defer {
-                    table.deinit(self.allocator);
-                    self.table = null;
-                }
-                try self.compareTable(table.bytes());
-            }
-            return null;
+    pub fn nameTableDifference(self: *EntryStream, expected: []const u32) diagnostics.Error!?diagnostics.Reference {
+        const zfi = self.index.zfi.?;
+        var blocks = std.mem.window(u32, expected, NameTable.BLOCK_SLOTS, NameTable.BLOCK_SLOTS);
+        var index: u64 = 0;
+        while (blocks.next()) |block| : (index += 1) {
+            const stored = try zfi.nameSlots(index, self.buffers[0][0..NameTable.BLOCK_BYTES], &self.context);
+            if (!std.mem.eql(u8, std.mem.sliceAsBytes(block), stored)) return .{ .source = .zfi, .location = .{ .offset = zfi.nameBlocks(index, 1).start } };
         }
-        const context = &self.context;
-        const offset = self.reader.logicalPos();
-        const bytes = self.reader.interface.takeArray(ZFI_INDEX_RECORD_BYTES) catch |err| {
-            context.at = .{ .source = .zfi, .record = self.ordinal + 1, .location = .{ .offset = offset } };
-            switch (err) {
-                error.ReadFailed => return context.ioFailure(.read, self.reader.err orelse err),
-                error.EndOfStream => return context.read(offset, ZFI_INDEX_RECORD_BYTES, self.reader.interface.buffered().len, null),
-            }
-        };
-        const record = std.mem.bytesToValue(ZfiRecord, bytes).decode();
-        const plain = record.isUniformWidth() and nameExtentDefect(record, self.blob_len) == null and uniformGeometryDefect(record, self.fasta_size) == null;
-        if (!plain) {
-            context.at = .{ .source = .zfi, .record = self.ordinal + 1, .location = .{ .offset = offset } };
-            try checkNameExtent(record, self.blob_len, context);
-            if (record.isUniformWidth()) {
-                try checkUniformGeometry(record, self.fasta_size, context);
-            } else {
-                try checkSequenceStart(record, self.fasta_size, context);
-                const end = try checkSideTable(&self.sides, record, self.records_end, self.blob_start, self.fasta_size, context);
-                const table = record.sideTableOffset();
-                if (table < self.previous_side_end) {
-                    context.at.location.offset = table;
-                    return context.fail(.{ .@"index.side_table_order_invalid" = .{ .table_start = table, .minimum_start = self.previous_side_end } });
-                }
-                self.previous_side_end = end;
-            }
+        return null;
+    }
+
+    fn nextZfi(self: *EntryStream, zfi: *Zfi) diagnostics.Error!?*const Entry {
+        const remaining = zfi.layout.record_count - self.ordinal;
+        if (remaining == 0) return null;
+        const ordinal: usize = @intCast(self.ordinal);
+        const place = ordinal % RECORDS_PER_READ;
+        const block = std.mem.bytesAsSlice(ZfiRecord, &self.buffers[0]);
+        if (place == 0) {
+            self.context.at = zfi.reference(ordinal);
+            const bytes = std.mem.sliceAsBytes(block[0..@intCast(@min(RECORDS_PER_READ, remaining))]);
+            const got = try zfi.read(self.context.at.location.offset.?, bytes, &self.context);
+            if (got.ptr != bytes.ptr) @memcpy(bytes, got);
         }
-        const name = if (self.table) |*table| named: {
-            context.at = .{ .source = .zfi, .record = self.ordinal + 1, .location = .{ .offset = offset } };
-            const name = try self.names.take(self.blob_start + record.name_offset, record.name_len, context);
-            table.insert(name);
-            break :named name;
-        } else "";
-        self.remaining -= 1;
+        const facts = block[place].decode() orelse {
+            self.context.at = zfi.reference(ordinal);
+            return self.context.damaged(.records);
+        };
+        zfi.forgetSideTables();
+        self.entry = .{ .record = try zfi.locate(ordinal, facts, &self.context), .offset = zfi.reference(ordinal).location.offset.?, .ordinal = self.ordinal + 1 };
         self.ordinal += 1;
-        self.entry = .{ .record = record, .name = name, .offset = offset, .ordinal = self.ordinal };
         return &self.entry;
-    }
-
-    fn compareTable(self: *EntryStream, expected: []const u8) diagnostics.Error!void {
-        var done: usize = 0;
-        while (done < expected.len) {
-            const len = @min(expected.len - done, self.buffers[2].len);
-            const stored = try self.sides.take(self.table_start + done, len, &self.context);
-            try compareNameTable(expected[done..][0..len], stored, self.table_start, done, &self.context);
-            done += len;
-        }
     }
 
     fn nextFai(self: *EntryStream) diagnostics.Error!?*const Entry {
@@ -1098,17 +1119,13 @@ pub const EntryStream = struct {
             }
             const fields = long orelse try parseFaiIndexLine(line, context);
             const record = IndexRecord{ .name_offset = offset, .name_len = fields.name_len, .seq_offset = fields.seq_offset, .seq_len = fields.seq_len, .line_bases = fields.line_bases, .line_bytes = fields.line_bytes };
-            try checkUniformGeometry(record, self.fasta_size, context);
+            try checkUniformGeometry(record, self.index.fasta_size, context);
             self.ordinal += 1;
             self.entry = .{ .record = record, .name = line[0..fields.name_end], .offset = offset, .ordinal = self.ordinal };
             return &self.entry;
         }
     }
 };
-
-fn streamShell(allocator: std.mem.Allocator, io: std.Io, fasta_file: std.Io.File, fasta_size: u64, source: LoadedIndex.IndexSource) LoadedIndex {
-    return .{ .io = io, .fasta_file = fasta_file, .records = .{ .owned = &.{} }, .fasta_size = fasta_size, .zfi_data = null, .source = source, .arena = .init(allocator) };
-}
 
 pub fn loadIndex(
     allocator: std.mem.Allocator,
@@ -1166,60 +1183,20 @@ pub fn loadIndex(
     return (try tryLoadFai(allocator, io, fai_path, fasta_file, fasta_stat, mode, &context)) orelse context.fail(.{ .@"index.not_found" = .{ .zfi_source = .zfi, .fai_source = .fai } });
 }
 
-const NON_UNIFORM_WIDTH_FLAG: u8 = 1;
-
-const SIDE_TABLE_OFFSET_BYTES = 5;
-
-const ZFI_TRAILER_BYTES = ZFI_SOURCE_ID_BYTES + ZFI_NAME_FOOTER_BYTES;
+const SECTION_ALIGNMENT = 8;
 
 const FAI_READER_BUFFER_BYTES: usize = 65_600;
 
-fn decodeZfiNameFooterBytes(footer_bytes: []const u8) ?u64 {
-    if (footer_bytes.len < ZFI_NAME_FOOTER_BYTES) return null;
-    if (!std.mem.eql(u8, footer_bytes[0..4], &ZFI_NAME_FOOTER_MAGIC)) return null;
-    return std.mem.readInt(u64, footer_bytes[4..12], .little);
-}
-
-fn decodeZfiSourceIdBytes(id_bytes: []const u8) ?u64 {
-    if (id_bytes.len < ZFI_SOURCE_ID_BYTES) return null;
-    if (!std.mem.eql(u8, id_bytes[0..4], &ZFI_SOURCE_ID_MAGIC)) return null;
-    return std.mem.readInt(u64, id_bytes[4..12], .little);
-}
-
-const ZfiTrailingMeta = struct {
-    payload_end: usize,
-    name_blob_len: u64,
-    source_mtime_ns: u64,
-    source_mtime_offset: usize,
-};
-
-fn parseZfiTrailingMeta(zfi_data: []const u8) ?ZfiTrailingMeta {
-    if (zfi_data.len < ZFI_TRAILER_BYTES) return null;
-    const trailer = zfi_data[zfi_data.len - ZFI_TRAILER_BYTES ..];
-    const mtime_ns = decodeZfiSourceIdBytes(trailer[0..ZFI_SOURCE_ID_BYTES]) orelse return null;
-    const name_blob_len = decodeZfiNameFooterBytes(trailer[ZFI_SOURCE_ID_BYTES..]) orelse return null;
-    return .{
-        .payload_end = zfi_data.len - ZFI_TRAILER_BYTES,
-        .name_blob_len = name_blob_len,
-        .source_mtime_ns = mtime_ns,
-        .source_mtime_offset = zfi_data.len - ZFI_TRAILER_BYTES + 4,
-    };
-}
-
 comptime {
-    if (builtin.cpu.arch.endian() != .little) {
-        @compileError(".zfi records are read in place, which needs a little-endian target");
+    if (builtin.cpu.arch.endian() != .little) @compileError(".zfi records are read in place, which needs a little-endian target");
+    if (@sizeOf(ZfiHeader) != 32 or @sizeOf(ZfiSection) != 16 or @sizeOf(ZfiRecord) != 16 or @sizeOf(SideTableHead) != 16 or @sizeOf(LineRun) != 24) @compileError("a .zfi structure differs from its size on disk");
+    for (.{ ZfiHeader, ZfiSection, ZfiRecord, SideTableHead, LineRun }) |Type| {
+        if (@sizeOf(Type) % SECTION_ALIGNMENT != 0 or @alignOf(Type) > SECTION_ALIGNMENT) @compileError("a .zfi structure breaks the section alignment");
     }
-    if (@sizeOf(ZfiHeader) != ZFI_HEADER_BYTES) @compileError("ZfiHeader size drifted from wire contract");
-    if (@sizeOf(ZfiRecord) != ZFI_INDEX_RECORD_BYTES or @alignOf(ZfiRecord) != 8) @compileError("ZfiRecord size drifted from wire contract");
-    if (@sizeOf(SideTableLine) != ZFI_SIDE_TABLE_LINE_BYTES) @compileError("SideTableLine size drifted from wire contract");
-    if (@offsetOf(ZfiHeader, "magic") != 0) @compileError("ZfiHeader.magic offset");
-    if (@offsetOf(ZfiHeader, "record_count") != 4) @compileError("ZfiHeader.record_count offset");
-    if (@offsetOf(ZfiHeader, "source_size") != 8) @compileError("ZfiHeader.source_size offset");
-    if (@offsetOf(SideTableLine, "base_start") != 0) @compileError("SideTableLine.base_start offset");
-    if (@offsetOf(SideTableLine, "byte_offset") != 8) @compileError("SideTableLine.byte_offset offset");
-    if (@offsetOf(SideTableLine, "line_bytes") != 16) @compileError("SideTableLine.line_bytes offset");
-    if (@offsetOf(SideTableLine, "line_bases") != 20) @compileError("SideTableLine.line_bases offset");
+}
+
+fn checksum(seed: u64, bytes: []const u8) u64 {
+    return std.hash.XxHash3.hash(seed, bytes);
 }
 
 const Diagnostics = struct {
@@ -1230,7 +1207,7 @@ const Diagnostics = struct {
         return switch (std.meta.activeTag(details)) {
             .@"fasta.no_records" => .stat,
             .@"index.not_found" => .open,
-            .@"index.older_than_source", .@"index.source_size_mismatch", .@"index.source_mtime_mismatch" => .check_identity,
+            .@"index.older_than_source", .@"index.source_size_mismatch", .@"index.source_mtime_mismatch", .@"pair.header_mismatch" => .check_identity,
             else => .parse,
         };
     }
@@ -1261,6 +1238,13 @@ const Diagnostics = struct {
         var at = self.at;
         at.location.offset = offset;
         return self.failure.fail(.{ .details = diagnostics.readFailure(requested, received), .stage = .read, .at = at, .cause = if (cause) |err| .{ .zig = err } else null });
+    }
+
+    fn fastaRead(self: *const Diagnostics, offset: u64, requested: u64, received: ?u64, cause: ?anyerror) diagnostics.Error {
+        @branchHint(.cold);
+        var from_fasta = self.*;
+        from_fasta.at.source = .fasta;
+        return from_fasta.read(offset, requested, received, cause);
     }
 
     fn allocation(self: *const Diagnostics, role: diagnostics.AllocationRole, bytes: ?u64) diagnostics.Error {
@@ -1297,9 +1281,9 @@ const Diagnostics = struct {
         return std.math.add(u64, value, 1) catch return self.failure.fail(.{ .details = .{ .@"resource.count_overflow" = .{ .counter = counter, .max_value = std.math.maxInt(u64), .current = value, .increment = 1 } }, .stage = .parse, .at = self.at });
     }
 
-    fn overflow(self: *const Diagnostics, field: diagnostics.IndexField, arithmetic: diagnostics.Arithmetic, lhs: u128, rhs: u128, max: u128) diagnostics.Error {
+    fn damaged(self: *const Diagnostics, section: Section) diagnostics.Error {
         @branchHint(.cold);
-        return self.fail(.{ .@"index.arithmetic_overflow" = .{ .field = field, .arithmetic = arithmetic, .lhs = lhs, .rhs = rhs, .max_value = max } });
+        return self.fail(.{ .@"index.checksum_mismatch" = .{ .section = section } });
     }
 
     fn truncated(self: *const Diagnostics, section: diagnostics.Section, required: u128, available: u64) diagnostics.Error {
@@ -1308,30 +1292,8 @@ const Diagnostics = struct {
     }
 };
 
-const ZfiNameRegions = struct { blob_start: usize, blob_len: usize, table_start: usize, table_len: usize };
-
-fn zfiNameRegions(payload_end: usize, name_blob_len: u64, record_count: u32, records_end: usize) union(enum) { regions: ZfiNameRegions, invalid: diagnostics.Details } {
-    const table_len: usize = @intCast(NameTable.slotCount(record_count) * 4);
-    if (payload_end < records_end or payload_end - records_end < table_len) return .{ .invalid = .{ .@"index.truncated" = .{ .section = .name_table, .required_end = @as(u128, records_end) + table_len, .available_end = payload_end } } };
-    const table_start = payload_end - table_len;
-    const out_of_bounds: diagnostics.Details = .{ .@"index.name_blob_out_of_bounds" = .{ .name_blob_bytes = name_blob_len, .payload_end = table_start, .records_end = records_end } };
-    const blob_len = std.math.cast(usize, name_blob_len) orelse return .{ .invalid = out_of_bounds };
-    const blob_start = std.math.sub(usize, table_start, blob_len) catch return .{ .invalid = out_of_bounds };
-    if (blob_start < records_end) return .{ .invalid = out_of_bounds };
-    return .{ .regions = .{ .blob_start = blob_start, .blob_len = blob_len, .table_start = table_start, .table_len = table_len } };
-}
-
-fn checkedRecordWords(record_count: u32) usize {
-    return (@as(usize, record_count) + @bitSizeOf(usize) - 1) / @bitSizeOf(usize);
-}
-
-fn zfiRecordsEnd(record_count: u32, context: *Diagnostics) diagnostics.Error!usize {
-    const records_bytes = std.math.mul(usize, @as(usize, record_count), ZFI_INDEX_RECORD_BYTES) catch return context.overflow(.record_count, .multiply, record_count, ZFI_INDEX_RECORD_BYTES, std.math.maxInt(usize));
-    return std.math.add(usize, @sizeOf(ZfiHeader), records_bytes) catch return context.overflow(.record_count, .add, @sizeOf(ZfiHeader), records_bytes, std.math.maxInt(usize));
-}
-
 fn tryLoadZfi(
-    backing_allocator: std.mem.Allocator,
+    allocator: std.mem.Allocator,
     io: std.Io,
     zfi_path: []const u8,
     fasta_file: std.Io.File,
@@ -1339,182 +1301,27 @@ fn tryLoadZfi(
     mode: LoadMode,
     context: *Diagnostics,
 ) diagnostics.Error!?LoadedIndex {
-    const zfi_file = platform.openWithoutWaiting(io, zfi_path) catch |err| switch (err) {
+    const file = platform.openWithoutWaiting(io, zfi_path) catch |err| switch (err) {
         error.FileNotFound => {
             _ = std.Io.Dir.cwd().statFile(io, zfi_path, .{ .follow_symlinks = false }) catch return null;
             return context.ioFailure(.open, err);
         },
         else => return context.ioFailure(.open, err),
     };
-    var keep_file = false;
-    defer if (!keep_file) zfi_file.close(io);
-
-    const zfi_stat = zfi_file.stat(io) catch |err| return context.ioFailure(.stat, err);
-
-    if (zfi_stat.kind != .file) return context.notRegularFile(zfi_stat.kind, .open);
-    if (zfi_stat.size == 0) {
-        return context.truncated(.header, ZFI_HEADER_BYTES, zfi_stat.size);
-    }
-
-    if (mode == .stream) {
-        try mode.stream.entries.startZfi(backing_allocator, io, zfi_file, zfi_stat.size, fasta_stat.size, fasta_stat.mtime.nanoseconds, mode.stream.check_name_table, context);
-        keep_file = true;
-        errdefer mode.stream.entries.close();
-        return streamShell(backing_allocator, io, fasta_file, fasta_stat.size, .zfi);
-    }
-
-    switch (mode) {
-        .lookup_full_map, .requested => {
-            const loaded = try openZfiOnDemand(backing_allocator, io, zfi_file, zfi_stat.size, fasta_file, fasta_stat, context);
-            keep_file = true;
-            return loaded;
-        },
-        .catalog, .stats_scan, .stream, .on_access => {},
-    }
-    const zfi_size = std.math.cast(usize, zfi_stat.size) orelse return context.capacity(.map_bytes, std.math.maxInt(usize), zfi_stat.size);
-    var zfi_map = platform.mapFileReadOnly(io, zfi_file, zfi_size) catch |err| return context.mapping(zfi_stat.size, err);
-    errdefer zfi_map.destroy(io);
-
-    const zfi_data: platform.MappedBytes = zfi_map.memory;
-
-    context.at.location.offset = 0;
-    if (zfi_data.len < @sizeOf(ZfiHeader)) {
-        return context.truncated(.header, ZFI_HEADER_BYTES, zfi_data.len);
-    }
-
-    const header: *const ZfiHeader = @ptrCast(@alignCast(zfi_data.ptr));
-    try checkZfiMagic(header.magic, context);
-
-    context.at.location.offset = 8;
-    if (header.source_size != fasta_stat.size) {
-        return context.fail(.{ .@"index.source_size_mismatch" = .{ .stored_bytes = header.source_size, .actual_bytes = fasta_stat.size } });
-    }
-
-    context.at.location.offset = 4;
-    if (header.record_count == 0) return context.fail(.{ .@"index.no_records" = .{ .format = .zfi } });
-
-    const records_end = try zfiRecordsEnd(header.record_count, context);
-    if (zfi_data.len < records_end) return context.truncated(.records, records_end, zfi_data.len);
-
-    const record_bytes = zfi_data[@sizeOf(ZfiHeader)..records_end];
-    const records: []const ZfiRecord = @as(
-        [*]const ZfiRecord,
-        @ptrCast(@alignCast(record_bytes.ptr)),
-    )[0..header.record_count];
-
-    context.at = .{ .source = .zfi, .location = .{ .offset = zfi_data.len } };
-    const trailing = parseZfiTrailingMeta(zfi_data) orelse return context.fail(.{ .@"index.name_footer_missing" = {} });
-    const regions = switch (zfiNameRegions(trailing.payload_end, trailing.name_blob_len, header.record_count, records_end)) {
-        .invalid => |details| return context.fail(details),
-        .regions => |regions| regions,
-    };
-    context.at.location.offset = trailing.source_mtime_offset;
-    try checkSourceTime(trailing.source_mtime_ns, fasta_stat.mtime.nanoseconds, context);
-    const name_blob = zfi_data[regions.blob_start..][0..regions.blob_len];
-    const name_table = zfi_data[regions.table_start..][0..regions.table_len];
-
-    const side_region_start = records_end;
-    const side_region_end = regions.blob_start;
-
-    if (mode != .on_access) try validateZfiRecords(records, fasta_stat.size, zfi_data, name_blob, side_region_start, side_region_end, context);
-    if (mode == .catalog) try verifyNameTable(backing_allocator, .{ .mapped = records }, name_blob, name_table, regions.table_start, context);
-
-    var arena = std.heap.ArenaAllocator.init(backing_allocator);
-    errdefer arena.deinit();
-    const checked_records: []usize = if (mode == .on_access) checked: {
-        const words = arena.allocator().alloc(usize, checkedRecordWords(header.record_count)) catch return context.allocation(.records, null);
-        @memset(words, 0);
-        break :checked words;
-    } else &.{};
-
-    return LoadedIndex{
-        .io = io,
-        .fasta_file = fasta_file,
-        .zfi_map = zfi_map,
-        .records = .{ .mapped = records },
-        .name_blob = name_blob,
-        .fasta_size = fasta_stat.size,
-        .zfi_data = zfi_data,
-        .zfi_side_start = side_region_start,
-        .zfi_side_end = side_region_end,
-        .name_table = name_table,
-        .name_table_offset = regions.table_start,
-        .checked_records = checked_records,
-        .source = .zfi,
-        .arena = arena,
-    };
-}
-
-fn openZfiOnDemand(backing_allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, zfi_size: u64, fasta_file: std.Io.File, fasta_stat: std.Io.File.Stat, context: *Diagnostics) diagnostics.Error!LoadedIndex {
-    const size = std.math.cast(usize, zfi_size) orelse return context.capacity(.map_bytes, std.math.maxInt(usize), zfi_size);
-    context.at.location.offset = 0;
-    if (size < ZFI_HEADER_BYTES) return context.truncated(.header, ZFI_HEADER_BYTES, size);
-    var header_bytes: [ZFI_HEADER_BYTES]u8 = undefined;
-    const got = std.Io.File.readPositionalAll(file, io, &header_bytes, 0) catch |err| return context.read(0, ZFI_HEADER_BYTES, null, err);
-    if (got != ZFI_HEADER_BYTES) return context.read(0, ZFI_HEADER_BYTES, got, null);
-    const header = std.mem.bytesToValue(ZfiHeader, &header_bytes);
-    const records_end = try checkZfiHeader(header, fasta_stat.size, size, context);
-    var tail: [ZFI_TRAILER_BYTES]u8 = undefined;
-    const tail_start = size - @min(tail.len, size);
-    const tail_bytes = tail[0 .. size - tail_start];
-    const tail_got = std.Io.File.readPositionalAll(file, io, tail_bytes, tail_start) catch |err| return context.read(tail_start, tail_bytes.len, null, err);
-    if (tail_got != tail_bytes.len) return context.read(tail_start, tail_bytes.len, tail_got, null);
-    context.at = .{ .source = .zfi, .location = .{ .offset = size } };
-    const blob = switch (locateZfiNameBlob(tail_bytes, tail_start, size, header.record_count, records_end, context)) {
-        .invalid => |details| return context.fail(details),
-        .blob => |blob| blob,
-    };
-    context.at.location.offset = blob.trailing.source_mtime_offset;
-    try checkSourceTime(blob.trailing.source_mtime_ns, fasta_stat.mtime.nanoseconds, context);
-    const zfi = backing_allocator.create(ZfiOnDemand) catch return context.allocation(.records, @sizeOf(ZfiOnDemand));
-    zfi.* = .{
-        .io = io,
-        .file = file,
-        .backing_allocator = backing_allocator,
-        .arena = .init(backing_allocator),
-        .prefetch_arena = .init(backing_allocator),
-        .record_count = header.record_count,
-        .fasta_size = fasta_stat.size,
-        .side_start = records_end,
-        .side_end = blob.regions.blob_start,
-        .blob_start = blob.regions.blob_start,
-        .blob_len = blob.regions.blob_len,
-        .table_start = blob.regions.table_start,
-        .table_slots = NameTable.slotCount(header.record_count),
-    };
+    errdefer file.close(io);
+    const stat = file.stat(io) catch |err| return context.ioFailure(.stat, err);
+    if (stat.kind != .file) return context.notRegularFile(stat.kind, .open);
+    const zfi = try Zfi.open(allocator, io, file, stat.size, fasta_file, fasta_stat, if (mode == .on_access) .mapped else .read, context);
     return .{
         .io = io,
         .fasta_file = fasta_file,
-        .records = .{ .on_demand = header.record_count },
         .fasta_size = fasta_stat.size,
-        .zfi_data = null,
-        .on_demand = zfi,
         .source = .zfi,
-        .arena = .init(backing_allocator),
+        .records = .{ .on_demand = zfi.layout.record_count },
+        .arena = .init(allocator),
+        .zfi = zfi,
     };
 }
-
-const ZfiReadWindow = struct {
-    file: std.Io.File,
-    io: std.Io,
-    buffer: []u8 = &.{},
-    start: u64 = 0,
-    len: usize = 0,
-
-    fn take(self: *ZfiReadWindow, offset: u64, len: usize, context: *Diagnostics) diagnostics.Error![]const u8 {
-        if (len == 0) return self.buffer[0..0];
-        if (offset >= self.start) {
-            const relative = offset - self.start;
-            if (relative <= self.len and len <= self.len - relative) {
-                return self.buffer[@intCast(relative)..][0..len];
-            }
-        }
-        self.len = std.Io.File.readPositionalAll(self.file, self.io, self.buffer, offset) catch |err| return context.read(offset, self.buffer.len, null, err);
-        self.start = offset;
-        if (self.len < len) return context.read(offset, len, self.len, null);
-        return self.buffer[0..len];
-    }
-};
 
 const UNMATCHED_RECORD_INDEX = std.math.maxInt(u32);
 
@@ -1540,24 +1347,6 @@ fn discardUnmatchedNames(map: *std.StringHashMapUnmanaged(u32), storage: [][]con
     for (storage[matched_count..end]) |name| _ = map.remove(name);
 }
 
-const SideTableValidation = struct {
-    expected_base_start: u64 = 0,
-    previous_byte_end: u64 = 0,
-
-    fn accept(self: *SideTableValidation, line: SideTableLine, rec: IndexRecord, fasta_len: u64, entry: u64, context: *Diagnostics) diagnostics.Error!void {
-        if (line.base_start != self.expected_base_start) return context.fail(.{ .@"index.side_base_start_mismatch" = .{ .entry = entry, .base_start = line.base_start, .expected_base_start = self.expected_base_start } });
-        const geometry = diagnostics.Geometry{ .line_bases = line.line_bases, .line_bytes = line.line_bytes };
-        if (geometryConstraint(geometry)) |constraint| return context.fail(.{ .@"index.side_line_geometry_invalid" = .{ .entry = entry, .geometry = geometry, .constraint = constraint } });
-        const byte_end = std.math.add(u64, line.byte_offset, line.line_bytes) catch return context.overflow(.side_byte_end, .add, line.byte_offset, line.line_bytes, std.math.maxInt(u64));
-        if (byte_end > fasta_len) return context.fail(.{ .@"index.sequence_span_out_of_bounds" = .{ .required_end = byte_end, .source_bytes = fasta_len, .entry = entry } });
-        if (self.expected_base_start == 0) {
-            if (line.byte_offset != rec.seq_offset) return context.fail(.{ .@"index.side_first_offset_mismatch" = .{ .first_byte_offset = line.byte_offset, .sequence_offset = rec.seq_offset } });
-        } else if (line.byte_offset < self.previous_byte_end) return context.fail(.{ .@"index.side_line_order_invalid" = .{ .entry = entry, .byte_offset = line.byte_offset, .minimum_offset = self.previous_byte_end } });
-        self.expected_base_start = std.math.add(u64, self.expected_base_start, line.line_bases) catch return context.overflow(.base_start, .add, self.expected_base_start, line.line_bases, std.math.maxInt(u64));
-        self.previous_byte_end = byte_end;
-    }
-};
-
 fn geometryConstraint(geometry: diagnostics.Geometry) ?diagnostics.GeometryConstraint {
     if (geometry.line_bases == 0) return .bases_zero;
     if (geometry.line_bytes == 0) return .bytes_zero;
@@ -1581,78 +1370,20 @@ fn uniformGeometryDefect(rec: IndexRecord, fasta_len: u64) ?diagnostics.Details 
     return null;
 }
 
-fn nameExtentDefect(rec: IndexRecord, blob_len: usize) ?diagnostics.Details {
-    if (!rangeFitsUsize(rec.name_offset, rec.name_len, blob_len)) return .{ .@"index.name_out_of_bounds" = .{ .name_offset = rec.name_offset, .name_bytes = rec.name_len, .blob_bytes = blob_len } };
-    return null;
-}
-
-fn checkSequenceStart(rec: IndexRecord, fasta_len: u64, context: *Diagnostics) diagnostics.Error!void {
-    if (sequenceStartDefect(rec, fasta_len)) |defect| return context.fail(defect);
-}
-
 fn checkUniformGeometry(rec: IndexRecord, fasta_len: u64, context: *Diagnostics) diagnostics.Error!void {
     if (uniformGeometryDefect(rec, fasta_len)) |defect| return context.fail(defect);
 }
 
-fn checkNameExtent(rec: IndexRecord, blob_len: usize, context: *Diagnostics) diagnostics.Error!void {
-    if (nameExtentDefect(rec, blob_len)) |defect| return context.fail(defect);
-}
-
-fn sideTableExtent(rec: IndexRecord, side_start: usize, side_end: usize, count: ?u64, context: *Diagnostics) diagnostics.Error!usize {
-    const wire_offset = rec.sideTableOffset();
-    const offset = std.math.cast(usize, wire_offset) orelse return context.fail(.{ .@"index.side_table_offset_out_of_bounds" = .{ .offset = wire_offset, .region_start = side_start, .region_end = side_end } });
-    if (offset < side_start or offset >= side_end) return context.fail(.{ .@"index.side_table_offset_out_of_bounds" = .{ .offset = offset, .region_start = side_start, .region_end = side_end } });
-    if (offset % @alignOf(u64) != 0) return context.fail(.{ .@"index.side_table_misaligned" = .{ .offset = offset, .alignment_bytes = @alignOf(u64), .section = .side_table_count } });
-    const count_end = std.math.add(usize, offset, 8) catch return context.overflow(.side_offset, .add, offset, 8, std.math.maxInt(usize));
-    if (count_end > side_end) return context.truncated(.side_table_count, count_end, side_end);
-    const line_count = count orelse return count_end;
-    if (line_count == 0) return context.fail(.{ .@"index.side_table_empty" = .{} });
-    const n = std.math.cast(usize, line_count) orelse return context.overflow(.side_count, .multiply, line_count, @sizeOf(SideTableLine), std.math.maxInt(usize));
-    const table_bytes = std.math.mul(usize, n, @sizeOf(SideTableLine)) catch return context.overflow(.side_count, .multiply, line_count, @sizeOf(SideTableLine), std.math.maxInt(usize));
-    const end = std.math.add(usize, count_end, table_bytes) catch return context.overflow(.side_count, .add, count_end, table_bytes, std.math.maxInt(usize));
-    if (end > side_end) return context.truncated(.side_table_entries, end, side_end);
-    return end;
-}
-
-fn checkSideTable(source: anytype, rec: IndexRecord, side_start: usize, side_end: usize, fasta_len: u64, context: *Diagnostics) diagnostics.Error!usize {
-    const count_end = try sideTableExtent(rec, side_start, side_end, null, context);
-    const offset: usize = @intCast(rec.sideTableOffset());
-    context.at.location.offset = offset;
-    const count = std.mem.readInt(u64, (try source.take(offset, 8, context))[0..8], .little);
-    const table_end = try sideTableExtent(rec, side_start, side_end, count, context);
-    try checkSideTableLines(source, rec, count_end, @intCast(count), fasta_len, context);
-    context.at.location.offset = offset;
-    return table_end;
-}
-
-fn checkSideTableLines(source: anytype, rec: IndexRecord, first_line: usize, count: usize, fasta_len: u64, context: *Diagnostics) diagnostics.Error!void {
-    var validation = SideTableValidation{};
-    for (0..count) |i| {
-        context.at.location.offset = first_line + i * @sizeOf(SideTableLine);
-        const line = std.mem.bytesToValue(SideTableLine, try source.take(context.at.location.offset.?, @sizeOf(SideTableLine), context));
-        try validation.accept(line, rec, fasta_len, i + 1, context);
+fn sideTableDefect(runs: []const LineRun, seq_len: u64, fasta_size: u64) ?u64 {
+    if (runs.len == 0 or runs[0].base_start != 0) return 1;
+    for (runs, 1..) |run, entry| {
+        const following = if (entry < runs.len) runs[entry] else LineRun{ .base_start = seq_len, .byte_offset = fasta_size, .line_bytes = 0, .line_bases = 0 };
+        if (run.line_bases == 0 or run.line_bytes < run.line_bases or following.base_start <= run.base_start) return entry;
+        const bases = following.base_start - run.base_start;
+        if (bases % run.line_bases != 0) return entry;
+        if (@as(u128, run.byte_offset) + @as(u128, bases / run.line_bases) * run.line_bytes > following.byte_offset) return entry;
     }
-    if (validation.expected_base_start != rec.seq_len) return context.fail(.{ .@"index.side_sequence_length_mismatch" = .{ .indexed_length = rec.seq_len, .side_table_bases = validation.expected_base_start } });
-}
-
-const MappedSideTables = struct {
-    data: []const u8,
-    start: u64 = 0,
-
-    fn take(self: MappedSideTables, offset: u64, len: usize, _: *Diagnostics) diagnostics.Error![]const u8 {
-        return self.data[@intCast(offset - self.start)..][0..len];
-    }
-};
-
-fn checkZfiHeader(header: ZfiHeader, fasta_size: u64, zfi_size: usize, context: *Diagnostics) diagnostics.Error!usize {
-    try checkZfiMagic(header.magic, context);
-    context.at.location.offset = 8;
-    if (header.source_size != fasta_size) return context.fail(.{ .@"index.source_size_mismatch" = .{ .stored_bytes = header.source_size, .actual_bytes = fasta_size } });
-    context.at.location.offset = 4;
-    if (header.record_count == 0) return context.fail(.{ .@"index.no_records" = .{ .format = .zfi } });
-    const records_end = try zfiRecordsEnd(header.record_count, context);
-    if (records_end > zfi_size) return context.truncated(.records, records_end, zfi_size);
-    return records_end;
+    return null;
 }
 
 fn checkZfiMagic(magic: [4]u8, context: *Diagnostics) diagnostics.Error!void {
@@ -1662,23 +1393,6 @@ fn checkZfiMagic(magic: [4]u8, context: *Diagnostics) diagnostics.Error!void {
         context.at.location.offset = 3;
         return context.fail(.{ .@"index.unsupported_version" = .{ .found_version = magic[3], .supported_version = ZFI_MAGIC[3] } });
     }
-}
-
-fn checkSourceTime(stored: u64, actual: i128, context: *Diagnostics) diagnostics.Error!void {
-    if (actual < 0 or actual > std.math.maxInt(u64) or stored != @as(u64, @intCast(actual))) return context.fail(.{ .@"index.source_mtime_mismatch" = .{ .stored_mtime_ns = stored, .actual_mtime_ns = actual } });
-}
-
-const ZfiNameBlob = struct { regions: ZfiNameRegions, trailing: ZfiTrailingMeta };
-
-fn locateZfiNameBlob(tail_bytes: []const u8, tail_start: usize, zfi_size: usize, record_count: u32, records_end: usize, context: *Diagnostics) union(enum) { blob: ZfiNameBlob, invalid: diagnostics.Details } {
-    context.at.location.offset = zfi_size;
-    var trailing = parseZfiTrailingMeta(tail_bytes) orelse return .{ .invalid = .{ .@"index.name_footer_missing" = {} } };
-    trailing.payload_end += tail_start;
-    trailing.source_mtime_offset += tail_start;
-    return switch (zfiNameRegions(trailing.payload_end, trailing.name_blob_len, record_count, records_end)) {
-        .invalid => |details| .{ .invalid = details },
-        .regions => |regions| .{ .blob = .{ .regions = regions, .trailing = trailing } },
-    };
 }
 
 fn tryLoadFai(
@@ -1707,11 +1421,10 @@ fn tryLoadFai(
     if (fai_stat.size == 0) {
         return context.fail(.{ .@"index.no_records" = .{ .format = .fai } });
     }
+    const rows = LoadedIndex{ .io = io, .fasta_file = fasta_file, .fasta_size = fasta_stat.size, .source = .fai, .records = .{ .owned = &.{} }, .arena = .init(backing_allocator), .fai_file = fai_file };
     if (mode == .stream) {
-        mode.stream.entries.start(io, fai_file, .fai, fasta_stat.size, context);
         keep_file = true;
-        errdefer mode.stream.entries.close();
-        return streamShell(backing_allocator, io, fasta_file, fasta_stat.size, .fai);
+        return rows;
     }
 
     const streamed_mode: ?StreamedFaiMode = switch (mode) {
@@ -1745,7 +1458,6 @@ fn tryLoadFai(
             .fai_lines = lazy.lines,
             .checked_records = lazy.checked,
             .fasta_size = fasta_stat.size,
-            .zfi_data = null,
             .source = .fai,
             .arena = arena,
         };
@@ -1753,12 +1465,12 @@ fn tryLoadFai(
 
     const entries = backing_allocator.create(EntryStream) catch return context.allocation(.reader_buffer, @sizeOf(EntryStream));
     defer backing_allocator.destroy(entries);
-    entries.start(io, fai_file, .fai, fasta_stat.size, context);
+    entries.* = .{ .index = rows, .context = context.*, .reader = undefined };
+    entries.reader = fai_file.reader(io, &entries.buffers[0]);
     const approx = std.mem.count(u8, fai_data, "\n") + 1;
     var records: std.ArrayList(IndexRecord) = .empty;
     records.ensureTotalCapacityPrecise(allocator, approx) catch return context.allocation(.records, @as(u64, approx) * @sizeOf(IndexRecord));
     while (try entries.next()) |entry| {
-        try checkNameExtent(entry.record, fai_data.len, &entries.context);
         records.append(allocator, entry.record) catch return context.allocation(.records, null);
     }
 
@@ -1769,7 +1481,6 @@ fn tryLoadFai(
         .records = .{ .owned = records.items },
         .fai_data = fai_data,
         .fasta_size = fasta_stat.size,
-        .zfi_data = null,
         .source = .fai,
         .arena = arena,
     };
@@ -1945,9 +1656,7 @@ fn loadFaiStreamed(
         .records = .{ .owned = owned_records },
         .name_map = name_map,
         .name_slices = owned_slices,
-        .fai_data = null,
         .fasta_size = fasta_stat.size,
-        .zfi_data = null,
         .source = .fai,
         .arena = arena,
     };
@@ -2152,56 +1861,6 @@ fn appendFaiDigit(value: u64, byte: u8) ?u64 {
     return std.math.add(u64, shifted, byte - '0') catch null;
 }
 
-fn rangeFitsUsize(offset: u64, len: u64, limit: usize) bool {
-    const off = std.math.cast(usize, offset) orelse return false;
-    const len_usz = std.math.cast(usize, len) orelse return false;
-    const end = std.math.add(usize, off, len_usz) catch return false;
-    return end <= limit;
-}
-
-fn validateZfiRecords(records: []const ZfiRecord, fasta_len: u64, data: []const u8, blob: []const u8, side_start: usize, side_end: usize, context: *Diagnostics) diagnostics.Error!void {
-    var previous_end = side_start;
-    for (records, 0..) |wire, record_index| {
-        const rec = wire.decode();
-        if (rec.isUniformWidth() and nameExtentDefect(rec, blob.len) == null and uniformGeometryDefect(rec, fasta_len) == null) continue;
-        const table_end = try checkZfiRecord(data, rec, record_index, fasta_len, blob.len, side_start, side_end, context) orelse continue;
-        const offset: usize = @intCast(rec.sideTableOffset());
-        if (offset < previous_end) return context.fail(.{ .@"index.side_table_order_invalid" = .{ .table_start = offset, .minimum_start = previous_end } });
-        previous_end = table_end;
-    }
-}
-
-fn recordReference(index: usize) diagnostics.Reference {
-    return .{ .source = .zfi, .record = index + 1, .location = .{ .offset = ZFI_HEADER_BYTES + index * ZFI_INDEX_RECORD_BYTES } };
-}
-
-fn checkZfiRecord(data: []const u8, rec: IndexRecord, index: usize, fasta_len: u64, blob_len: usize, side_start: usize, side_end: usize, context: *Diagnostics) diagnostics.Error!?usize {
-    context.at = recordReference(index);
-    try checkNameExtent(rec, blob_len, context);
-    if (rec.isUniformWidth()) {
-        try checkUniformGeometry(rec, fasta_len, context);
-        return null;
-    }
-    try checkSequenceStart(rec, fasta_len, context);
-    return try checkSideTable(MappedSideTables{ .data = data }, rec, side_start, side_end, fasta_len, context);
-}
-
-fn verifyNameTable(allocator: std.mem.Allocator, records: Records, blob: []const u8, table: []const u8, table_offset: usize, context: *Diagnostics) diagnostics.Error!void {
-    var expected = NameTable.Builder.init(allocator, records.len()) catch return context.allocation(.name_map, table.len);
-    defer expected.deinit(allocator);
-    for (0..records.len()) |i| expected.insert(records.get(i).getName(blob));
-    try compareNameTable(expected.bytes(), table, table_offset, 0, context);
-}
-
-fn compareNameTable(expected: []const u8, stored: []const u8, table_start: usize, first_byte: usize, context: *Diagnostics) diagnostics.Error!void {
-    std.debug.assert(expected.len == stored.len and first_byte % 4 == 0);
-    if (std.mem.indexOfDiff(u8, expected, stored)) |byte| {
-        const slot = (first_byte + byte) / 4;
-        context.at = .{ .source = .zfi, .location = .{ .offset = table_start + slot * 4 } };
-        return context.fail(.{ .@"index.name_table_invalid" = .{ .slot = slot } });
-    }
-}
-
 test "[property] - [fai parser]: integer fields match a reference parse" {
     var prng = std.Random.DefaultPrng.init(0xfa1);
     const random = prng.random();
@@ -2227,15 +1886,6 @@ test "[property] - [fai parser]: integer fields match a reference parse" {
             try std.testing.expect(got == null);
         }
     }
-}
-
-test "[edge] - [zfi loader]: check-bit words cover every u32 record count" {
-    try std.testing.expectEqual(@as(usize, 1), checkedRecordWords(1));
-    try std.testing.expectEqual(@as(usize, 1), checkedRecordWords(@bitSizeOf(usize)));
-    try std.testing.expectEqual(@as(usize, 2), checkedRecordWords(@bitSizeOf(usize) + 1));
-    const max = std.math.maxInt(u32);
-    try std.testing.expectEqual((@as(usize, max) + @bitSizeOf(usize) - 1) / @bitSizeOf(usize), checkedRecordWords(max));
-    try std.testing.expect(checkedRecordWords(max) * @bitSizeOf(usize) >= max);
 }
 
 test "[property] - [zfi loader]: radix sort orders keys with 8-bit and 11-bit digits" {

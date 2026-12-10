@@ -26,7 +26,8 @@ z-fasta never changes a file it reads, and never builds an index you did not ask
 | names or regions on the command line         |           1,024 | use `--names` or `--bed`                 |
 | rows in a names file or BED table            |            none |                                          |
 | one line of a names file or BED table        |    69,631 bytes | the run stops at that line               |
-| a FASTA indexed to `.zfi`                    |         256 TiB | `index` stops                            |
+| a FASTA indexed to `.zfi`                    |          16 TiB | `index` stops                            |
+| a sequence in a `.zfi`                       |           1 TiB | `index` stops                            |
 
 A names file is answered 65,536 names at a time and a BED table 4,096 rows at a time. Those are batches, not limits. They matter only when a later request fails, because earlier batches may already have been written ([Extracting sequences](Extracting-Sequences#when-a-request-fails)).
 
@@ -51,12 +52,12 @@ Sequence passes through buffers of a fixed size, so the length of a chromosome d
 | `stats`                        |                    5 MiB |                   16 MiB |
 | `validate`                     |                   19 MiB |                   72 MiB |
 | `validate`, from a pipe        |                   33 MiB |                  133 MiB |
-| `validate --index`             |                   28 MiB |                  110 MiB |
-| `index`                        |                   50 MiB |                   20 MiB |
+| `validate --index`             |                   24 MiB |                   91 MiB |
+| `index`                        |                    6 MiB |                   20 MiB |
 
 - `validate` remembers every name to find repeats, at about 18 bytes each. From a pipe it keeps the names themselves too. `--max-name-memory` sets a cap ([Validation and repair](Validation-and-Repair#memory)).
-- `index` builds the index of a FASTA up to 32 MiB in memory, and works through temporary files above that, which is why the larger file needs less.
-- **An uneven record** costs memory for its lines. With 30 million bases on 500,000 lines of different widths, `index` peaks at 24 MiB, and `get` at 12 MiB when it reads from that record.
+- `index` keeps the table of names in memory, about 5 bytes per record, and moves the rest to temporary files when it grows.
+- **An uneven record** costs memory for its lines. With 30 million bases on 500,000 lines of different widths, `index` peaks at 13 MiB, and `get` at 12 MiB when it reads from that record.
 
 ## If you need more
 

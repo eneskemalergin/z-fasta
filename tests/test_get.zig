@@ -122,7 +122,7 @@ test "[integration] - [region resolution]: preserves indexed coordinate geometry
         try std.testing.expectEqual(case.display_end, resolved.display_end);
         try std.testing.expectEqual(case.num_bases, resolved.num_bases);
         try std.testing.expectEqual(case.is_full, resolved.is_full);
-        try std.testing.expectEqual(idx.records.get(0).seq_offset, resolved.seq_offset);
+        try std.testing.expectEqual(@as(u64, 20), resolved.seq_offset);
     }
 }
 
@@ -443,8 +443,8 @@ test "[cli] - [get]: invalid zfi blocks a valid fai" {
         try std.Io.File.writeStreamingAll(zfi_file, io, "not a zfi index");
     }
 
-    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", fasta, "seq" }, .@"index.truncated");
-    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", fasta, "--names", "missing.txt" }, .@"index.truncated");
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", fasta, "seq" }, .@"index.invalid_magic");
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", fasta, "--names", "missing.txt" }, .@"index.invalid_magic");
 }
 
 test "[cli] - [get names]: failures preserve only valid output prefixes" {
@@ -986,7 +986,9 @@ test "[failure] - [get diagnostics]: retains FASTA read causes and exact short r
             return 0;
         }
     };
-    var idx = try support.loadIndex(std.testing.allocator, io, "tests/data/simple.fasta", .on_access);
+    var file = try support.ZfiFile.create(std.testing.allocator, "get-read-causes", ">seq1\n" ++ "ACGT" ** 2500 ++ "\n");
+    defer file.remove();
+    var idx = try support.loadIndex(std.testing.allocator, io, file.fasta_path, .on_access);
     defer idx.deinit();
     for (0..2) |i| {
         var vtable = io.vtable.*;
@@ -996,9 +998,9 @@ test "[failure] - [get diagnostics]: retains FASTA read causes and exact short r
         var output = std.Io.Writer.Allocating.init(std.testing.allocator);
         defer output.deinit();
         var failure: diagnostics.Failure = undefined;
-        try std.testing.expectError(error.Io, main.getter.extractRegion(&idx, "seq1:1-2", &output.writer, &failure));
+        try std.testing.expectError(error.Io, main.getter.extractRegion(&idx, "seq1:9000-9001", &output.writer, &failure));
         const primary = failure.primary().?;
-        try std.testing.expectEqual(@as(?u64, idx.records.get(0).seq_offset), primary.at.location.offset);
+        try std.testing.expectEqual(@as(?u64, 6 + 8999), primary.at.location.offset);
         try std.testing.expectEqual(@as(?diagnostics.SourceId, .fasta), primary.at.source);
         try std.testing.expectEqual(@as(?u64, 1), primary.related.?.request);
         if (i == 0) {
@@ -1011,7 +1013,7 @@ test "[failure] - [get diagnostics]: retains FASTA read causes and exact short r
             try std.testing.expectEqual(@as(u64, 0), detail.received_bytes);
             try std.testing.expect(primary.cause == null);
         }
-        try std.testing.expectEqualStrings(">seq1:1-2\n", output.written());
+        try std.testing.expectEqualStrings(">seq1:9000-9001\n", output.written());
         try std.testing.expect(failure.outputs.file.may_be_partial);
     }
 }

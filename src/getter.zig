@@ -3,11 +3,11 @@
 //! not parse as a range stays part of the name. Lookups are first-wins. A caller passes only
 //! `Options` combinations the CLI accepts.
 //! Byte spans come from the uniform line formula or a side-table search; reads are positional,
-//! and requests within 4 KiB on disk share one read. `fetchSymbols` needs an input buffer that
-//! does not alias `dst`; `extractRegion` leaves the writer's flush to its caller.
-//! Complement transforms sample each record's first 256 bases, gaps and stops left out.
-//! Output is wrapped at 60 and flushed every 64 KiB, so a later failure can leave a prefix that
-//! ends inside a record.
+//! and requests within 4 KiB on disk share one read. A record found by its name's hash is used,
+//! or blamed for an error, only once its header line has proved the name. `fetchSymbols` needs an
+//! input buffer that does not alias `dst`; `extractRegion` leaves the flush to its caller.
+//! Complement transforms sample each record's first 256 bases, gaps and stops left out. Output is
+//! wrapped at 60 and flushed every 64 KiB, so a later failure can leave part of a record.
 
 const std = @import("std");
 const fasta = @import("fasta.zig");
@@ -97,11 +97,12 @@ pub const ResolvedRegion = struct {
     num_bases: u64,
     line_bases: u32,
     line_bytes: u32,
-    side_table: []const index_format.SideTableLine,
+    side_table: []const LineRun,
     record_index: usize,
     record_len: u64,
     orientation: Orientation,
     annotate_transform: bool,
+    claim: ?*NameClaim = null,
 };
 
 pub fn resolveRegion(idx: *const LoadedIndex, region_str: []const u8, failure: *diagnostics.Failure) diagnostics.Error!ResolvedRegion {
@@ -143,11 +144,9 @@ pub fn fetchSymbols(idx: *const LoadedIndex, ordinal: usize, start: u64, end: u6
         return symbols;
     }
 
-    const side_table = idx.sideTableLines(rec);
-    if (!rec.isUniformWidth() and side_table.len == 0) return diag.consistency(.missing_side_table);
-    if (side_table.len == 0 and (rec.line_bases == 0 or rec.line_bytes < rec.line_bases)) return diag.consistency(.traversal_position);
+    if (rec.isUniformWidth() and (rec.line_bases == 0 or rec.line_bytes < rec.line_bases)) return diag.consistency(.traversal_position);
     const resolved = ResolvedRegion{
-        .name = try idx.checkedName(ordinal, failure),
+        .name = "",
         .start = start + 1,
         .display_end = end,
         .is_full = false,
@@ -155,14 +154,15 @@ pub fn fetchSymbols(idx: *const LoadedIndex, ordinal: usize, start: u64, end: u6
         .num_bases = count,
         .line_bases = rec.line_bases,
         .line_bytes = rec.line_bytes,
-        .side_table = side_table,
+        .side_table = rec.side_table,
         .record_index = ordinal,
         .record_len = rec.seq_len,
         .orientation = .{},
         .annotate_transform = false,
     };
-    const source = fastaSource(idx);
+    var source = fastaSource(idx);
     const span = try regionSpan(resolved, source, diag);
+    if (idx.fastaBytesAt(span.start)) |bytes| source.at_hand = .{ .start = span.start, .bytes = bytes };
     var output = RegionOutput{ .bytes = symbols, .diag = diag, .wrap = false };
     var unused: std.Io.Writer = .failing;
     try copyRegion(resolved, span, source, input_buffer, &.{}, &output, &unused, diag);
@@ -199,6 +199,8 @@ pub fn runGet(backing_allocator: std.mem.Allocator, io: std.Io, fasta_path: []co
 }
 
 const LoadedIndex = index_format.LoadedIndex;
+const LineRun = index_format.LineRun;
+const NameClaim = index_format.NameClaim;
 
 const Diagnostics = struct {
     failure: *diagnostics.Failure,
@@ -394,17 +396,16 @@ fn parseRangeSuffix(suffix: []const u8) ?ParsedRange {
 fn resolveRegionText(idx: *const LoadedIndex, region_str: []const u8, diag: *Diagnostics) diagnostics.Error!ResolvedRegion {
     const region = parseRegion(region_str);
     const rec_idx = try idx.findName(region.name, diag.failure) orelse return diag.missing(region.name);
-    return resolveParsedRequest(idx, .{ .region = region, .orientation = .{} }, rec_idx, false, diag);
+    return resolveParsedRequest(.{ .region = region, .orientation = .{} }, rec_idx, try idx.checkedRecord(rec_idx, diag.failure), false, diag);
 }
 
 fn resolveParsedRequest(
-    idx: *const LoadedIndex,
     request: ParsedRequest,
     rec_idx: usize,
+    rec: index_format.IndexRecord,
     annotate_transform: bool,
     diag: *Diagnostics,
 ) diagnostics.Error!ResolvedRegion {
-    const rec = try idx.checkedRecord(rec_idx, diag.failure);
     const region = request.region;
 
     var start = region.start;
@@ -432,9 +433,7 @@ fn resolveParsedRequest(
 
     const num_bases = end - start + 1;
 
-    const side_table = idx.sideTableLines(rec);
-    if (!rec.isUniformWidth() and side_table.len == 0) return diag.consistency(.missing_side_table);
-    if (side_table.len == 0 and (rec.line_bases == 0 or rec.line_bytes < rec.line_bases)) return diag.consistency(.traversal_position);
+    if (rec.isUniformWidth() and (rec.line_bases == 0 or rec.line_bytes < rec.line_bases)) return diag.consistency(.traversal_position);
 
     return ResolvedRegion{
         .name = region.name,
@@ -445,7 +444,7 @@ fn resolveParsedRequest(
         .num_bases = num_bases,
         .line_bases = rec.line_bases,
         .line_bytes = rec.line_bytes,
-        .side_table = side_table,
+        .side_table = rec.side_table,
         .record_index = rec_idx,
         .record_len = rec.seq_len,
         .orientation = request.orientation,
@@ -531,6 +530,17 @@ const FastaSource = struct {
     io: std.Io,
     file: std.Io.File,
     size: u64,
+    at_hand: struct { start: u64 = 0, bytes: []const u8 = &.{} } = .{},
+
+    fn read(self: FastaSource, buffer: []u8, offset: u64, diag: *Diagnostics) diagnostics.Error![]const u8 {
+        if (offset >= self.at_hand.start) {
+            const skipped = offset - self.at_hand.start;
+            if (skipped <= self.at_hand.bytes.len and buffer.len <= self.at_hand.bytes.len - skipped) return self.at_hand.bytes[@intCast(skipped)..][0..buffer.len];
+        }
+        const got = std.Io.File.readPositionalAll(self.file, self.io, buffer, offset) catch |err| return diag.read(offset, buffer.len, null, err);
+        if (got != buffer.len) return diag.read(offset, buffer.len, got, null);
+        return buffer;
+    }
 };
 
 fn fastaSource(idx: *const LoadedIndex) FastaSource {
@@ -563,18 +573,27 @@ fn spansNear(first_start: u64, first_end: u64, second_start: u64, second_end: u6
     return first_start <= second_end + COALESCE_GAP_BYTES and second_start <= first_end + COALESCE_GAP_BYTES;
 }
 
-fn sideTableLineForBase(lines: []const index_format.SideTableLine, base_index: u64) usize {
+const Line = struct { base_start: u64, offset: u64, bases: u64, bytes: u64 };
+
+fn lineOfBase(runs: []const LineRun, base_index: u64) Line {
     var lo: usize = 0;
-    var hi = lines.len;
+    var hi = runs.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (lines[mid].base_start <= base_index) {
+        if (runs[mid].base_start <= base_index) {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
-    return if (lo == 0) 0 else lo - 1;
+    const run = runs[lo -| 1];
+    const lines_before = (base_index - run.base_start) / run.line_bases;
+    return .{
+        .base_start = run.base_start + lines_before * run.line_bases,
+        .offset = run.byte_offset + lines_before * run.line_bytes,
+        .bases = run.line_bases,
+        .bytes = run.line_bytes,
+    };
 }
 
 fn uniformByteOffset(resolved: ResolvedRegion, base_index: u64, diag: *Diagnostics) diagnostics.Error!u64 {
@@ -606,18 +625,13 @@ fn diskSpanForRegion(resolved: ResolvedRegion, diag: *Diagnostics) diagnostics.E
         };
     }
 
-    const first_line_idx = sideTableLineForBase(resolved.side_table, first_base);
-    const last_line_idx = sideTableLineForBase(resolved.side_table, last_base);
-    const first_line = resolved.side_table[first_line_idx];
-    const last_line = resolved.side_table[last_line_idx];
-    const last_line_end = std.math.add(u64, last_line.byte_offset, last_line.line_bytes) catch {
-        return diag.consistency(.side_table_state);
-    };
+    const first_line = lineOfBase(resolved.side_table, first_base);
+    const last_line = lineOfBase(resolved.side_table, last_base);
     return .{
-        .start = first_line.byte_offset,
-        .end = last_line_end,
+        .start = first_line.offset,
+        .end = last_line.offset + last_line.bytes,
         .leading_bases = first_base - first_line.base_start,
-        .trailing_bases = last_line.base_start + last_line.line_bases - 1 - last_base,
+        .trailing_bases = last_line.base_start + last_line.bases - 1 - last_base,
     };
 }
 
@@ -947,23 +961,21 @@ fn copyRegion(
         var offset = span.start;
         while (offset < span.end and output.bases_written < resolved.num_bases) {
             const wanted: usize = @intCast(@min(@as(u64, input_buffer.len), span.end - offset));
-            const got = std.Io.File.readPositionalAll(source.file, source.io, input_buffer[0..wanted], offset) catch |err| return diag.read(offset, wanted, null, err);
-            if (got != wanted) return diag.read(offset, wanted, got, null);
+            const bytes = try source.read(input_buffer[0..wanted], offset, diag);
             if (resolved.side_table.len == 0) {
-                try consumeUniformForwardChunk(resolved, offset, input_buffer[0..got], &base_index, output, writer, diag);
+                try consumeUniformForwardChunk(resolved, offset, bytes, &base_index, output, writer, diag);
             } else {
-                try consumeForwardBytes(resolved, input_buffer[0..got], &skip, output, writer);
+                try consumeForwardBytes(resolved, bytes, &skip, output, writer);
             }
-            offset += got;
+            offset += wanted;
         }
     } else {
         var end = span.end;
         while (end > span.start and output.bases_written < resolved.num_bases) {
             const wanted: usize = @intCast(@min(@as(u64, @min(input_buffer.len, scratch.len)), end - span.start));
             const offset = end - wanted;
-            const got = std.Io.File.readPositionalAll(source.file, source.io, input_buffer[0..wanted], offset) catch |err| return diag.read(offset, wanted, null, err);
-            if (got != wanted) return diag.read(offset, wanted, got, null);
-            try consumeReversed(resolved, input_buffer[0..got], end, scratch, &base_index, &skip, output, writer, diag);
+            const bytes = try source.read(input_buffer[0..wanted], offset, diag);
+            try consumeReversed(resolved, bytes, end, scratch, &base_index, &skip, output, writer, diag);
             end = offset;
         }
     }
@@ -971,77 +983,157 @@ fn copyRegion(
     if (output.bases_written != resolved.num_bases) return diag.mismatch(resolved, span, output.bases_written);
 }
 
-fn emitResolvedBatch(
-    resolved: []const ResolvedRegion,
-    source: FastaSource,
-    writer: anytype,
-    diag: *Diagnostics,
-    request_entries: anytype,
-    request_base: usize,
-    total_base: u64,
-    buffers: *GetBuffers,
-) diagnostics.Error!u64 {
-    var total_bases = total_base;
-    const request_source = diag.at.source;
-    const shared = &buffers.input;
-    var typed: ?TypedRecord = null;
-    var i: usize = 0;
+fn RequestBatch(comptime Entry: type) type {
+    return struct {
+        idx: *const LoadedIndex,
+        entries: []const Entry,
+        active_names: []const u8,
+        annotate_transform: bool,
+        request_source: ?diagnostics.SourceId,
+        request_base: usize,
+        owners: []u32,
+        claims: []NameClaim,
+        regions: []ResolvedRegion,
+        diag: *Diagnostics,
 
-    while (i < resolved.len) {
-        diag.at = requestReference(request_source, request_entries[i].lineNumber(), request_base + i + 1);
-        const first_span = try diskSpanForRegion(resolved[i], diag);
-        var shared_start = first_span.start;
-        var shared_end = first_span.end;
-        const shared_record = resolved[i].record_index;
-        var shared_first_base = resolved[i].start - 1;
-        var shared_last_base = shared_first_base + resolved[i].num_bases - 1;
-        var group_end = i + 1;
+        const Self = @This();
 
-        while (group_end < resolved.len) : (group_end += 1) {
-            diag.at = requestReference(request_source, request_entries[group_end].lineNumber(), request_base + group_end + 1);
-            const next = try diskSpanForRegion(resolved[group_end], diag);
-            const next_first_base = resolved[group_end].start - 1;
-            const next_last_base = next_first_base + resolved[group_end].num_bases - 1;
-            const merged_start = @min(shared_start, next.start);
-            const merged_end = @max(shared_end, next.end);
-            const separated_after = next_first_base > shared_last_base and next_first_base - shared_last_base > 1;
-            const separated_before = shared_first_base > next_last_base and shared_first_base - next_last_base > 1;
-            const logical_neighbor = resolved[group_end].record_index == shared_record and
-                !separated_after and !separated_before;
-            const disk_neighbor = spansNear(shared_start, shared_end, next.start, next.end);
-            if ((!logical_neighbor and !disk_neighbor) or merged_end - merged_start > shared.len) break;
-            shared_start = merged_start;
-            shared_end = merged_end;
-            shared_first_base = @min(shared_first_base, next_first_base);
-            shared_last_base = @max(shared_last_base, next_last_base);
+        fn referTo(self: *Self, i: usize) void {
+            self.diag.at = requestReference(self.request_source, self.entries[i].lineNumber(), self.request_base + i + 1);
         }
 
-        diag.at = requestReference(request_source, request_entries[i].lineNumber(), request_base + i + 1);
-        if (shared_end - shared_start <= shared.len) {
-            if (shared_end > source.size) return diag.span(shared_end, source.size);
-            const wanted: usize = @intCast(shared_end - shared_start);
-            const got = std.Io.File.readPositionalAll(source.file, source.io, shared[0..wanted], shared_start) catch |err| return diag.read(shared_start, wanted, null, err);
-            if (got != wanted) return diag.read(shared_start, wanted, got, null);
-            for (resolved[i..group_end], i..) |region, ordinal| {
-                diag.at = requestReference(request_source, request_entries[ordinal].lineNumber(), request_base + ordinal + 1);
-                const next_total = try diag.add(.total_symbols, total_bases, region.num_bases);
-                try checkComplement(region, &typed, .{ .bytes = shared[0..got], .start = shared_start }, source, diag);
-                const span = try diskSpanForRegion(region, diag);
-                try emitRegionFromSpan(region, span, shared_start, shared[0..got], buffers, writer, diag);
-                total_bases = next_total;
+        fn shareClaims(self: *Self, allocator: std.mem.Allocator, buffer: []u8) error{OutOfMemory}!void {
+            const names = try allocator.alloc([]const u8, self.entries.len);
+            defer allocator.free(names);
+            for (self.entries, names, self.owners, 0..) |entry, *name, *owner, i| {
+                name.* = entry.parsed(self.active_names).region.name;
+                owner.* = if (i != 0 and std.mem.eql(u8, name.*, names[i - 1])) self.owners[i - 1] else @intCast(i);
             }
-            i = group_end;
-            continue;
+            if (names.len >= CLAIM_MIN_REQUESTS) self.idx.claimNames(allocator, names, self.owners, self.claims, buffer) catch {};
         }
 
-        const next_total = try diag.add(.total_symbols, total_bases, resolved[i].num_bases);
-        try checkComplement(resolved[i], &typed, null, source, diag);
-        try emitRegion(resolved[i], source, buffers, writer, diag);
-        total_bases = next_total;
-        i += 1;
-    }
+        fn resolveAll(self: *Self) diagnostics.Error!void {
+            const unblamed = self.diag.failure.*;
+            for (0..self.entries.len) |i| {
+                self.resolve(i) catch |err| {
+                    if (self.withdrawClaim(i)) {
+                        self.diag.failure.* = unblamed;
+                        if (self.resolve(i)) continue else |_| {}
+                    }
+                    const blamed = self.diag.failure.*;
+                    self.diag.failure.* = unblamed;
+                    for (0..i) |earlier| if (self.withdrawClaim(earlier) or self.isOutdated(earlier)) try self.resolve(earlier);
+                    self.diag.failure.* = blamed;
+                    return if (blamed.primary()) |primary| diagnostics.metadata(primary.code()).returned_error else err;
+                };
+            }
+        }
 
-    return total_bases - total_base;
+        fn withdrawClaim(self: *Self, i: usize) bool {
+            const claim = &self.claims[self.owners[i]];
+            if (claim.state != .by_hash) return false;
+            claim.* = .{};
+            return true;
+        }
+
+        fn isOutdated(self: *const Self, i: usize) bool {
+            return self.claims[self.owners[i]].ordinal != self.regions[i].record_index;
+        }
+
+        fn resolve(self: *Self, i: usize) diagnostics.Error!void {
+            self.referTo(i);
+            const request = self.entries[i].parsed(self.active_names);
+            const claim = &self.claims[self.owners[i]];
+            if (claim.state == .unknown) {
+                const found = try self.idx.findName(request.region.name, self.diag.failure);
+                claim.* = if (found) |ordinal| .{ .state = .proven, .ordinal = @intCast(ordinal) } else .{ .state = .missing };
+            }
+            if (claim.state == .missing) return self.diag.missing(request.region.name);
+            const record = try self.idx.claimedRecord(claim.*, self.diag.failure);
+            self.regions[i] = try resolveParsedRequest(request, claim.ordinal, record, self.annotate_transform, self.diag);
+            self.regions[i].claim = claim;
+        }
+
+        fn prove(self: *Self, i: usize, nearby: []const u8, nearby_start: u64) diagnostics.Error!bool {
+            const claim = &self.claims[self.owners[i]];
+            if (claim.state == .by_hash) try self.idx.settleClaim(claim, self.regions[i].name, nearby, nearby_start, self.diag.failure);
+            if (claim.state == .proven and !self.isOutdated(i)) return true;
+            try self.resolve(i);
+            return false;
+        }
+
+        fn emitAll(self: *Self, source: FastaSource, writer: anytype, total_base: u64, buffers: *GetBuffers) diagnostics.Error!u64 {
+            const diag = self.diag;
+            const regions = self.regions;
+            const shared = &buffers.input;
+            var total_bases = total_base;
+            var typed: ?TypedRecord = null;
+            var i: usize = 0;
+
+            while (i < regions.len) {
+                self.referTo(i);
+                const first_span = try diskSpanForRegion(regions[i], diag);
+                var shared_start = startWithHeader(regions[i], first_span.start);
+                var shared_end = first_span.end;
+                const shared_record = regions[i].record_index;
+                var shared_first_base = regions[i].start - 1;
+                var shared_last_base = shared_first_base + regions[i].num_bases - 1;
+                var group_end = i + 1;
+
+                while (group_end < regions.len) : (group_end += 1) {
+                    self.referTo(group_end);
+                    const next = try diskSpanForRegion(regions[group_end], diag);
+                    const next_first_base = regions[group_end].start - 1;
+                    const next_last_base = next_first_base + regions[group_end].num_bases - 1;
+                    const merged_start = @min(shared_start, startWithHeader(regions[group_end], next.start));
+                    const merged_end = @max(shared_end, next.end);
+                    const separated_after = next_first_base > shared_last_base and next_first_base - shared_last_base > 1;
+                    const separated_before = shared_first_base > next_last_base and shared_first_base - next_last_base > 1;
+                    const logical_neighbor = regions[group_end].record_index == shared_record and
+                        !separated_after and !separated_before;
+                    const disk_neighbor = spansNear(shared_start, shared_end, next.start, next.end);
+                    if ((!logical_neighbor and !disk_neighbor) or merged_end - merged_start > shared.len) break;
+                    shared_start = merged_start;
+                    shared_end = merged_end;
+                    shared_first_base = @min(shared_first_base, next_first_base);
+                    shared_last_base = @max(shared_last_base, next_last_base);
+                }
+
+                self.referTo(i);
+                if (shared_end - shared_start <= shared.len) {
+                    if (shared_end > source.size) return diag.span(shared_end, source.size);
+                    const bytes = try source.read(shared[0..@intCast(shared_end - shared_start)], shared_start, diag);
+                    while (i < group_end) : (i += 1) {
+                        self.referTo(i);
+                        if (!try self.prove(i, bytes, shared_start)) break;
+                        const region = regions[i];
+                        const next_total = try diag.add(.total_symbols, total_bases, region.num_bases);
+                        try checkComplement(region, &typed, .{ .bytes = bytes, .start = shared_start }, source, diag);
+                        const span = try diskSpanForRegion(region, diag);
+                        try emitRegionFromSpan(region, span, shared_start, bytes, buffers, writer, diag);
+                        total_bases = next_total;
+                    }
+                    continue;
+                }
+
+                if (!try self.prove(i, &.{}, 0)) continue;
+                const next_total = try diag.add(.total_symbols, total_bases, regions[i].num_bases);
+                try checkComplement(regions[i], &typed, null, source, diag);
+                try emitRegion(regions[i], source, buffers, writer, diag);
+                total_bases = next_total;
+                i += 1;
+            }
+
+            return total_bases - total_base;
+        }
+    };
+}
+
+fn startWithHeader(region: ResolvedRegion, span_start: u64) u64 {
+    const claim = region.claim.?;
+    if (claim.state != .by_hash) return span_start;
+    const header_offset = claim.headerOffset().?;
+    return if (header_offset < span_start and span_start - header_offset <= COALESCE_GAP_BYTES) header_offset else span_start;
 }
 
 fn headerAnnotation(orientation: Orientation, annotate_transform: bool) []const u8 {
@@ -1126,7 +1218,7 @@ fn requestReference(source: ?diagnostics.SourceId, line: ?u64, ordinal: u64) dia
     return .{ .source = source, .location = .{ .line = line }, .request = ordinal };
 }
 
-const PREFETCH_MIN_REQUESTS = 32;
+const CLAIM_MIN_REQUESTS = 32;
 
 fn processParsedRequests(
     allocator: std.mem.Allocator,
@@ -1143,30 +1235,28 @@ fn processParsedRequests(
 ) diagnostics.Error!BatchStats {
     if (request_entries.len == 0) return .{};
     _ = try diag.add(.requests, request_base, request_entries.len);
-    const resolved = allocator.alloc(ResolvedRegion, request_entries.len) catch return diag.oom(.resolved_requests);
-    defer allocator.free(resolved);
-    if (idx.on_demand != null and request_entries.len >= PREFETCH_MIN_REQUESTS) prefetch: {
-        const names = allocator.alloc([]const u8, request_entries.len) catch break :prefetch;
-        defer allocator.free(names);
-        for (request_entries, names) |entry, *name| name.* = entry.parsed(active_names).region.name;
-        idx.prefetchNames(names, &buffers.input);
-    }
-    defer idx.clearPrefetch();
-    var last_name: ?[]const u8 = null;
-    var last_rec_idx: usize = 0;
-    const request_source = diag.at.source;
-    for (request_entries, 0..) |entry, i| {
-        diag.at = requestReference(request_source, entry.lineNumber(), request_base + i + 1);
-        const request = entry.parsed(active_names);
-        const rec_idx = if (last_name) |name|
-            if (std.mem.eql(u8, name, request.region.name)) last_rec_idx else try idx.findNameAt(i, request.region.name, diag.failure) orelse return diag.missing(request.region.name)
-        else
-            try idx.findNameAt(i, request.region.name, diag.failure) orelse return diag.missing(request.region.name);
-        last_name = request.region.name;
-        last_rec_idx = rec_idx;
-        resolved[i] = try resolveParsedRequest(idx, request, rec_idx, annotate_transform, diag);
-    }
-    return .{ .region_count = request_entries.len, .total_bases = try emitResolvedBatch(resolved, source, writer, diag, request_entries, request_base, total_base, buffers) };
+    const regions = allocator.alloc(ResolvedRegion, request_entries.len) catch return diag.oom(.resolved_requests);
+    defer allocator.free(regions);
+    const owners = allocator.alloc(u32, request_entries.len) catch return diag.oom(.resolved_requests);
+    defer allocator.free(owners);
+    const claims = allocator.alloc(NameClaim, request_entries.len) catch return diag.oom(.resolved_requests);
+    defer allocator.free(claims);
+    @memset(claims, .{});
+    var batch = RequestBatch(std.meta.Elem(@TypeOf(request_entries))){
+        .idx = idx,
+        .entries = request_entries,
+        .active_names = active_names,
+        .annotate_transform = annotate_transform,
+        .request_source = diag.at.source,
+        .request_base = request_base,
+        .owners = owners,
+        .claims = claims,
+        .regions = regions,
+        .diag = diag,
+    };
+    batch.shareClaims(allocator, &buffers.input) catch return diag.oom(.request_names);
+    try batch.resolveAll();
+    return .{ .region_count = request_entries.len, .total_bases = try batch.emitAll(source, writer, total_base, buffers) };
 }
 
 const StreamRequestSource = union(enum) {
@@ -1506,21 +1596,6 @@ test "[unit] - [get regions]: range bounds are ASCII digits only" {
         try std.testing.expectEqualStrings(text, region.name);
         try std.testing.expect(region.is_full);
     }
-}
-
-test "[failure] - [get extraction]: a record whose name is unreadable fails instead of losing its name" {
-    var idx = try loadTestIndex(std.testing.io, "tests/data/simple.fasta");
-    defer idx.deinit();
-    var failure: diagnostics.Failure = undefined;
-    var symbols: [4]u8 = undefined;
-    var input: [64]u8 = undefined;
-    _ = try fetchSymbols(&idx, 0, 0, 4, &symbols, &input, &failure);
-
-    idx.name_blob = "";
-    try std.testing.expectError(error.Internal, fetchSymbols(&idx, 0, 0, 4, &symbols, &input, &failure));
-    const primary = failure.primary().?;
-    try std.testing.expectEqual(diagnostics.Check.retained_name, primary.details.@"internal.consistency_failed".check);
-    try std.testing.expectEqual(@as(?u64, 1), primary.at.record);
 }
 
 test "[failure] - [get requests]: releases partial collection" {

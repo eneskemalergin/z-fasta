@@ -6,9 +6,25 @@ All notable changes to z-fasta are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+**Re-index.** `.zfi` is now version 3; an older `.zfi` fails with `index.unsupported_version`. `.fai` files are unchanged.
+
 ### Changed
 
-- **`index`** is faster on files with many records, in both formats: about 20% less time on 1 million records and on Swiss-Prot, 9% on the human transcripts.
+- **`.zfi` version 3.**
+  - **Smaller.** A record takes 16 bytes instead of 24, the names stay in the FASTA, and a side table has one row for each run of equal lines, not one for each line. The index of the human transcripts is 5.4 MB instead of 36.5, of Swiss-Prot 12.1 instead of 28.3, and of human chromosome 1 with one odd line in it 256 bytes instead of 99.6 MB.
+  - **Faster to write.** `index` takes 43% less time on the transcripts, 40% less on Swiss-Prot, half on 1 million records, and a tenth on that chromosome. The human genome takes as long as before. Memory is about 5 bytes per record and no longer depends on the size of the FASTA.
+  - **`get` compares a name with the header line in the FASTA.** An index of another file with the same size and time stops with `pair.header_mismatch`; it could give one record's bases under another's name.
+  - **Every part has a check.** A damaged index stops with `index.checksum_mismatch`; one changed byte could give wrong bases.
+  - **`validate --index`** compares a `.zfi` in file order, since it holds no names, and its table of names as a whole.
+  - **Limits.** A FASTA up to 16 TiB, instead of 256, with sequences up to 1 TiB.
+- **`get` with thousands of regions** takes 9% to 17% less time on files with many records and about 5% more on the human genome.
+- **Zig package.** `RecordInfo.name` lasts until the next call on the reader, instead of until `deinit`. With a `.zfi`, `record` and `lookup` read the name in the FASTA, and a short record's bases with it. 1,000 lookups take a third to half less time on files with many records, and up to 13% more on the human genome and proteome. Fetching every record in file order takes 43% to 83% less time, but asking only for all the names takes longer.
+- **Diagnostics catalog `0.5.0-1`.** `index.checksum_mismatch`, `index.side_table_invalid`, `pair.header_mismatch`, and `pair.section_mismatch` are new, and `pair.side_table_mismatch` counts rows instead of lines (`indexed_entries`, `observed_entries`, `entry`).
+- **`index --emit-fai`** is faster on files with many records: 23% less time on 1 million records and on Swiss-Prot, 6% on the human transcripts.
+
+### Removed
+
+- **Diagnostic codes for parts a `.zfi` no longer has:** `index.arithmetic_overflow`, `index.name_blob_out_of_bounds`, `index.name_footer_missing`, `index.name_out_of_bounds`, `index.name_table_invalid`, and the ten `index.side_` codes that `index.side_table_invalid` and `index.checksum_mismatch` replace. `index.record_count_limit_exceeded` loses `limit_role`, which had one value left.
 
 ## [0.4.3] - 2026-12-09
 

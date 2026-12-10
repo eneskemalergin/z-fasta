@@ -229,7 +229,7 @@ test "[cli] - [stats]: reports missing and corrupt indexes" {
         try std.Io.File.writeStreamingAll(zfi_file, io, "not a zfi index");
     }
 
-    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "stats", fasta }, .@"index.truncated");
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "stats", fasta }, .@"index.invalid_magic");
 }
 
 test "[cli] - [stats report]: renders the exact nucleotide report" {
@@ -299,20 +299,7 @@ test "[integration] - [stats report]: ZFI and FAI render identical mixed nucleot
     defer std.Io.Dir.cwd().deleteFile(io, fasta_path) catch {};
     defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
     defer std.Io.Dir.cwd().deleteFile(io, paths.fai_path) catch {};
-    {
-        const fasta_file = try std.Io.Dir.cwd().openFile(io, fasta_path, .{});
-        defer fasta_file.close(io);
-        const fasta_stat = try fasta_file.stat(io);
-        var index = try main.indexer.scanZfiData(allocator, fasta_data);
-        defer index.deinit(allocator);
-        try main.indexer.writeZfiIndexFile(
-            io,
-            zfi_path,
-            &index,
-            fasta_data.len,
-            try main.index_format.timestampToNs(fasta_stat.mtime),
-        );
-    }
+    try support.writeZfi(allocator, fasta_path, fasta_data);
 
     const expected_composition =
         \\Composition:

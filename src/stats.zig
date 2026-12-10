@@ -38,7 +38,7 @@ const IndexRecord = index_format.IndexRecord;
 const LoadedIndex = index_format.LoadedIndex;
 const Records = index_format.Records;
 
-const SideTableLine = index_format.SideTableLine;
+const LineRun = index_format.LineRun;
 
 const Diagnostics = struct {
     failure: *diagnostics.Failure,
@@ -496,26 +496,41 @@ const ComputedStats = struct {
     }
 };
 
+const Extreme = struct {
+    length: u64 = 0,
+    ordinal: usize = 0,
+    name: std.ArrayList(u8) = .empty,
+
+    fn replace(self: *Extreme, allocator: std.mem.Allocator, entry: *const index_format.EntryStream.Entry, diag: *Diagnostics) diagnostics.Error!void {
+        self.length = entry.record.seq_len;
+        self.ordinal = @intCast(entry.ordinal - 1);
+        try self.copyName(allocator, entry.name, diag);
+    }
+
+    fn copyName(self: *Extreme, allocator: std.mem.Allocator, name: []const u8, diag: *Diagnostics) diagnostics.Error!void {
+        self.name.clearRetainingCapacity();
+        self.name.appendSlice(allocator, name) catch return diag.oom(.retained_names);
+    }
+};
+
 fn computeStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, computed: *ComputedStats, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
     const stream = allocator.create(index_format.EntryStream) catch return diag.oom(.reader_buffer);
     defer allocator.destroy(stream);
-    const fasta_file = try stream.openWithFasta(allocator, io, fasta_path, .automatic, diag.failure);
-    defer fasta_file.close(io);
+    try stream.open(allocator, io, fasta_path, .automatic, diag.failure);
     defer stream.close();
-    diag.index_source = if (stream.source == .zfi) .zfi else .fai;
-    computed.source = stream.source;
-    computed.fasta_size = stream.fasta_size;
+    const index = &stream.index;
+    diag.index_source = if (index.source == .zfi) .zfi else .fai;
+    computed.source = index.source;
+    computed.fasta_size = index.fasta_size;
 
     var lengths: Lengths = .{};
     defer lengths.deinit(allocator);
-    if (stream.source == .zfi) lengths.narrow.ensureTotalCapacityPrecise(allocator, stream.remaining) catch return diag.oom(.lengths);
-    var shortest_name: std.ArrayList(u8) = .empty;
-    errdefer shortest_name.deinit(allocator);
-    var longest_name: std.ArrayList(u8) = .empty;
-    errdefer longest_name.deinit(allocator);
-    var shortest: u64 = 0;
-    var longest: u64 = 0;
-    var reader = BoundedFastaReader{ .io = io, .file = fasta_file, .file_size = stream.fasta_size, .buffer = buffer, .diag = diag };
+    if (stream.recordCount()) |count| lengths.narrow.ensureTotalCapacityPrecise(allocator, count) catch return diag.oom(.lengths);
+    var shortest: Extreme = .{};
+    errdefer shortest.name.deinit(allocator);
+    var longest: Extreme = .{};
+    errdefer longest.name.deinit(allocator);
+    var reader = BoundedFastaReader{ .io = io, .file = index.fasta_file, .file_size = index.fasta_size, .buffer = buffer, .diag = diag };
     computed.comp = .{};
     var in_file_order = true;
     var previous_offset: u64 = 0;
@@ -523,78 +538,42 @@ fn computeStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8
         const rec = entry.record;
         const first = lengths.len() == 0;
         try lengths.append(allocator, rec.seq_len, diag);
-        if (first or rec.seq_len < shortest) {
-            shortest = rec.seq_len;
-            shortest_name.clearRetainingCapacity();
-            shortest_name.appendSlice(allocator, try stream.entryName(entry)) catch return diag.oom(.retained_names);
-        }
-        if (first or rec.seq_len > longest) {
-            longest = rec.seq_len;
-            longest_name.clearRetainingCapacity();
-            longest_name.appendSlice(allocator, try stream.entryName(entry)) catch return diag.oom(.retained_names);
-        }
+        if (first or rec.seq_len < shortest.length) try shortest.replace(allocator, entry, diag);
+        if (first or rec.seq_len > longest.length) try longest.replace(allocator, entry, diag);
         if (!in_file_order or rec.seq_offset < previous_offset) {
             in_file_order = false;
             continue;
         }
         previous_offset = rec.seq_offset;
         diag.record = entry.ordinal;
-        if (rec.seq_len == 0) continue;
-        if (rec.isUniformWidth()) {
-            try scanUniformRecord(&reader, rec, &computed.comp);
-        } else {
-            try scanStreamedSides(stream, &reader, rec, &computed.comp);
-        }
+        try scanRecord(&reader, rec, &computed.comp);
     }
     diag.record = null;
-    if (lengths.len() == 0) return diag.fail(.{ .@"index.no_records" = .{ .format = if (stream.source == .zfi) .zfi else .fai } }, .scan, diag.index_source, null, null);
+    if (index.source == .zfi) {
+        for ([_]*Extreme{ &shortest, &longest }) |extreme| try extreme.copyName(allocator, try index.recordName(extreme.ordinal, diag.failure), diag);
+    }
     if (in_file_order) {
         computed.comp.seq_type = fasta.detectSequenceType(&computed.comp.counts, computed.comp.total_bases);
     } else {
-        var idx = try index_format.loadIndex(allocator, io, fasta_path, .automatic, .stats_scan, diag.failure);
-        defer idx.deinit();
-        try scanComposition(allocator, &idx, buffer, &computed.comp, diag);
+        try scanOutOfOrder(allocator, io, fasta_path, buffer, &computed.comp, diag);
     }
     computed.summary = try lengths.summarize(diag);
     try checkTotal(computed.summary.total_symbols, computed.comp.total_bases, diag);
     computed.composition = try summarizeComposition(&computed.comp, diag);
-    computed.shortest_name = shortest_name.toOwnedSlice(allocator) catch return diag.oom(.retained_names);
-    computed.longest_name = longest_name.toOwnedSlice(allocator) catch {
+    computed.shortest_name = shortest.name.toOwnedSlice(allocator) catch return diag.oom(.retained_names);
+    computed.longest_name = longest.name.toOwnedSlice(allocator) catch {
         allocator.free(computed.shortest_name);
         return diag.oom(.retained_names);
     };
     diag.failure.work_complete = true;
 }
 
-fn scanStreamedSides(stream: *index_format.EntryStream, reader: *BoundedFastaReader, rec: IndexRecord, comp: *CompositionStats) diagnostics.Error!void {
-    const Lines = struct {
-        stream: *index_format.EntryStream,
-        rec: IndexRecord,
-        fn get(self: @This(), index: u64) diagnostics.Error!SideTableLine {
-            return self.stream.sideLine(self.rec, index);
-        }
-    };
-    try scanSideLines(reader, try stream.sideLineCount(rec), Lines{ .stream = stream, .rec = rec }, comp);
-}
-
-fn scanSideLines(reader: *BoundedFastaReader, count: u64, lines: anytype, comp: *CompositionStats) diagnostics.Error!void {
-    if (count == 0) return reader.diag.consistency(.missing_side_table);
-    var index: u64 = 0;
-    while (index < count) {
-        const first = try lines.get(index);
-        var end = std.math.add(u64, first.byte_offset, first.line_bytes) catch return reader.diag.consistency(.side_table_state);
-        index += 1;
-        while (index < count) {
-            const line = try lines.get(index);
-            if (line.byte_offset != end) break;
-            const next_end = std.math.add(u64, end, line.line_bytes) catch return reader.diag.consistency(.side_table_state);
-            if (next_end - first.byte_offset > reader.buffer.len) break;
-            end = next_end;
-            index += 1;
-        }
-        if (end > reader.file_size) return reader.diag.span(end, reader.file_size, index);
-        try scanSpan(reader, first.byte_offset, end, comp);
-    }
+fn scanOutOfOrder(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, buffer: []u8, comp: *CompositionStats, diag: *Diagnostics) diagnostics.Error!void {
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const fai_path = std.fmt.bufPrint(&path_buffer, "{s}.fai", .{fasta_path}) catch return diag.consistency(.reader_buffer);
+    var index = try index_format.loadIndex(allocator, io, fasta_path, .{ .fai = fai_path }, .stats_scan, diag.failure);
+    defer index.deinit();
+    try scanComposition(allocator, &index, buffer, comp, diag);
 }
 
 fn writeComputedReport(writer: *std.Io.Writer, fasta_path: []const u8, computed: *const ComputedStats, diag: *Diagnostics) diagnostics.Error!void {
@@ -655,8 +634,17 @@ const BoundedFastaReader = struct {
     }
 };
 
-fn scanUniformRecord(reader: *BoundedFastaReader, rec: IndexRecord, comp: *CompositionStats) diagnostics.Error!void {
+fn scanRecord(reader: *BoundedFastaReader, rec: IndexRecord, comp: *CompositionStats) diagnostics.Error!void {
     if (rec.seq_len == 0) return;
+    if (rec.isUniformWidth()) return scanUniformRecord(reader, rec, comp);
+    for (rec.side_table, 1..) |run, i| {
+        const end = if (i < rec.side_table.len) rec.side_table[i].base_start else rec.seq_len;
+        const lines = (end - run.base_start) / run.line_bases;
+        try scanSpan(reader, run.byte_offset, run.byte_offset + lines * run.line_bytes, comp);
+    }
+}
+
+fn scanUniformRecord(reader: *BoundedFastaReader, rec: IndexRecord, comp: *CompositionStats) diagnostics.Error!void {
     if (rec.line_bases == 0 or rec.line_bytes < rec.line_bases) return reader.diag.consistency(.traversal_position);
 
     const last_base = rec.seq_len - 1;
@@ -680,34 +668,6 @@ fn scanSpan(reader: *BoundedFastaReader, start: u64, end: u64, comp: *Compositio
     }
 }
 
-fn scanSideTableRecord(
-    reader: *BoundedFastaReader,
-    lines: []const SideTableLine,
-    comp: *CompositionStats,
-) diagnostics.Error!void {
-    const Lines = struct {
-        lines: []const SideTableLine,
-        fn get(self: @This(), index: u64) diagnostics.Error!SideTableLine {
-            return self.lines[@intCast(index)];
-        }
-    };
-    try scanSideLines(reader, lines.len, Lines{ .lines = lines }, comp);
-}
-
-fn scanRecord(
-    reader: *BoundedFastaReader,
-    rec: IndexRecord,
-    side_table: []const SideTableLine,
-    comp: *CompositionStats,
-) diagnostics.Error!void {
-    if (rec.seq_len == 0) return;
-    if (rec.isUniformWidth()) {
-        try scanUniformRecord(reader, rec, comp);
-    } else {
-        try scanSideTableRecord(reader, side_table, comp);
-    }
-}
-
 fn scanComposition(allocator: std.mem.Allocator, idx: *const LoadedIndex, buffer: []u8, comp: *CompositionStats, diag: *Diagnostics) diagnostics.Error!void {
     comp.* = .{};
     var reader = BoundedFastaReader{
@@ -722,7 +682,7 @@ fn scanComposition(allocator: std.mem.Allocator, idx: *const LoadedIndex, buffer
         for (0..idx.records.len()) |i| {
             const rec = idx.records.get(i);
             diag.record = i + 1;
-            try scanRecord(&reader, rec, idx.sideTableLines(rec), comp);
+            try scanRecord(&reader, rec, comp);
         }
     } else {
         const order = allocator.alloc(u128, idx.records.len()) catch return diag.oom(.traversal_order);
@@ -733,7 +693,7 @@ fn scanComposition(allocator: std.mem.Allocator, idx: *const LoadedIndex, buffer
             const rec_index: usize = @intCast(key & std.math.maxInt(u64));
             const rec = idx.records.get(rec_index);
             diag.record = rec_index + 1;
-            try scanRecord(&reader, rec, idx.sideTableLines(rec), comp);
+            try scanRecord(&reader, rec, comp);
         }
     }
 
@@ -991,14 +951,14 @@ test "[integration] - [stats composition]: excludes bytes outside indexed spans"
     }
 }
 
-test "[integration] - [stats composition]: coalesces only adjacent side-table spans" {
+test "[integration] - [stats composition]: counts the lines of a side table and nothing between them" {
     var failure: diagnostics.Failure = undefined;
     failure.reset(.stats);
     var diag = Diagnostics{ .failure = &failure };
     const bytes = "AC\nGT\nignored\nnn\r\n";
-    const lines = [_]SideTableLine{
+    var record = testIndexRecord(0, 6, 0, 0);
+    record.side_table = &[_]LineRun{
         .{ .base_start = 0, .byte_offset = 0, .line_bytes = 3, .line_bases = 2 },
-        .{ .base_start = 2, .byte_offset = 3, .line_bytes = 3, .line_bases = 2 },
         .{ .base_start = 4, .byte_offset = 14, .line_bytes = 4, .line_bases = 2 },
     };
     const buffer_sizes = [_]usize{ 1, 2, 3, 4, 5, 6, 7 };
@@ -1018,7 +978,7 @@ test "[integration] - [stats composition]: coalesces only adjacent side-table sp
             .diag = &diag,
         };
 
-        try scanSideTableRecord(&reader, &lines, &comp);
+        try scanRecord(&reader, record, &comp);
         try std.testing.expectEqual(@as(u64, 6), comp.total_bases);
         try std.testing.expectEqual(@as(u64, 2), comp.lowercase_count);
         try std.testing.expectEqual(@as(u64, 0), comp.counts['i']);
