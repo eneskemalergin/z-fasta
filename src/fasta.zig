@@ -805,6 +805,38 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             });
         }
 
+        fn takeWholeRecord(
+            self: *Self,
+            data: []const u8,
+            header: usize,
+            file_offset: u64,
+            max_name_len: ?usize,
+            ctx: anytype,
+            comptime emit: fn (@TypeOf(ctx), ScannedRecord) anyerror!void,
+        ) !?usize {
+            const record = wholeRecord(data, header) orelse return null;
+            const name = data[header + 1 .. record.name_end];
+            if (max_name_len) |limit| if (name.len > limit) return null;
+            self.source_record += 1;
+            self.header_start_offset = file_offset + header;
+            self.source_reference.location.offset = self.header_start_offset;
+            self.source_reference.record = self.source_record;
+            try emit(ctx, .{
+                .name = name,
+                .header_offset = self.header_start_offset,
+                .reference = &self.source_reference,
+                .seq_offset = file_offset + record.sequence_start,
+                .seq_len = record.bases,
+                .line_bases = record.line_bases,
+                .line_bytes = record.line_bases + 1,
+                .uses_uniform_formula = true,
+                .side_table = &.{},
+                .nonuniform_reason = .nonuniform_layout,
+                .nonuniform_line = null,
+            });
+            return record.next_header;
+        }
+
         pub fn processChunk(
             state: *Self,
             data: []const u8,
@@ -839,6 +871,13 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                 if (state.at_line_start and byte == '>') {
                     if (state.active) {
                         try state.emitRecord(ctx, emit);
+                        state.active = false;
+                    }
+                    if (byte_offset - state.header_start_offset <= WHOLE_RECORD_BYTES) {
+                        if (try state.takeWholeRecord(data, i, file_offset, max_name_len, ctx, emit)) |next_header| {
+                            i = next_header;
+                            continue;
+                        }
                     }
                     try state.startHeader(byte_offset);
                     i += 1;
@@ -926,6 +965,37 @@ pub fn RecordScannerWith(comptime Diag: type) type {
     };
 }
 
+const WHOLE_RECORD_BYTES = 16 * 1024;
+
+const WholeRecord = struct { name_end: usize, sequence_start: usize, next_header: usize, bases: u64, line_bases: u32 };
+
+fn wholeRecord(data: []const u8, header: usize) ?WholeRecord {
+    const window = data[0..@min(data.len, header + WHOLE_RECORD_BYTES)];
+    const name_end = findNameDelimiter(window, header + 1);
+    const sequence_start = findLineFeed(window, name_end, window.len) + 1;
+    if (sequence_start >= window.len or !isBase(window[sequence_start]) or window[sequence_start] == '>') return null;
+    const first_line_end = findLineFeed(window, sequence_start, window.len);
+    if (!isBase(window[first_line_end - 1])) return null;
+    const line_bases = first_line_end - sequence_start;
+    var full_lines_end = first_line_end + 1;
+    while (full_lines_end + line_bases < window.len and window[full_lines_end + line_bases] == '\n' and window[full_lines_end] != '>') full_lines_end += line_bases + 1;
+    if (full_lines_end >= window.len) return null;
+    var lines = (full_lines_end - sequence_start) / (line_bases + 1);
+    var sequence_end = full_lines_end;
+    if (window[full_lines_end] != '>' and window[full_lines_end] != '\n') {
+        const short_line_end = findLineFeed(window, full_lines_end, window.len);
+        if (short_line_end - full_lines_end >= line_bases) return null;
+        sequence_end = short_line_end + 1;
+        lines += 1;
+    }
+    var next_header = sequence_end;
+    while (next_header < window.len and window[next_header] == '\n') next_header += 1;
+    if (next_header >= window.len or window[next_header] != '>') return null;
+    const sequence = window[sequence_start..sequence_end];
+    if (countWhitespace(SIMD_CHUNK_SIZE, sequence) != lines) return null;
+    return .{ .name_end = name_end, .sequence_start = sequence_start, .next_header = next_header, .bases = sequence.len - lines, .line_bases = @intCast(line_bases) };
+}
+
 const LineMetrics = struct {
     seq_len: u64 = 0,
     line_bases: u32 = 0,
@@ -941,8 +1011,16 @@ const SequenceLengthInfo = struct {
 };
 
 fn findLineFeed(data: []const u8, start: usize, end: usize) usize {
-    const relative = std.mem.findScalar(u8, data[start..end], '\n') orelse return end;
-    return start + relative;
+    var position = start;
+    inline for (.{ 4 * SIMD_CHUNK_SIZE, SIMD_CHUNK_SIZE }) |width| {
+        const Bytes = @Vector(width, u8);
+        while (end - position >= width) : (position += width) {
+            const line_feeds: std.meta.Int(.unsigned, width) = @bitCast(@as(Bytes, data[position..][0..width].*) == @as(Bytes, @splat('\n')));
+            if (line_feeds != 0) return position + @ctz(line_feeds);
+        }
+    }
+    while (position < end and data[position] != '\n') position += 1;
+    return position;
 }
 
 const LineMetricsBuilder = struct {

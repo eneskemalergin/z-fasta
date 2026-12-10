@@ -1061,6 +1061,61 @@ test "[property] - [fasta scanner]: reader sizes preserve both formats across to
     }
 }
 
+test "[property] - [fasta scanner]: records taken whole equal records read byte by byte" {
+    const Log = struct {
+        writer: *std.Io.Writer,
+
+        fn emit(self: *@This(), info: main.indexer.FastaRecordEmit) !void {
+            try self.writer.print("{s} {any} {any} {} {any} {any} {x}\n", .{ info.name, info.record, info.source_reference.?.*, info.uses_uniform_formula, info.nonuniform_reason, info.nonuniform_line, info.side_table });
+        }
+
+        fn scan(allocator: std.mem.Allocator, data: []const u8, chunk: usize, output: *std.Io.Writer) !void {
+            const buffer = try allocator.alloc(u8, chunk);
+            defer allocator.free(buffer);
+            var reader = std.Io.Reader.fixed(data);
+            var failure: diagnostics.Failure = undefined;
+            failure.reset(.index);
+            var log = @This(){ .writer = output };
+            _ = try main.indexer.scanFastaReader(allocator, &reader, buffer, .{ .collect_side_tables = true, .failure = &failure }, &log, emit);
+        }
+    };
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    const letters = [_]u8{'A'} ** 6000;
+    for (0..400) |case| {
+        var data = std.Io.Writer.Allocating.init(allocator);
+        defer data.deinit();
+        const writer = &data.writer;
+        const defects = random.uintLessThan(u8, 3) == 0;
+        for (0..random.intRangeAtMost(usize, 1, 9)) |record| {
+            const line_end = if (defects and random.uintLessThan(u8, 6) == 0) "\r\n" else "\n";
+            try writer.print(">{s}{s}{s}", .{ ([_][]const u8{ "", "r", "a|b", "sixteen_letters_" })[random.uintLessThan(usize, 4)], ([_][]const u8{ "", " text", "\t>x" })[random.uintLessThan(usize, 3)], line_end });
+            const width = ([_]usize{ 1, 2, 7, 31, 60, 80, 5000 })[random.uintLessThan(usize, 7)];
+            const lines = random.uintLessThan(usize, 6);
+            for (0..lines) |line| {
+                const last = line + 1 == lines;
+                const len = if (last or (defects and random.uintLessThan(u8, 8) == 0)) random.intRangeAtMost(usize, 0, width + 1) else width;
+                try writer.writeAll(letters[0..len]);
+                if (defects) try writer.writeAll(([_][]const u8{ "", "", "", " ", "\t", " C", ">", "\r", "\n" })[random.uintLessThan(usize, 9)]);
+                try writer.writeAll(line_end);
+            }
+            for (0..random.uintLessThan(usize, 3) / 2) |_| try writer.writeAll("\n");
+            if (record == 8 and random.boolean()) data.shrinkRetainingCapacity(data.written().len - 1);
+        }
+        var whole = std.Io.Writer.Allocating.init(allocator);
+        defer whole.deinit();
+        var bytewise = std.Io.Writer.Allocating.init(allocator);
+        defer bytewise.deinit();
+        try Log.scan(allocator, data.written(), @max(1, data.written().len), &whole.writer);
+        try Log.scan(allocator, data.written(), 1, &bytewise.writer);
+        std.testing.expectEqualStrings(bytewise.written(), whole.written()) catch |err| {
+            std.debug.print("seed={d} case={d}\n", .{ std.testing.random_seed, case });
+            return err;
+        };
+    }
+}
+
 test "[property] - [fasta scanner]: enforces the header limit across read fragments" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

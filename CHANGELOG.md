@@ -6,6 +6,10 @@ All notable changes to z-fasta are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+### Changed
+
+- **`index`** is faster on files with many records, in both formats: about 20% less time on 1 million records and on Swiss-Prot, 9% on the human transcripts.
+
 ## [0.4.3] - 2026-12-09
 
 `index` needs less memory for files with many records, and `validate` is faster on short sequence lines. The wiki is rewritten, and the benchmarks are built anew. Index files stay valid, and the output of every command is the same as in 0.4.2, except for one prefix of UniProt names.
