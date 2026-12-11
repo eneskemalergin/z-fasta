@@ -346,8 +346,9 @@ def strand(theme):
 
 def region_parse(theme):
     """How a name full of colons is split: only the part after the last colon can be a region."""
-    t, fig, ax = canvas(theme, 7.6, 2.15, (-0.2, 40.5), (-3.55, 1.65))
-    for row, (suffix, note) in enumerate(((":3-6", "a number, a dash:\na region"), ("", "no dash:\nall of it is the name"))):
+    t, fig, ax = canvas(theme, 7.6, 3.1, (-0.2, 42.2), (-6.15, 1.65))
+    rows = ((":3-6", "a number and a dash:\na region"), (":6", "no record has this name:\na region"), ("", "a record has this name:\nall of it is the name"))
+    for row, (suffix, note) in enumerate(rows):
         y = 0.4 - row * 2.6
         word = ENSEMBL + suffix
         last = word.rindex(":")

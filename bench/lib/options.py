@@ -75,12 +75,15 @@ def requests(draw, records):
     plain = [(f"{n}:{a}-{b}", cut(n, a, b), "+") for n, a, b in spans]
     whole = [(n, records[n], "+") for n in names]
     opened = [(f"{n}:{a}-{len(records[n])}", records[n][a - 1 :], "+") for n, a, _ in spans]
+    leading = [(f"{n}:1-{b}", cut(n, 1, b), "+") for n, _, b in spans]
     strands = [draw.choice("+-.") for _ in spans]
     rows = "".join(f"{n}\t{a - 1}\t{b}\tx\t0\t{s}\n" for (n, a, b), s in zip(spans, strands))
     stranded = [(head, bases, s) for (head, bases, _), s in zip(plain, strands)]
     listed = "\n".join(names) + "\n"
     yield [f"{n}:{a}-{b}" for n, a, b in spans], None, plain
     yield [f"{n}:{a}-" for n, a, _ in spans], None, opened
+    yield [f"{n}:{a}" for n, a, _ in spans], None, opened
+    yield [f"{n}:-{b}" for n, _, b in spans], None, leading
     yield names, None, whole
     yield ["--names", "@"], listed, whole
     yield ["--names", "-"], listed, whole

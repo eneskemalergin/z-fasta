@@ -126,6 +126,69 @@ test "[integration] - [region resolution]: preserves indexed coordinate geometry
     }
 }
 
+test "[cli] - [get]: NAME:START and NAME:-END are regions unless a record has that name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const diagnostics = main.index_format.diagnostics;
+    const ensembl = "chromosome:GRCh38:1:1:12:1";
+    const path = try writeFastaArtifact(allocator, "get-open-regions", ">chr1 one\nACGTACGT\nAC\n>chr1:5\nTTTT\n>" ++ ensembl ++ " dna\nGGGGCCCC\n>x:-3\nCCCC\n>x\nAACCGGTT\n");
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{path});
+    defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
+    const fai_path = try std.fmt.allocPrint(allocator, "{s}.fai", .{path});
+    defer std.Io.Dir.cwd().deleteFile(io, fai_path) catch {};
+    const answers = [_]struct { []const u8, []const u8 }{
+        .{ "chr1:4", ">chr1:4-10\nTACGTAC\n" },
+        .{ "chr1:-3", ">chr1:1-3\nACG\n" },
+        .{ "chr1:10", ">chr1:10-10\nC\n" },
+        .{ "chr1:007", ">chr1:7-10\nGTAC\n" },
+        .{ "chr1:-99", ">chr1:1-99\nACGTACGTAC\n" },
+        .{ "chr1:5", ">chr1:5\nTTTT\n" },
+        .{ "chr1:5-", ">chr1:5-10\nACGTAC\n" },
+        .{ "chr1:5:3", ">chr1:5:3-4\nTT\n" },
+        .{ ensembl, ">" ++ ensembl ++ "\nGGGGCCCC\n" },
+        .{ ensembl ++ ":6", ">" ++ ensembl ++ ":6-8\nCCC\n" },
+        .{ "x:-3", ">x:-3\nCCCC\n" },
+        .{ "x:-4", ">x:1-4\nAACC\n" },
+    };
+    const refusals = [_]struct { []const u8, diagnostics.Code }{
+        .{ "chr1:0", .@"request.start_before_one" },
+        .{ "chr1:-0", .@"request.end_before_start" },
+        .{ "chr1:11", .@"request.start_after_sequence" },
+        .{ "chr1:", .@"request.sequence_not_found" },
+        .{ "chr1:-", .@"request.sequence_not_found" },
+        .{ "chr1:+4", .@"request.sequence_not_found" },
+        .{ "chr1:4x", .@"request.sequence_not_found" },
+        .{ "chr1:18446744073709551616", .@"request.sequence_not_found" },
+    };
+    var asked: std.ArrayList([]const u8) = .empty;
+    var printed: std.ArrayList(u8) = .empty;
+    try asked.appendSlice(allocator, &.{ ZFASTA_BIN, "get", path });
+    for (0..3) |_| for (answers) |answer| {
+        try asked.append(allocator, answer[0]);
+        try printed.appendSlice(allocator, answer[1]);
+    };
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const rows = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ ZFASTA_BIN, "index", "--emit-fai", path } });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = rows.stdout });
+    const indexed = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ ZFASTA_BIN, "index", path } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, indexed.term);
+    for ([_][]const u8{ "zfi", "fai" }) |source| {
+        errdefer std.debug.print("index {s}\n", .{source});
+        for (answers) |answer| {
+            try expectCliSuccess(allocator, &.{ ZFASTA_BIN, "get", path, answer[0] }, answer[1]);
+            try std.testing.expectEqualStrings(answer[1], try support.captureExtractRegion(allocator, path, answer[0]));
+        }
+        try expectCliSuccess(allocator, asked.items, printed.items);
+        for (refusals) |refusal| try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", path, refusal[0] }, refusal[1]);
+        const missing = try std.fmt.allocPrint(allocator, "error [request.sequence_not_found] get: \"positional requests\" request=1: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source={s} identifier=\"chr9:5\"\nhint: Correct the reported request or select the intended index.\n", .{source});
+        try expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", path, "chr9:5" }, 1, missing);
+        std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
+    }
+}
+
 test "[integration] - [region resolution]: accepts a pipe-delimited protein identifier" {
     var idx = try support.loadIndex(std.testing.allocator, io, "tests/data/proteome.fasta", .on_access);
     defer idx.deinit();

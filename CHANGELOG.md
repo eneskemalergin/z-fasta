@@ -8,6 +8,10 @@ All notable changes to z-fasta are documented here. The format follows [Keep a C
 
 **Re-index.** `.zfi` is now version 3; an older `.zfi` fails with `index.unsupported_version`, and so does a new one in an older z-fasta, or in a program built with the older package. `.fai` files are unchanged.
 
+### Added
+
+- **`get` reads `chr1:1000` and `chr1:-2000`** as samtools does: from base 1000 to the end, and the first 2000 bases. A record whose whole name has that form, as Ensembl names do, is still found first.
+
 ### Changed
 
 - **`.zfi` version 3.**

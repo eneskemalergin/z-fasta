@@ -26,7 +26,8 @@ Options may come before or after the FASTA. `-` reads standard input as the FAST
 | -------------------- | ---------------------------------------------- |
 | `chr1`               | the whole record                               |
 | `chr1:1000-2000`     | bases 1000 to 2000, both included              |
-| `chr1:1000-`         | base 1000 to the end                           |
+| `chr1:1000-`         | base 1000 to the end; `chr1:1000` is the same  |
+| `chr1:-2000`         | the first 2000 bases                           |
 | `--names FILE`       | one whole record per line of FILE              |
 | `--bed FILE`         | one interval per BED row, counted from 0       |
 

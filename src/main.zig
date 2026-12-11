@@ -65,7 +65,7 @@ const USAGE =
     \\  z-fasta get <file.fasta> [options] --names file.txt|-
     \\  z-fasta get <file.fasta> [options] --bed file.bed|- [--strand-aware]
     \\  Choose exactly one request source: positional regions, --names, or --bed.
-    \\  Region formats: NAME, NAME:START-END, NAME:START-
+    \\  Region formats: NAME, NAME:START-END, NAME:START, NAME:START-, NAME:-END
     \\  --strand-aware  With --bed, respect column 6; '-' emits reverse-complement output
     \\                  (alias: --honor-strand)
     \\  --rc            Reverse-complement extracted sequence output

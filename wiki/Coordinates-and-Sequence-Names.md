@@ -51,12 +51,16 @@ To turn a BED row into a region, add one to the start and leave the end alone. T
 
 ## Open and overlong ends
 
-A region without an end runs to the end of the record, and the header shows where that is:
+A region without an end runs to the end of the record, with or without the dash, and one without a start begins at base 1. The header shows where that is:
 
 ```console
-$ z-fasta get example.fa chr1:20-
+$ z-fasta get example.fa chr1:20- chr1:20 chr1:-6
 >chr1:20-25
 GTTGCA
+>chr1:20-25
+GTTGCA
+>chr1:1-6
+ACGTAC
 ```
 
 An end past the record is cut to the record's length, but the header keeps the number you wrote, as samtools does. Compare the header with the bases when an exact length matters:
@@ -81,16 +85,16 @@ samtools prints an empty record for the last one and exits 0. A script moved fro
 
 ## Names with colons
 
-Ensembl names are full of colons and numbers, so `get` looks only at what follows the last colon. If that is a number, a dash, and optionally another number, it is a region; otherwise the whole word is the name.
+Ensembl names are full of colons and numbers, so `get` looks only at what follows the last colon. If that is a number, a dash, and optionally another number, it is a region. A number alone, or a dash and a number, is a region unless a record has the whole word as its name. Anything else is part of the name.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/region-parse-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/region-parse-light.png">
-    <img alt="The word chromosome:GRCh38:1:1:12:1:3-6 has 3-6 highlighted after its last colon, because a number and a dash make a region. In chromosome:GRCh38:1:1:12:1, the last colon is followed by 1 with no dash, so all of it is the name." src="assets/region-parse-light.png" width="760">
+    <img alt="The word chromosome:GRCh38:1:1:12:1:3-6 has 3-6 highlighted after its last colon, because a number and a dash make a region. In chromosome:GRCh38:1:1:12:1:6, the 6 is highlighted, because no record has the whole word as its name. In chromosome:GRCh38:1:1:12:1, nothing is highlighted: a record has this name, so all of it is the name." src="assets/region-parse-light.png" width="760">
   </picture>
 </p>
-<p align="center"><sub><b>Figure 2.</b> Only the part after the last colon can be a region, so the colons and numbers inside an Ensembl name are safe.</sub></p>
+<p align="center"><sub><b>Figure 2.</b> Only the part after the last colon can be a region, and a number alone is one only when no record has the whole word as its name. The colons and numbers inside an Ensembl name are safe.</sub></p>
 
 <!-- file: ensembl.fa -->
 ```text
@@ -104,9 +108,11 @@ wrote ensembl.fa.zfi (1 sequences)
 $ z-fasta get ensembl.fa chromosome:GRCh38:1:1:12:1
 >chromosome:GRCh38:1:1:12:1
 ACGTACGTACGT
-$ z-fasta get ensembl.fa chromosome:GRCh38:1:1:12:1:3-6
+$ z-fasta get ensembl.fa chromosome:GRCh38:1:1:12:1:3-6 chromosome:GRCh38:1:1:12:1:6
 >chromosome:GRCh38:1:1:12:1:3-6
 GTAC
+>chromosome:GRCh38:1:1:12:1:6-12
+CGTACGT
 ```
 
 The numbers must be plain digits. `chr1:1,000-2,000` and `chr1:+5-9` are not regions, so z-fasta searches for a record with that name, and says it found none:

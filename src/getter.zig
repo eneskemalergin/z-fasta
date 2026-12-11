@@ -1,7 +1,7 @@
 //! Extracts sequence for `z-fasta get` and for `IndexedReader.fetchInto`.
-//! Requests are one-based inclusive; an end past the record is clamped, and a suffix that does
-//! not parse as a range stays part of the name. Lookups are first-wins. A caller passes only
-//! `Options` combinations the CLI accepts.
+//! Requests are one-based inclusive; an end past the record is clamped, and a suffix that does not
+//! parse as a range stays part of the name, as `:START` and `:-END` do when a record has that name.
+//! Lookups are first-wins. A caller passes only `Options` combinations the CLI accepts.
 //! Byte spans come from the uniform line formula or a side-table search; reads are positional,
 //! and requests within 4 KiB on disk share one read. A record found by its name's hash is used,
 //! or blamed for an error, only once its header line has proved the name. `fetchSymbols` needs an
@@ -393,8 +393,26 @@ fn parseRangeSuffix(suffix: []const u8) ?ParsedRange {
     return .{ .start = start, .end = end };
 }
 
+fn parseOpenRegion(input: []const u8) ?Region {
+    const colon = std.mem.findScalarLast(u8, input, ':') orelse return null;
+    const suffix = input[colon + 1 ..];
+    const has_end = suffix.len != 0 and suffix[0] == '-';
+    const bound = switch (bed_parser.parseCoordinate(suffix[@intFromBool(has_end)..])) {
+        .value => |value| value,
+        .invalid, .out_of_range => return null,
+    };
+    return .{ .name = input[0..colon], .start = if (has_end) 1 else bound, .end = if (has_end) bound else null, .is_full = false };
+}
+
+fn readRegion(idx: *const LoadedIndex, input: []const u8, failure: *diagnostics.Failure) diagnostics.Error!Region {
+    const literal = parseRegion(input);
+    const open = parseOpenRegion(input) orelse return literal;
+    if (try idx.findName(input, failure) != null or try idx.findName(open.name, failure) == null) return literal;
+    return open;
+}
+
 fn resolveRegionText(idx: *const LoadedIndex, region_str: []const u8, diag: *Diagnostics) diagnostics.Error!ResolvedRegion {
-    const region = parseRegion(region_str);
+    const region = try readRegion(idx, region_str, diag.failure);
     const rec_idx = try idx.findName(region.name, diag.failure) orelse return diag.missing(region.name);
     return resolveParsedRequest(.{ .region = region, .orientation = .{} }, rec_idx, try idx.checkedRecord(rec_idx, diag.failure), false, diag);
 }
@@ -1471,10 +1489,14 @@ fn runPositionalGet(backing_allocator: std.mem.Allocator, io: std.Io, fasta_path
     const allocator = input_arena.allocator();
     var requests = std.ArrayList(ParsedRequest).empty;
     try appendCliRequests(allocator, &requests, regions, options.orientation, diag);
-    const names = allocator.alloc([]const u8, requests.items.len) catch return diag.oom(.request_names);
-    for (requests.items, names) |request, *name| name.* = request.region.name;
-    var idx = try index_format.loadIndex(backing_allocator, io, fasta_path, .automatic, .{ .requested = names }, diag.failure);
+    var names = std.ArrayList([]const u8).initCapacity(allocator, 2 * regions.len) catch return diag.oom(.request_names);
+    for (requests.items, regions) |request, input| {
+        names.appendAssumeCapacity(request.region.name);
+        if (parseOpenRegion(input)) |open| names.appendAssumeCapacity(open.name);
+    }
+    var idx = try index_format.loadIndex(backing_allocator, io, fasta_path, .automatic, .{ .requested = names.items }, diag.failure);
     defer idx.deinit();
+    for (requests.items, regions) |*request, input| request.region = try readRegion(&idx, input, diag.failure);
     diag.index_source = if (idx.source == .zfi) .zfi else .fai;
     return emitGet(allocator, io, &idx, options, requests.items, null, null, null, diag, buffers);
 }
