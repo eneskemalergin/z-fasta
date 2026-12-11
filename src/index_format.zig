@@ -722,8 +722,10 @@ const Zfi = struct {
     side_tables: std.AutoHashMapUnmanaged(u64, CheckedTable) = .empty,
     last_ordinal: ?usize = null,
     last: ZfiRecord = undefined,
-    start: []const u8 = &.{},
-    start_bytes: [8192]u8 align(@alignOf(LineRun)) = undefined,
+    window: []const u8 = &.{},
+    window_start: u64 = 0,
+    first_window: [8192]u8 = undefined,
+    side_table_window: ?[]u8 = null,
 
     const CheckedTable = struct { seq_len: u64, runs: []const LineRun };
     const READ_GAP_BYTES = 4096;
@@ -739,10 +741,10 @@ const Zfi = struct {
             .fasta_size = fasta_stat.size,
             .headers = .{ .io = io, .file = fasta_file, .size = fasta_stat.size, .allocator = allocator },
         };
-        const wanted = self.start_bytes[0..@intCast(@min(self.start_bytes.len, zfi_size))];
+        const wanted = self.first_window[0..@intCast(@min(self.first_window.len, zfi_size))];
         const got = std.Io.File.readPositionalAll(file, io, wanted, 0) catch |err| return context.read(0, wanted.len, null, err);
         if (got != wanted.len) return context.read(0, wanted.len, got, null);
-        self.start = wanted;
+        self.window = wanted;
         self.layout = try .read(wanted, zfi_size, fasta_stat, context);
         if (access == .mapped) {
             const size = std.math.cast(usize, zfi_size) orelse return context.capacity(.map_bytes, std.math.maxInt(usize), zfi_size);
@@ -761,10 +763,17 @@ const Zfi = struct {
 
     fn read(self: *Zfi, offset: u64, buffer: []u8, context: *Diagnostics) diagnostics.Error![]const u8 {
         if (self.map) |map| return map.memory[@intCast(offset)..][0..buffer.len];
-        if (offset + buffer.len <= self.start.len) return self.start[@intCast(offset)..][0..buffer.len];
+        if (offset >= self.window_start and offset + buffer.len <= self.window_start + self.window.len) return self.window[@intCast(offset - self.window_start)..][0..buffer.len];
         const got = std.Io.File.readPositionalAll(self.file, self.io, buffer, offset) catch |err| return context.read(offset, buffer.len, null, err);
         if (got != buffer.len) return context.read(offset, buffer.len, got, null);
         return buffer;
+    }
+
+    fn moveWindow(self: *Zfi, buffer: []u8, offset: u64, end: u64, context: *Diagnostics) diagnostics.Error!void {
+        if (offset >= self.window_start and offset + @sizeOf(SideTableHead) <= self.window_start + self.window.len) return;
+        self.window = &.{};
+        self.window = try self.read(offset, buffer[0..@intCast(@min(buffer.len, end - offset))], context);
+        self.window_start = offset;
     }
 
     fn reference(self: *const Zfi, ordinal: usize) diagnostics.Reference {
@@ -823,6 +832,7 @@ const Zfi = struct {
         const runs_start = start + @sizeOf(SideTableHead);
         context.at.location.offset = start;
         if (runs_start > section_end) return context.truncated(.side_tables, runs_start, section_end);
+        if (self.side_table_window) |window| try self.moveWindow(window, start, section_end, context);
         var buffer: [@sizeOf(SideTableHead)]u8 = undefined;
         const head = std.mem.bytesToValue(SideTableHead, try self.read(start, &buffer, context));
         const runs_bytes = @as(u128, head.run_count) * @sizeOf(LineRun);
@@ -1110,6 +1120,7 @@ pub const EntryStream = struct {
     pub fn open(self: *EntryStream, allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, selection: IndexSelection, failure: *diagnostics.Failure) diagnostics.Error!void {
         const index = try loadIndex(allocator, io, fasta_path, selection, .stream, failure);
         self.* = .{ .index = index, .context = .{ .failure = failure, .at = .{ .source = if (index.source == .zfi) .zfi else .fai } }, .reader = undefined };
+        if (index.zfi) |zfi| zfi.side_table_window = &self.buffers[1];
         if (index.fai_file) |file| self.reader = file.reader(io, &self.buffers[0]);
     }
 
@@ -1162,6 +1173,7 @@ pub const EntryStream = struct {
     pub fn nextLengths(self: *EntryStream) diagnostics.Error![]const u64 {
         const zfi = self.index.zfi.?;
         const records = try self.readRecords(zfi);
+        std.debug.assert(zfi.window.ptr != &self.buffers[1]);
         const lengths = std.mem.bytesAsSlice(u64, &self.buffers[1])[0..records.len];
         var odd: u8 = 0;
         for (records, lengths) |record, *length| {

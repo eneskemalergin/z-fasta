@@ -3765,6 +3765,36 @@ test "[property] - [index loader]: an entry stream yields the mapped entries in 
     }
 }
 
+test "[edge] - [entry stream]: side tables are read in blocks, one longer than a block included" {
+    const Counted = struct {
+        var reads: usize = 0;
+        fn read(userdata: ?*anyopaque, file: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
+            reads += 1;
+            return io.vtable.fileReadPositional(userdata, file, data, offset);
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const data = ">odd\nACGT\n\nACGT\nAC\n" ** 2000 ++ ">long\n" ++ "ACGT\n\n" ** 4000 ++ ">odd\nACGT\n\nACGT\n" ** 2000;
+    const fasta_path = try writeFastaArtifact(allocator, "stream-side-tables", data);
+    defer std.Io.Dir.cwd().deleteFile(io, fasta_path) catch {};
+    const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{fasta_path});
+    defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
+    try support.writeZfi(allocator, fasta_path, data);
+    try expectStreamMatchesMapped(allocator, fasta_path, .automatic, try scanRecords(allocator, data));
+
+    var vtable = io.vtable.*;
+    vtable.fileReadPositional = Counted.read;
+    var failure: diagnostics.Failure = undefined;
+    failure.reset(.validate);
+    const stream = try allocator.create(main.index_format.EntryStream);
+    try stream.open(allocator, .{ .userdata = io.userdata, .vtable = &vtable }, fasta_path, .automatic, &failure);
+    defer stream.close();
+    while (try stream.next()) |_| {}
+    try std.testing.expect(Counted.reads < 40);
+}
+
 test "[integration] - [entry stream]: a .fai row longer than the read buffer streams like the mapped file" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
