@@ -291,14 +291,17 @@ pub const LetterCounter = struct {
             const rest = data[run.lines * line_bytes ..];
             const wanted: usize = @min(rest.len / line_bytes, run.block_lines);
             const first_base = start + run.lines * line_bases;
-            if (wanted * line_bytes >= STAGED_BELOW_BYTES and try self.addNucleotideLines(rest[0 .. wanted * line_bytes], line_bases, line_bytes, first_base)) {
+            const lines = rest[0 .. wanted * line_bytes];
+            const last_line_fits = lines.len >= STAGED_BELOW_BYTES and separatedLines(lines[lines.len - line_bytes ..], line_bases, line_bytes) != 0;
+            if (last_line_fits and try self.addNucleotideLines(lines, line_bases, line_bytes, first_base)) {
                 run.lines += wanted;
                 run.growBlocks();
                 continue;
             }
-            const separated = separatedLines(rest[0 .. wanted * line_bytes], line_bases, line_bytes);
+            const separated = separatedLines(lines, line_bases, line_bytes);
+            if (last_line_fits and separated != wanted) run.block_lines = 1;
             if (separated == 0) return run;
-            const block = rest[0 .. separated * line_bytes];
+            const block = lines[0 .. separated * line_bytes];
             if (!try self.addIfDense(block, separated * line_bases, first_base)) {
                 const dense = denseLinesBeforeOutside(DENSE_VECTOR_LEN, Bases, block, separated, line_bases, line_bytes);
                 try self.add(block[0 .. dense * line_bytes], dense * line_bases, first_base);
@@ -325,15 +328,22 @@ pub const LetterCounter = struct {
         if (!self.expects_nucleotides) return false;
         const n_before = self.countOfN();
         const bases = block.len / line_bytes * line_bases;
-        if (!self.countNucleotides(block, bases, .of(block, line_bases, line_bytes))) return false;
+        if (!self.countNucleotides(block, bases, .of(block, line_bases, line_bytes))) {
+            self.expects_nucleotides = true;
+            return false;
+        }
         try self.addNewRuns(n_before, block, bases, start);
         return true;
     }
 
     fn addBlock(self: *LetterCounter, bytes: []const u8, bases: u64, start: u64) error{OutOfMemory}!bool {
         const n_before = self.countOfN();
-        if (!self.expects_nucleotides or !self.countNucleotides(bytes, bases, .none)) {
-            if (countBases(bytes) != bases) return false;
+        const expected_nucleotides = self.expects_nucleotides;
+        if (!expected_nucleotides or !self.countNucleotides(bytes, bases, .none)) {
+            if (countBases(bytes) != bases) {
+                self.expects_nucleotides = expected_nucleotides;
+                return false;
+            }
             self.countBySymbol(bytes);
         }
         try self.addNewRuns(n_before, bytes, bases, start);
@@ -2250,6 +2260,27 @@ test "[edge] - [fasta scanner]: a header that ends where a full line would ends 
     }
     const long = "ACGTACGTACGTACGT\n" ** 1000;
     try std.testing.expectEqual(DenseRun{ .lines = 1000, .block_lines = DENSE_BLOCK_LINES }, countDenseLines(Bases, long, 0, 16, 17, 1));
+}
+
+test "[edge] - [fasta scanner]: letters are counted ahead only when the last line of a block ends in place" {
+    const line = "ACGTACGTACGTACGT";
+    const words = ">r1 " ++ "words " ** 9 ++ "\r\n";
+    const cases = [_]struct { record: []const u8, first_line: usize, run: DenseRun }{
+        .{ .record = ">r\n" ++ (line ++ " \n") ** 5, .first_line = 3, .run = .{ .lines = 0, .block_lines = DENSE_BLOCK_LINES } },
+        .{ .record = ">r\r\n" ++ (line ++ "\r\n") ** 5 ++ "ACGT\r\n", .first_line = 4, .run = .{ .lines = 5, .block_lines = DENSE_BLOCK_LINES } },
+        .{ .record = ">r1 words\r\n" ++ (line ++ "\r\n") ** 2 ++ "ACGTA\r\n", .first_line = 11, .run = .{ .lines = 2, .block_lines = 1 } },
+        .{ .record = words ++ (line ++ "\r\n") ** 5 ++ line[0 .. 16 - (words.len + 2 + 16) % 18] ++ "\r\n", .first_line = words.len, .run = .{ .lines = 5, .block_lines = 1 } },
+    };
+    for (cases) |case| {
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(std.testing.allocator);
+        for (0..200) |_| try data.appendSlice(std.testing.allocator, case.record);
+        var letters = LetterCounter{ .allocator = std.testing.allocator };
+        try std.testing.expectEqual(case.run, try letters.addDenseLines(data.items[case.first_line..], 16, 18, DENSE_BLOCK_LINES, 0));
+        try std.testing.expect(!try letters.addIfDense(data.items[0..LetterCounter.STAGED_BELOW_BYTES], LetterCounter.STAGED_BELOW_BYTES, 0));
+        try std.testing.expect(letters.expects_nucleotides);
+        try std.testing.expectEqual(@as(u64, case.run.lines) * 16, letters.finish().total());
+    }
 }
 
 test "[regression] - [fasta scanner]: checks whitespace before a later structural stop" {
