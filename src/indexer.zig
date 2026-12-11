@@ -1,13 +1,13 @@
-//! Builds `.zfi` and `.fai` indexes in one pass through a 256 KiB reader.
-//! A header starts with `>` at line start; names and bases follow `fasta.zig`. Empty records are
-//! skipped; every other record is kept, duplicate names included.
-//! A record is uniform when all lines share one width (a shorter last line is allowed); any other
-//! layout gets a side table of line runs, and `--emit-fai` rejects it. Dense runs of lines are
-//! checked in vector blocks; the first odd byte drops back to the line parser at that byte.
-//! A `.zfi` streams its records to a staged file; name hashes and side tables wait in memory, and
-//! from 1 MiB on in owner-only temporary files. Output is published only after re-checking the
+//! Builds `.zfi` and `.fai` indexes in one pass through a 256 KiB reader. A header starts with `>`
+//! at line start; names and bases follow `fasta.zig`. Empty records are skipped; every other
+//! record is kept, duplicate names included. A record is uniform when all lines share one width (a
+//! shorter last line is allowed); any other layout gets a side table of line runs, and
+//! `--emit-fai` rejects it. Dense runs of lines are checked in vector blocks; the first odd byte
+//! drops back to the line parser at that byte. A `.zfi` streams its records to a staged file; name
+//! hashes and side tables wait in memory, and from 1 MiB on in temporary files that lose their
+//! name at once, so a killed run leaves none. Output is published only after re-checking the
 //! FASTA's size and mtime and keeps a replaced `.zfi`'s permissions; `.fai` reaches stdout only
-//! after the whole file is accepted. A scanned record borrows the scanner until its callback ends.
+//! once the whole file is accepted. A scanned record borrows the scanner until its callback ends.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -333,7 +333,7 @@ const TemporaryFile = struct {
 
     fn deinit(self: *TemporaryFile, io: std.Io) void {
         self.file.close(io);
-        self.dir.deleteFile(io, self.name[0..self.name_len]) catch |err| {
+        if (self.name_len != 0) self.dir.deleteFile(io, self.name[0..self.name_len]) catch |err| {
             if (err != error.FileNotFound) {
                 switch (self.diag.failure.fail(.{ .details = .{ .@"io.cleanup_failed" = .{ .resource_role = self.role } }, .stage = .cleanup, .at = .{ .source = self.role }, .cause = .{ .zig = err } })) {
                     else => {},
@@ -364,6 +364,7 @@ fn tryCreateTemporary(io: std.Io, dir: std.Io.Dir, close_dir: bool, diag: Diagno
             },
         };
 
+        const is_unlinked = if (dir.deleteFile(io, name)) true else |_| false;
         var spool = TemporaryFile{
             .diag = diag,
             .role = role,
@@ -371,7 +372,7 @@ fn tryCreateTemporary(io: std.Io, dir: std.Io.Dir, close_dir: bool, diag: Diagno
             .close_dir = close_dir,
             .file = file,
             .name = undefined,
-            .name_len = name.len,
+            .name_len = if (is_unlinked) 0 else name.len,
         };
         @memcpy(spool.name[0..name.len], name);
         diagnostics.registerTemporaryPath(diag.failure, role, directory, name);
@@ -400,7 +401,7 @@ fn openTemporaryFile(io: std.Io, environ: std.process.Environ, diag: Diagnostics
         if (path.len == 0) continue;
         if (tryTemporaryDir(io, path, diag, role, .environment, &attempts)) |spool| return spool;
     }
-    if (tryTemporaryDir(io, "/tmp", diag, role, .system, &attempts)) |spool| return spool;
+    for ([_][]const u8{ "/var/tmp", "/tmp" }) |path| if (tryTemporaryDir(io, path, diag, role, .system, &attempts)) |spool| return spool;
     if (tryCreateTemporary(io, .cwd(), false, diag, role, .current_directory, ".", &attempts)) |spool| return spool;
     return diag.fail(.{ .@"io.temp_unavailable" = .{ .purpose = switch (role) {
         .name_spool => .names,
@@ -890,11 +891,12 @@ test "[integration] - [fai output]: uses exclusive owner-only files and cleans t
             return error.TestUnexpectedResult;
         defer second.deinit(std.testing.io);
 
-        try std.testing.expect(!std.mem.eql(
-            u8,
-            first.name[0..first.name_len],
-            second.name[0..second.name_len],
-        ));
+        var entries = tmp.dir.iterate();
+        try std.testing.expectEqual(null, try entries.next(std.testing.io));
+        try first.file.writePositionalAll(std.testing.io, "first", 0);
+        try second.file.writePositionalAll(std.testing.io, "other", 0);
+        var written: [8]u8 = undefined;
+        try std.testing.expectEqualStrings("first", written[0..try first.file.readPositionalAll(std.testing.io, &written, 0)]);
         const permissions = (try first.file.stat(std.testing.io)).permissions;
         try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), permissions.toMode() & 0o777);
     }

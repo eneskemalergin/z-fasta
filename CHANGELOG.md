@@ -46,6 +46,9 @@ Two changes need action:
 
 - **Comment lines** (`validate`): a line that starts with `;` is an error of its own, `fasta.comment_line`, and its letters do not count as sequence. `--fix` refuses a file that holds one.
 - **Changes of a repaired copy** (`validate --fix`): the last line of the report, and `copy` in the JSON, say what the copy changed. Before, the report of a file with CRLF line endings, or with blank lines before the first header, said `no findings` although the copy differed.
+- **Temporary files** (`index`):
+  - They go to `/var/tmp` before `/tmp`, which many Linux systems keep in memory. Before, a run could be stopped for lack of memory although `index` itself needed little.
+  - A run that is stopped, with Ctrl-C for example, leaves none behind.
 
 ## [0.4.3] - 2026-12-09
 

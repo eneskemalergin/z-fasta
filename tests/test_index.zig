@@ -3438,6 +3438,30 @@ test "[failure] - [index]: every allocation failure is reported and released" {
     }
 }
 
+test "[failure] - [index diagnostics]: looks for temporary space on disk before the folder that may be in memory" {
+    const Folders = struct {
+        var asked: [4][]const u8 = undefined;
+        var count: usize = 0;
+        fn open(_: ?*anyopaque, _: std.Io.Dir, path: []const u8, _: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+            asked[count] = path;
+            count += 1;
+            return error.AccessDenied;
+        }
+    };
+    const path = try writeFastaArtifact(std.testing.allocator, "temporary-folders", ">seq\nACGT\n");
+    defer std.testing.allocator.free(path);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var vtable = io.vtable.*;
+    vtable.operate = discardIndexStdout;
+    vtable.dirOpenDir = Folders.open;
+    vtable.dirCreateFile = failIndexSpoolCreate;
+    var failure: diagnostics.Failure = undefined;
+    try expectIndexRunCode(.{ .userdata = io.userdata, .vtable = &vtable }, path, true, .@"io.temp_unavailable", &failure);
+    try std.testing.expectEqual(@as(usize, 2), Folders.count);
+    try std.testing.expectEqualStrings("/var/tmp", Folders.asked[0]);
+    try std.testing.expectEqualStrings("/tmp", Folders.asked[1]);
+}
+
 test "[failure] - [index diagnostics]: stages complete output and retains cleanup secondaries" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
