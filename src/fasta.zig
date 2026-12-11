@@ -681,15 +681,6 @@ pub const RecordReader = struct {
         }
     }
 
-    fn findHeader(bytes: []const u8, line_start: bool) ?usize {
-        if (line_start and bytes[0] == '>') return 0;
-        var from: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, bytes, from, '>')) |at| : (from = at + 1) {
-            if (at > 0 and bytes[at - 1] == '\n') return at;
-        }
-        return null;
-    }
-
     fn appendBases(self: *RecordReader, start: usize, segment: []const u8) diagnostics.Error!usize {
         var out = start;
         var in: usize = 0;
@@ -844,6 +835,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
         at_line_start: bool = true,
         header_start_offset: u64 = 0,
         source_record: u64 = 0,
+        expected_record_bytes: usize = WHOLE_RECORD_BYTES,
         source_reference: diagnostics.Reference = .{ .source = .fasta },
         name: std.ArrayList(u8) = .empty,
         seq_offset: u64 = 0,
@@ -1168,30 +1160,43 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             ctx: anytype,
             comptime emit: fn (@TypeOf(ctx), ScannedRecord) anyerror!void,
         ) !?usize {
-            const record = wholeRecord(data, header) orelse return null;
-            const name = data[header + 1 .. record.name_end];
-            if (max_name_len) |limit| if (name.len > limit) return null;
-            const dense = if (self.letters) |letters|
-                letters.addIfDense(record.sequence, record.bases, 0) catch return self.recordDiagnostics().oom(.n_runs, null)
-            else
-                countBases(record.sequence) == record.bases;
-            if (!dense) return null;
-            defer self.finishRecord();
-            self.source_record += 1;
-            self.header_start_offset = file_offset + header;
-            self.source_reference.location.offset = self.header_start_offset;
-            self.source_reference.record = self.source_record;
-            try emit(ctx, .{
-                .name = name,
-                .header_offset = self.header_start_offset,
-                .reference = &self.source_reference,
-                .seq_offset = file_offset + record.sequence_start,
-                .seq_len = record.bases,
-                .line_bases = record.line_bases,
-                .line_bytes = record.line_bases + 1,
-                .uses_uniform_formula = true,
-            });
-            return record.next_header;
+            const window = data[0..@min(data.len, header + WHOLE_RECORD_BYTES)];
+            const expected = header + self.expected_record_bytes;
+            var limit = if (expected < window.len and window[expected] == '>' and window[expected - 1] == '\n') expected else window.len;
+            while (true) {
+                const record = wholeRecord(window, header, limit) catch |err| {
+                    if (err == error.Uneven) return null;
+                    limit = crossedHeader(window[0..limit], header) orelse return null;
+                    continue;
+                };
+                const name = data[header + 1 .. record.name_end];
+                if (max_name_len) |max| if (name.len > max) return null;
+                const dense = if (self.letters) |letters|
+                    letters.addIfDense(record.sequence, record.bases, 0) catch return self.recordDiagnostics().oom(.n_runs, null)
+                else
+                    countBases(record.sequence) == record.bases;
+                if (!dense) {
+                    limit = crossedHeader(window[0..record.next_header], header) orelse return null;
+                    continue;
+                }
+                defer self.finishRecord();
+                self.expected_record_bytes = if (limit == window.len) WHOLE_RECORD_BYTES else record.next_header - header;
+                self.source_record += 1;
+                self.header_start_offset = file_offset + header;
+                self.source_reference.location.offset = self.header_start_offset;
+                self.source_reference.record = self.source_record;
+                try emit(ctx, .{
+                    .name = name,
+                    .header_offset = self.header_start_offset,
+                    .reference = &self.source_reference,
+                    .seq_offset = file_offset + record.sequence_start,
+                    .seq_len = record.bases,
+                    .line_bases = record.line_bases,
+                    .line_bytes = record.line_bases + 1,
+                    .uses_uniform_formula = true,
+                });
+                return record.next_header;
+            }
         }
 
         pub fn processChunk(
@@ -1332,30 +1337,45 @@ const WHOLE_RECORD_BYTES = 16 * 1024;
 
 const WholeRecord = struct { name_end: usize, sequence_start: usize, sequence: []const u8, next_header: usize, bases: u64, line_bases: u32 };
 
-fn wholeRecord(data: []const u8, header: usize) ?WholeRecord {
-    const window = data[0..@min(data.len, header + WHOLE_RECORD_BYTES)];
+fn wholeRecord(window: []const u8, header: usize, limit: usize) error{ Uneven, CutOff }!WholeRecord {
     const name_end = findNameDelimiter(window, header + 1);
     const sequence_start = findLineFeed(window, name_end, window.len) + 1;
-    if (sequence_start >= window.len or !isBase(window[sequence_start]) or window[sequence_start] == '>') return null;
+    if (sequence_start >= window.len or !isBase(window[sequence_start]) or window[sequence_start] == '>') return error.Uneven;
     const first_line_end = findLineFeed(window, sequence_start, window.len);
-    if (!isBase(window[first_line_end - 1])) return null;
+    if (!isBase(window[first_line_end - 1])) return error.Uneven;
     const line_bases = first_line_end - sequence_start;
     var full_lines_end = first_line_end + 1;
-    while (full_lines_end + line_bases < window.len and window[full_lines_end + line_bases] == '\n' and window[full_lines_end] != '>') full_lines_end += line_bases + 1;
-    if (full_lines_end >= window.len) return null;
+    while (full_lines_end + line_bases < limit and window[full_lines_end + line_bases] == '\n' and window[full_lines_end] != '>') full_lines_end += line_bases + 1;
+    if (full_lines_end >= window.len) return error.CutOff;
     var lines = (full_lines_end - sequence_start) / (line_bases + 1);
     var sequence_end = full_lines_end;
     if (window[full_lines_end] != '>' and window[full_lines_end] != '\n') {
         const short_line_end = findLineFeed(window, full_lines_end, window.len);
-        if (short_line_end - full_lines_end >= line_bases) return null;
+        if (short_line_end == window.len) return error.CutOff;
+        if (short_line_end - full_lines_end >= line_bases) return error.Uneven;
         sequence_end = short_line_end + 1;
         lines += 1;
     }
     var next_header = sequence_end;
     while (next_header < window.len and window[next_header] == '\n') next_header += 1;
-    if (next_header >= window.len or window[next_header] != '>') return null;
+    if (next_header >= window.len) return error.CutOff;
+    if (window[next_header] != '>') return error.Uneven;
     const sequence = window[sequence_start..sequence_end];
     return .{ .name_end = name_end, .sequence_start = sequence_start, .sequence = sequence, .next_header = next_header, .bases = sequence.len - lines, .line_bases = @intCast(line_bases) };
+}
+
+fn crossedHeader(lines: []const u8, header: usize) ?usize {
+    @branchHint(.cold);
+    return header + 1 + (findHeader(lines[header + 1 ..], false) orelse return null);
+}
+
+fn findHeader(bytes: []const u8, line_start: bool) ?usize {
+    if (line_start and bytes[0] == '>') return 0;
+    var from: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, bytes, from, '>')) |at| : (from = at + 1) {
+        if (at > 0 and bytes[at - 1] == '\n') return at;
+    }
+    return null;
 }
 
 const LineMetrics = struct {

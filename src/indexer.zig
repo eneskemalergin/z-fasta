@@ -577,7 +577,14 @@ const Spool = struct {
         if (self.temporary) |*file| file.deinit(self.io);
     }
 
-    fn append(self: *Spool, data: []const u8) !void {
+    inline fn append(self: *Spool, data: []const u8) !void {
+        if (data.len > self.buffer.len - self.buffered) return self.appendAcross(data);
+        @memcpy(self.buffer[self.buffered..][0..data.len], data);
+        self.buffered += data.len;
+        self.len += data.len;
+    }
+
+    fn appendAcross(self: *Spool, data: []const u8) !void {
         var rest = data;
         while (rest.len > self.buffer.len - self.buffered) {
             const n = self.buffer.len - self.buffered;
@@ -1022,6 +1029,37 @@ test "[failure] - [zfi writer]: parse errors precede record write failures" {
     var letters = fasta.LetterCounter{ .allocator = allocator };
     try std.testing.expectError(error.InvalidIndex, writer.finish(FLUSHED_RECORDS, data.items.len, 0, &letters));
     try std.testing.expectEqual(diagnostics.Code.@"index.identifier_too_long", failure.primary().?.code());
+}
+
+test "[edge] - [fasta scanner]: a last line that fills a line with the next header still takes one step" {
+    const allocator = std.testing.allocator;
+    const Steps = struct {
+        chunk: []const u8,
+        whole: usize = 0,
+        fn emit(self: *@This(), record: ScannedRecord) !void {
+            const name = @intFromPtr(record.name.ptr);
+            self.whole += @intFromBool(name >= @intFromPtr(self.chunk.ptr) and name < @intFromPtr(self.chunk.ptr) + self.chunk.len);
+        }
+    };
+    const header = ">" ++ "n" ** 25 ++ "\n";
+    const line = "ACGT" ** 15 ++ "\n";
+    const filling = line[0 .. 60 - header.len] ++ "\n";
+    const records = [_][]const u8{ header ++ line ++ filling, header ++ line ** 34 ++ filling, header ++ line ** 7 ++ filling, header ++ line ++ "AC\n" };
+    for ([_][]const usize{ &.{0}, &.{1}, &.{ 0, 1, 2 }, &.{ 3, 0, 3, 3, 2 } }) |order| {
+        for ([_]bool{ false, true }) |counts_letters| {
+            var data: std.ArrayList(u8) = .empty;
+            defer data.deinit(allocator);
+            for (0..300) |i| try data.appendSlice(allocator, records[order[i % order.len]]);
+            var letters = fasta.LetterCounter{ .allocator = allocator };
+            var failure: diagnostics.Failure = undefined;
+            var state = RecordScanner{ .allocator = allocator, .diag = .{ .failure = &failure }, .letters = if (counts_letters) &letters else null };
+            defer state.name.deinit(allocator);
+            var steps = Steps{ .chunk = data.items };
+            try state.processChunk(data.items, 0, null, &steps, Steps.emit);
+            try std.testing.expectEqual(@as(usize, 299), steps.whole);
+            if (order.len == 1) try std.testing.expectEqual(records[order[0]].len, state.expected_record_bytes);
+        }
+    }
 }
 
 test "[failure] - [index diagnostics]: retains scanner limit operands and source positions" {
