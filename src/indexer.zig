@@ -25,6 +25,7 @@ const ScannedRecord = fasta.ScannedRecord;
 const ScanOptions = struct {
     collect_side_tables: bool = false,
     require_initial_header: bool = false,
+    letters: ?*fasta.LetterCounter = null,
     failure: *diagnostics.Failure,
 };
 
@@ -46,6 +47,7 @@ pub fn scanFastaReader(
     var state = RecordScanner{
         .allocator = allocator,
         .collect_side_tables = options.collect_side_tables,
+        .letters = options.letters,
         .diag = .{ .failure = options.failure, .format = if (options.collect_side_tables) .zfi else .fai },
     };
     defer state.name.deinit(allocator);
@@ -152,6 +154,7 @@ const IndexBuffers = struct {
     read: [INDEX_READ_BUFFER_BYTES]u8,
     path: [INDEX_PATH_BUFFER_BYTES]u8,
     output: OutputBuffers,
+    letters: fasta.LetterCounter,
 };
 const OutputBuffers = [3][INDEX_OUTPUT_BUFFER_BYTES]u8;
 const FAI_SPOOL_NAME_BUFFER_BYTES = 64;
@@ -542,7 +545,9 @@ fn indexZfi(
     deferred.deferred = true;
     var writer = ZfiWriter.init(allocator, io, environ, zfi_path, &buffers.output, deferred);
     defer writer.deinit();
-    const count = scanFastaReader(allocator, &reader.interface, &buffers.read, .{ .require_initial_header = true, .collect_side_tables = true, .failure = diag.failure }, &writer, ZfiWriter.emit) catch |err| {
+    buffers.letters = .{ .allocator = allocator, .n_runs = .empty };
+    defer buffers.letters.deinit();
+    const count = scanFastaReader(allocator, &reader.interface, &buffers.read, .{ .require_initial_header = true, .collect_side_tables = true, .letters = &buffers.letters, .failure = diag.failure }, &writer, ZfiWriter.emit) catch |err| {
         retainScanCause(diag.failure, reader, null);
         return err;
     };
@@ -550,7 +555,7 @@ fn indexZfi(
     const mtime = try sourceTimestamp(stat, diag);
     try diag.failure.finishDeferred();
     writer.reportDirectly();
-    try writer.finish(count, stat.size, mtime);
+    try writer.finish(count, stat.size, mtime, &buffers.letters);
     return publishZfi(&writer.staged.?, io, path, stat, count, diag);
 }
 
@@ -700,7 +705,7 @@ const ZfiWriter = struct {
         return self.diag.fail(.{ .@"io.write_failed" = {} }, .write, .zfi, err);
     }
 
-    fn finish(self: *ZfiWriter, count: u32, size: u64, mtime: u64) !void {
+    fn finish(self: *ZfiWriter, count: u32, size: u64, mtime: u64, counter: *fasta.LetterCounter) !void {
         if (self.write_failed) {
             try self.diag.failure.finishDeferred();
             return self.diag.consistency(.codec_state);
@@ -718,10 +723,21 @@ const ZfiWriter = struct {
             output.interface.writeAll(block) catch |err| return self.writeFailed(output.err orelse err);
             offset += block.len;
         }
-        index_format.NameTable.write(table, &output.interface) catch |err| return self.writeFailed(output.err orelse err);
+        var letters = index_format.EncodedLetters{};
+        letters.encode(counter.finish());
+        const n_runs = if (counter.n_runs) |runs| runs.items else null;
+        const name_table_bytes = index_format.NameTable.storedBytes(count);
+        writeLastSections(&output.interface, table, name_table_bytes, &letters, n_runs) catch |err| return self.writeFailed(output.err orelse err);
         if (diagnostics.flushOutput(&output, &self.diag.failure.outputs.file)) |cause| return self.diag.fail(.{ .@"io.flush_failed" = {} }, .flush, .zfi, cause);
-        const front = index_format.encodeZfiFront(count, size, mtime, .{ self.record_bytes, self.side_tables.len, index_format.NameTable.storedBytes(count) });
+        const front = index_format.encodeZfiFront(count, size, mtime, .{ self.record_bytes, self.side_tables.len, name_table_bytes, letters.bytes().len, if (n_runs) |runs| index_format.nRunsBytes(runs.len) else null });
         file.writePositionalAll(self.io, &front, 0) catch |err| return self.writeFailed(err);
+    }
+
+    fn writeLastSections(writer: *std.Io.Writer, name_table: []const u32, name_table_bytes: u64, letters: *const index_format.EncodedLetters, n_runs: ?[]const fasta.NRun) std.Io.Writer.Error!void {
+        try index_format.NameTable.write(name_table, writer);
+        try writer.splatByteAll(0, @intCast(index_format.sectionPadding(name_table_bytes)));
+        try writer.writeAll(letters.bytes());
+        if (n_runs) |runs| try index_format.writeNRuns(runs, writer);
     }
 
     fn nameTable(self: *ZfiWriter, count: u32) ![]const u32 {
@@ -1003,7 +1019,8 @@ test "[failure] - [zfi writer]: parse errors precede record write failures" {
     try std.testing.expectError(error.InvalidIndex, scanFastaReader(allocator, &reader, &buffer, .{ .failure = &failure }, &writer, ZfiWriter.emit));
     try std.testing.expect(writer.write_failed);
     try std.testing.expectEqual(diagnostics.Code.@"index.identifier_too_long", failure.primary().?.code());
-    try std.testing.expectError(error.InvalidIndex, writer.finish(FLUSHED_RECORDS, data.items.len, 0));
+    var letters = fasta.LetterCounter{ .allocator = allocator };
+    try std.testing.expectError(error.InvalidIndex, writer.finish(FLUSHED_RECORDS, data.items.len, 0, &letters));
     try std.testing.expectEqual(diagnostics.Code.@"index.identifier_too_long", failure.primary().?.code());
 }
 

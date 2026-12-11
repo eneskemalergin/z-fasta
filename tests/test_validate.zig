@@ -1529,7 +1529,7 @@ test "[cli] - [validate index]: reports each difference from the index" {
             .findings =
             \\INVALID {s}: 2 errors in 2 codes, 0 warnings in 0 codes; 1 of 3 records with errors, 0 with warnings
             \\error [fasta.duplicate_identifier] 1 record; first at line 5 column 2, record 3 "a": Identifier duplicates an earlier record. First defined at line 3 column 2.
-            \\error [pair.section_mismatch] at zfi offset 136: Index section differs from the FASTA. section=name_table
+            \\error [pair.section_mismatch] at zfi offset 168: Index section differs from the FASTA. section=name_table
             \\
             ,
             .summary = "examined 18 bytes, 6 lines, 3 records, 6 symbols; nucleotide alphabet chosen from 6 symbols; zfi index: 3 of 3 entries matched",
@@ -1540,10 +1540,30 @@ test "[cli] - [validate index]: reports each difference from the index" {
             .findings =
             \\INVALID {s}: 2 errors in 2 codes, 0 warnings in 0 codes; 1 of 1 record with errors, 0 with warnings
             \\error [pair.header_mismatch] 1 record; first at line 1 column 1, record 1 "ab": FASTA does not have the indexed record's header at its place.
-            \\error [pair.section_mismatch] at zfi offset 104: Index section differs from the FASTA. section=name_table
+            \\error [pair.section_mismatch] at zfi offset 136: Index section differs from the FASTA. section=name_table
             \\
             ,
             .summary = "examined 9 bytes, 2 lines, 1 record, 4 symbols; nucleotide alphabet chosen from 4 symbols; zfi index: 1 of 1 entry matched",
+        },
+        .{
+            .indexed = ">a\nACGT\n",
+            .fasta = ">a\nACGG\n",
+            .findings =
+            \\INVALID {s}: 1 error in 1 code, 0 warnings in 0 codes; 0 of 1 record with errors, 0 with warnings
+            \\error [pair.section_mismatch] at zfi offset 152: Index section differs from the FASTA. section=letters
+            \\
+            ,
+            .summary = "examined 8 bytes, 2 lines, 1 record, 4 symbols; nucleotide alphabet chosen from 4 symbols; zfi index: 1 of 1 entry matched",
+        },
+        .{
+            .indexed = ">a\nANCT\n",
+            .fasta = ">a\nACNT\n",
+            .findings =
+            \\INVALID {s}: 1 error in 1 code, 0 warnings in 0 codes; 0 of 1 record with errors, 0 with warnings
+            \\error [pair.section_mismatch] at zfi offset 200: Index section differs from the FASTA. section=n_runs
+            \\
+            ,
+            .summary = "examined 8 bytes, 2 lines, 1 record, 4 symbols; nucleotide alphabet chosen from 4 symbols; zfi index: 1 of 1 entry matched",
         },
         .{
             .indexed = ">a\nAC\n>b\nGT\n>c\nT\n",
@@ -1622,8 +1642,9 @@ test "[cli] - [validate index]: reports each difference from the index" {
             .indexed = ">a\nAC\nACGT\nA\n",
             .fasta = ">a\nAC\nACG\nAA\n",
             .findings =
-            \\INVALID {s}: 1 error in 1 code, 1 warning in 1 code; 1 of 1 record with errors, 1 with warnings
+            \\INVALID {s}: 2 errors in 2 codes, 1 warning in 1 code; 1 of 1 record with errors, 1 with warnings
             \\warning [format.inconsistent_wrapping] 1 record; first at line 3 column 1, record 1 "a": Sequence line width differs from the record's wrap width. expected_width=2 actual_width=3
+            \\error [pair.section_mismatch] at zfi offset 240: Index section differs from the FASTA. section=letters
             \\error [pair.side_table_mismatch] 1 record; first at line 1 column 1, record 1 "a": Indexed side table differs from the FASTA's lines. indexed_entries=3 observed_entries=3 entry=2
             \\
             ,
@@ -1765,6 +1786,17 @@ test "[cli] - [validate index]: needs a file and a loadable index" {
         \\
     , .{damaged.fasta_path}), result.stdout);
     try support.expectDiagnostic(allocator, result.stderr, .@"index.checksum_mismatch");
+    damaged.section("RECS").?[16] ^= 1;
+    for ([_]*const [4]u8{ "NAME", "LETT", "NRUN" }) |tag| {
+        const section = damaged.section(tag).?;
+        section[section.len - 1] ^= 1;
+        try damaged.save();
+        section[section.len - 1] ^= 1;
+        const later = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ ZFASTA_BIN, "validate", "--index", "--error-format=json", damaged.fasta_path } });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, later.term);
+        try std.testing.expect(std.mem.startsWith(u8, later.stdout, "INTERRUPTED"));
+        try support.expectDiagnostic(allocator, later.stderr, .@"index.checksum_mismatch");
+    }
     try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "validate", "--index=zig-cache/test-artifacts/definitely-missing.zfi", stale }, .@"io.file_not_found");
 
     const hint = "\nhint: Correct the command arguments; use --help for accepted options.\n";

@@ -1,6 +1,6 @@
 # Indexing
 
-`index` reads a FASTA from start to finish and writes down where every record is, so `get` and `stats` never have to go looking. It runs once per file, and again whenever the file changes.
+`index` reads a FASTA from start to finish and writes down where every record is and how often each letter occurs, so `get` never has to go looking and `stats` never has to count. It runs once per file, and again whenever the file changes.
 
 <!-- file: example.fa -->
 ```text
@@ -120,9 +120,9 @@ $ echo $?
 | `pair.sequence_offset_mismatch`  | the byte of the first base                       |
 | `pair.line_geometry_mismatch`    | the line width, or whether the lines are even    |
 | `pair.side_table_mismatch`       | a row of the side table                          |
-| `pair.section_mismatch`          | the table of names, as a whole                   |
+| `pair.section_mismatch`          | the names, the letters, or the runs of `N`       |
 
-Each is an error, and each means `get` could fail or return the wrong bases. Rebuild the index. The last one is counted once for the file, the others once per record: the rows of a `.fai` are paired with the records by name, while a `.zfi` holds no names, so its entries are compared in file order and its table of names as a whole.
+Each is an error, and each means `get` could fail or return the wrong bases. Rebuild the index. The rows of a `.fai` are paired with the records by name. A `.zfi` holds no names, so its entries are compared in file order, and the parts that cover the whole file, as wholes: `section` says which one differs.
 
 Two differences are not reported, because they are not faults: a record without bases, which no index holds, and later records with a repeated name, which samtools leaves out.
 

@@ -28,7 +28,7 @@ flowchart LR
     class X idx
 ```
 
-<p align="center"><sub><b>Figure 1.</b> The four commands. <code>validate</code> needs only the FASTA. <code>get</code> and <code>stats</code> read the FASTA too, and need the index in the middle to find their way in it.</sub></p>
+<p align="center"><sub><b>Figure 1.</b> The four commands. <code>validate</code> needs only the FASTA. <code>get</code> and <code>stats</code> need the index in the middle: <code>get</code> to find its way in the FASTA, and <code>stats</code> for the lengths and letters that are already counted there.</sub></p>
 
 ```bash
 z-fasta validate genome.fa

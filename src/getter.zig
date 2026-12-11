@@ -507,7 +507,6 @@ const SampleCounts = struct {
 const TypedRecord = struct { record: usize, kind: fasta.SequenceType, sample: diagnostics.Sample };
 
 fn checkComplement(region: ResolvedRegion, typed: *?TypedRecord, buffered: ?struct { bytes: []const u8, start: u64 }, source: FastaSource, diag: *Diagnostics) diagnostics.Error!void {
-    if (!region.orientation.complement) return;
     const known = if (typed.*) |record| record.record == region.record_index else false;
     if (!known) {
         var sample = region;
@@ -995,6 +994,7 @@ fn RequestBatch(comptime Entry: type) type {
         claims: []NameClaim,
         regions: []ResolvedRegion,
         diag: *Diagnostics,
+        only_nucleotides: ?bool = null,
 
         const Self = @This();
 
@@ -1062,6 +1062,15 @@ fn RequestBatch(comptime Entry: type) type {
             return false;
         }
 
+        fn mustCheckComplement(self: *Self, region: ResolvedRegion) diagnostics.Error!bool {
+            if (!region.orientation.complement) return false;
+            if (self.only_nucleotides == null) {
+                var letters: fasta.Letters = undefined;
+                self.only_nucleotides = try self.idx.readLetters(&letters, self.diag.failure) and letters.onlyNucleotides();
+            }
+            return !self.only_nucleotides.?;
+        }
+
         fn emitAll(self: *Self, source: FastaSource, writer: anytype, total_base: u64, buffers: *GetBuffers) diagnostics.Error!u64 {
             const diag = self.diag;
             const regions = self.regions;
@@ -1108,7 +1117,7 @@ fn RequestBatch(comptime Entry: type) type {
                         if (!try self.prove(i, bytes, shared_start)) break;
                         const region = regions[i];
                         const next_total = try diag.add(.total_symbols, total_bases, region.num_bases);
-                        try checkComplement(region, &typed, .{ .bytes = bytes, .start = shared_start }, source, diag);
+                        if (try self.mustCheckComplement(region)) try checkComplement(region, &typed, .{ .bytes = bytes, .start = shared_start }, source, diag);
                         const span = try diskSpanForRegion(region, diag);
                         try emitRegionFromSpan(region, span, shared_start, bytes, buffers, writer, diag);
                         total_bases = next_total;
@@ -1118,7 +1127,7 @@ fn RequestBatch(comptime Entry: type) type {
 
                 if (!try self.prove(i, &.{}, 0)) continue;
                 const next_total = try diag.add(.total_symbols, total_bases, regions[i].num_bases);
-                try checkComplement(regions[i], &typed, null, source, diag);
+                if (try self.mustCheckComplement(regions[i])) try checkComplement(regions[i], &typed, null, source, diag);
                 try emitRegion(regions[i], source, buffers, writer, diag);
                 total_bases = next_total;
                 i += 1;

@@ -1,13 +1,13 @@
-//! What FASTA bytes mean: bases, identifiers, the nucleotide or protein alphabet, and the
-//! complement. A base is any byte above ASCII space; bytes at or below it count as whitespace,
-//! which `index`, `get`, and `stats` skip in sequence lines. An identifier ends at the first
-//! space, tab, CR, or LF. The complement keeps case, maps U to A one way, and passes every other
-//! byte through; `reverseInto` needs a `dst` that does not overlap `src`.
-//! `RecordReader` streams records by `index`'s rules (only blank lines before the first header,
-//! a record without bases skipped) into caller storage, which a record borrows until the next
-//! call. Identifier sets compare names of at most 65,535 bytes: `SourceDedupWith` keeps a
-//! fingerprint and an offset per name and re-reads the source on a match; `PackedNamesWith`
-//! copies names. `RecordScannerWith` is `index`'s scanner; a record borrows it until the next.
+//! What FASTA bytes mean: bases, identifiers, the nucleotide or protein alphabet, the complement. A
+//! base is any byte above ASCII space; sequence lines may hold others, which are skipped. An
+//! identifier ends at the first space, tab, CR, or LF. The complement keeps case, maps U to A one
+//! way, and passes other bytes through; `reverseInto` needs a `dst` that does not overlap `src`.
+//! `LetterCounter` folds case; it counts four nucleotides per pass while a file holds no other
+//! letters, then the symbols met so far, most frequent first, and lists runs of N only for
+//! nucleotides. `RecordReader` streams records by `index`'s rules into caller storage, which a
+//! record borrows until the next call. `SourceDedupWith` keeps a fingerprint and an offset per name
+//! and re-reads the source on a match; `PackedNamesWith` copies names. `RecordScannerWith` is
+//! `index`'s scanner; a record borrows it until the next.
 
 const std = @import("std");
 
@@ -122,7 +122,14 @@ fn isDenseLineGeometry(line_bases: u32, line_bytes: u32) bool {
     return sep_len == 1 or sep_len == 2;
 }
 
-pub const DenseRun = struct { lines: usize, block_lines: u16 };
+pub const DenseRun = struct {
+    lines: usize,
+    block_lines: u16,
+
+    fn growBlocks(self: *DenseRun) void {
+        if (self.block_lines < DENSE_BLOCK_LINES and self.lines >= 2 * @as(usize, self.block_lines)) self.block_lines *= 2;
+    }
+};
 
 pub fn countDenseLines(comptime Symbols: type, data: []const u8, start: usize, line_bases: u32, line_bytes: u32, block_lines: u16) DenseRun {
     return countDenseLinesWith(DENSE_VECTOR_LEN, Symbols, data, start, line_bases, line_bytes, block_lines);
@@ -211,6 +218,366 @@ pub fn reverseInto(dst: []u8, src: []const u8, do_complement: bool) void {
         const byte = src[src.len - 1 - i];
         dst[i] = if (do_complement) IUPAC_COMPLEMENT_TABLE[byte] else byte;
     }
+}
+
+pub const NRun = extern struct { start: u64, record: u32, length: u32 };
+
+pub const Letters = struct {
+    counts: [256]u64 = @splat(0),
+    lowercase: u64 = 0,
+
+    pub fn total(self: *const Letters) u64 {
+        var sum: u64 = 0;
+        for (self.counts) |count| sum += count;
+        return sum;
+    }
+
+    pub fn onlyNucleotides(self: *const Letters) bool {
+        for (self.counts, 0..) |count, symbol| if (count != 0 and !isNucleotideOrGap(@intCast(symbol))) return false;
+        return true;
+    }
+};
+
+fn isNucleotideOrGap(symbol: u8) bool {
+    return isIupacNucleotide(symbol) or symbol == '-' or symbol == '*';
+}
+
+pub const LetterCounter = struct {
+    allocator: std.mem.Allocator,
+    letters: Letters = .{},
+    n_runs: ?std.ArrayList(NRun) = null,
+    record: u32 = 0,
+    expects_nucleotides: bool = true,
+    soft_masked: bool = false,
+    thymine: u8 = 'T',
+    known: [KNOWN_LIMIT]u8 = @splat(0),
+    known_count: usize = 0,
+    blocks: usize = 0,
+    staged_bases: u64 = 0,
+    staged_len: usize = 0,
+    staged: [BLOCK_BYTES]u8 = undefined,
+
+    pub const N_RUNS_LIMIT = 1 << 18;
+    const BLOCK_BYTES = 255 * SIMD_CHUNK_SIZE;
+    const STAGED_BELOW_BYTES = 1024;
+    const GROUP = 5;
+    const KNOWN_LIMIT = 6 * GROUP;
+
+    pub fn deinit(self: *LetterCounter) void {
+        if (self.n_runs) |*runs| runs.deinit(self.allocator);
+        self.n_runs = null;
+    }
+
+    pub fn add(self: *LetterCounter, bytes: []const u8, bases: u64, start: u64) error{OutOfMemory}!void {
+        if (bytes.len >= STAGED_BELOW_BYTES) return std.debug.assert(try self.addBlock(bytes, bases, start));
+        if (bytes.len > self.staged.len - self.staged_len) self.countStaged();
+        @memcpy(self.staged[self.staged_len..][0..bytes.len], bytes);
+        self.staged_len += bytes.len;
+        self.staged_bases += bases;
+        if (self.n_runs != null and anyVectorized(SIMD_CHUNK_SIZE, bytes, isN)) try self.addRuns(bytes, start);
+    }
+
+    pub fn addIfDense(self: *LetterCounter, bytes: []const u8, bases: u64, start: u64) error{OutOfMemory}!bool {
+        if (bytes.len >= STAGED_BELOW_BYTES) return self.addBlock(bytes, bases, start);
+        if (countBases(bytes) != bases) return false;
+        try self.add(bytes, bases, start);
+        return true;
+    }
+
+    pub fn addDenseLines(self: *LetterCounter, data: []const u8, line_bases: u32, line_bytes: u32, first_block_lines: u16, start: u64) error{OutOfMemory}!DenseRun {
+        var run = DenseRun{ .lines = 0, .block_lines = first_block_lines };
+        if (!isDenseLineGeometry(line_bases, line_bytes)) return run;
+        while (true) {
+            const rest = data[run.lines * line_bytes ..];
+            const wanted: usize = @min(rest.len / line_bytes, run.block_lines);
+            const first_base = start + run.lines * line_bases;
+            if (wanted * line_bytes >= STAGED_BELOW_BYTES and try self.addNucleotideLines(rest[0 .. wanted * line_bytes], line_bases, line_bytes, first_base)) {
+                run.lines += wanted;
+                run.growBlocks();
+                continue;
+            }
+            const separated = separatedLines(rest[0 .. wanted * line_bytes], line_bases, line_bytes);
+            if (separated == 0) return run;
+            const block = rest[0 .. separated * line_bytes];
+            if (!try self.addIfDense(block, separated * line_bases, first_base)) {
+                const dense = denseLinesBeforeOutside(DENSE_VECTOR_LEN, Bases, block, separated, line_bases, line_bytes);
+                try self.add(block[0 .. dense * line_bytes], dense * line_bases, first_base);
+                return .{ .lines = run.lines + dense, .block_lines = 1 };
+            }
+            run.lines += separated;
+            if (separated != wanted) return run;
+            run.growBlocks();
+        }
+    }
+
+    pub fn finish(self: *LetterCounter) *const Letters {
+        self.countStaged();
+        const counts = &self.letters.counts;
+        for ('a'..'z' + 1) |lower| {
+            counts[std.ascii.toUpper(@intCast(lower))] += counts[lower];
+            self.letters.lowercase += counts[lower];
+            counts[lower] = 0;
+        }
+        return &self.letters;
+    }
+
+    fn addNucleotideLines(self: *LetterCounter, block: []const u8, line_bases: usize, line_bytes: usize, start: u64) error{OutOfMemory}!bool {
+        if (!self.expects_nucleotides) return false;
+        const n_before = self.countOfN();
+        const bases = block.len / line_bytes * line_bases;
+        if (!self.countNucleotides(block, bases, .of(block, line_bases, line_bytes))) return false;
+        try self.addNewRuns(n_before, block, bases, start);
+        return true;
+    }
+
+    fn addBlock(self: *LetterCounter, bytes: []const u8, bases: u64, start: u64) error{OutOfMemory}!bool {
+        const n_before = self.countOfN();
+        if (!self.expects_nucleotides or !self.countNucleotides(bytes, bases, .none)) {
+            if (countBases(bytes) != bases) return false;
+            self.countBySymbol(bytes);
+        }
+        try self.addNewRuns(n_before, bytes, bases, start);
+        return true;
+    }
+
+    fn countStaged(self: *LetterCounter) void {
+        const bytes = self.staged[0..self.staged_len];
+        if (!self.expects_nucleotides or !self.countNucleotides(bytes, self.staged_bases, .none)) self.countBySymbol(bytes);
+        self.staged_len = 0;
+        self.staged_bases = 0;
+    }
+
+    fn countOfN(self: *const LetterCounter) u64 {
+        return self.letters.counts['N'] + self.letters.counts['n'];
+    }
+
+    fn countNucleotides(self: *LetterCounter, bytes: []const u8, bases: u64, line_ends: LineEnds) bool {
+        const four = [4]u8{ 'A', 'C', 'G', self.thymine };
+        if (!self.soft_masked) {
+            var ends = line_ends;
+            const found = countEach(4, bytes, SameByte(4).of(four), &ends);
+            if (!ends.match()) return false;
+            const rest = bases - sumOf(&found);
+            if (rest == 0 or countVectorized(SIMD_CHUNK_SIZE, bytes, isUpperN) == rest) {
+                self.take(four, &found, rest, 0);
+                return true;
+            }
+        }
+        var ends = line_ends;
+        const found = countEach(5, bytes, FoldedNucleotides.of(four), &ends);
+        if (!ends.match()) return false;
+        const rest = bases - sumOf(found[0..4]);
+        const n = if (rest == 0) 0 else countVectorized(SIMD_CHUNK_SIZE, bytes, isN);
+        if (n == rest) {
+            self.soft_masked = found[4] != 0;
+            self.take(four, found[0..4], n, found[4]);
+            return true;
+        }
+        const other: u8 = if (self.thymine == 'T') 'U' else 'T';
+        const others = countEach(5, bytes, FoldedNucleotides.of(.{ 'A', 'C', 'G', other }), &ends)[3];
+        if (found[3] == 0 and n + others == rest) {
+            self.thymine = other;
+            return self.countNucleotides(bytes, bases, .none);
+        }
+        self.expects_nucleotides = (bases - rest + n) * 8 >= bases * 7;
+        return false;
+    }
+
+    fn take(self: *LetterCounter, four: [4]u8, found: *const [4]u64, n: u64, lowercase: u64) void {
+        for (four, found) |letter, count| self.letters.counts[letter] += count;
+        self.letters.counts['N'] += n;
+        self.letters.lowercase += lowercase;
+    }
+
+    fn countBySymbol(self: *LetterCounter, bytes: []const u8) void {
+        var blocks = std.mem.window(u8, bytes, BLOCK_BYTES, BLOCK_BYTES);
+        while (blocks.next()) |block| {
+            var left = countBases(block);
+            var first: usize = 0;
+            while (left != 0 and first < self.known_count) : (first += GROUP) {
+                const symbols = self.known[first..][0..GROUP];
+                var no_lines: LineEnds = .none;
+                const found = countEach(GROUP, block, SameByte(GROUP).of(symbols.*), &no_lines);
+                const count = @min(GROUP, self.known_count - first);
+                for (symbols[0..count], found[0..count]) |symbol, n| {
+                    self.letters.counts[symbol] += n;
+                    left -= n;
+                }
+            }
+            if (left != 0) self.meetSymbols(block);
+            self.blocks += 1;
+            if (left != 0 or std.math.isPowerOfTwo(self.blocks)) std.sort.insertion(u8, self.known[0..self.known_count], @as(*const [256]u64, &self.letters.counts), isMoreFrequent);
+        }
+    }
+
+    fn meetSymbols(self: *LetterCounter, block: []const u8) void {
+        @branchHint(.unlikely);
+        var found: [256]u64 = @splat(0);
+        for (block) |byte| found[byte] += 1;
+        const known = self.known_count;
+        for (found['!'..], '!'..) |n, code| {
+            const symbol: u8 = @intCast(code);
+            if (n == 0 or std.mem.findScalar(u8, self.known[0..known], symbol) != null) continue;
+            self.letters.counts[symbol] += n;
+            if (!isNucleotideOrGap(symbol)) self.deinit();
+            if (self.known_count == KNOWN_LIMIT) continue;
+            self.known[self.known_count] = symbol;
+            self.known_count += 1;
+        }
+    }
+
+    fn isMoreFrequent(counts: *const [256]u64, a: u8, b: u8) bool {
+        return counts[a] > counts[b];
+    }
+
+    fn addNewRuns(self: *LetterCounter, n_before: u64, bytes: []const u8, bases: u64, start: u64) error{OutOfMemory}!void {
+        const n = self.countOfN() - n_before;
+        if (n == 0 or self.n_runs == null) return;
+        if (n == bases) return self.addRun(start, n);
+        try self.addRuns(bytes, start);
+    }
+
+    fn addRuns(self: *LetterCounter, bytes: []const u8, start: u64) error{OutOfMemory}!void {
+        var base = start;
+        var blocks = std.mem.window(u8, bytes, SIMD_CHUNK_SIZE, SIMD_CHUNK_SIZE);
+        while (blocks.next()) |block| {
+            const bases = countBases(block);
+            const n = countVectorized(SIMD_CHUNK_SIZE, block, isN);
+            if (n == bases) try self.addRun(base, n) else if (n != 0) {
+                var at = base;
+                for (block) |byte| {
+                    if (!isBase(byte)) continue;
+                    if (byte | 0x20 == 'n') try self.addRun(at, 1);
+                    at += 1;
+                }
+            }
+            base += bases;
+        }
+    }
+
+    fn addRun(self: *LetterCounter, start: u64, length: u64) error{OutOfMemory}!void {
+        const runs = if (self.n_runs) |*runs| runs else return;
+        if (length == 0) return;
+        if (runs.items.len != 0) {
+            const last = &runs.items[runs.items.len - 1];
+            if (last.record == self.record and last.start + last.length == start and length <= std.math.maxInt(u32) - last.length) {
+                last.length += @intCast(length);
+                return;
+            }
+        }
+        if (runs.items.len == N_RUNS_LIMIT) return self.deinit();
+        try runs.append(self.allocator, .{ .start = start, .record = self.record, .length = @intCast(length) });
+    }
+};
+
+fn sumOf(counts: []const u64) u64 {
+    var sum: u64 = 0;
+    for (counts) |count| sum += count;
+    return sum;
+}
+
+const LineEnds = struct {
+    block: []const u8,
+    next: usize = 0,
+    line_bytes: usize = 0,
+    mask: u16 = 0,
+    odd: u16 = 0,
+
+    const none = LineEnds{ .block = "" };
+
+    fn of(block: []const u8, line_bases: usize, line_bytes: usize) LineEnds {
+        return .{ .block = block, .next = line_bytes - 2, .line_bytes = line_bytes, .mask = if (line_bytes - line_bases == 2) 0xFFFF else 0xFF00 };
+    }
+
+    fn step(self: *LineEnds) void {
+        if (self.next >= self.block.len) return;
+        self.odd |= (std.mem.readInt(u16, self.block[self.next..][0..2], .little) ^ std.mem.readInt(u16, "\r\n", .little)) & self.mask;
+        self.next += self.line_bytes;
+    }
+
+    fn match(self: *LineEnds) bool {
+        while (self.next < self.block.len) self.step();
+        return self.odd == 0;
+    }
+};
+
+fn isUpperN(comptime Vec: type, bytes: Vec) @Vector(@typeInfo(Vec).vector.len, bool) {
+    return bytes == @as(Vec, @splat('N'));
+}
+
+fn isN(comptime Vec: type, bytes: Vec) @Vector(@typeInfo(Vec).vector.len, bool) {
+    return (bytes | @as(Vec, @splat(0x20))) == @as(Vec, @splat('n'));
+}
+
+fn SameByte(comptime n: usize) type {
+    return struct {
+        wanted: [n]SimdVec,
+
+        fn of(symbols: [n]u8) @This() {
+            var wanted: [n]SimdVec = undefined;
+            for (&wanted, symbols) |*vector, symbol| vector.* = @splat(symbol);
+            return .{ .wanted = wanted };
+        }
+
+        fn match(self: *const @This(), bytes: SimdVec) [n]@Vector(SIMD_CHUNK_SIZE, bool) {
+            var hits: [n]@Vector(SIMD_CHUNK_SIZE, bool) = undefined;
+            inline for (0..n) |k| hits[k] = bytes == self.wanted[k];
+            return hits;
+        }
+    };
+}
+
+const FoldedNucleotides = struct {
+    lower: SameByte(4),
+
+    fn of(four: [4]u8) FoldedNucleotides {
+        var lower = four;
+        for (&lower) |*letter| letter.* |= 0x20;
+        return .{ .lower = .of(lower) };
+    }
+
+    fn match(self: *const FoldedNucleotides, bytes: SimdVec) [5]@Vector(SIMD_CHUNK_SIZE, bool) {
+        return self.lower.match(bytes | @as(SimdVec, @splat(0x20))) ++ .{bytes >= @as(SimdVec, @splat('a'))};
+    }
+};
+
+fn countEach(comptime n: usize, data: []const u8, matcher: anytype, line_ends: *LineEnds) [n]u64 {
+    const PAIR = 2 * SIMD_CHUNK_SIZE;
+    var totals: [n]u64 = @splat(0);
+    var ends = line_ends.*;
+    var pos: usize = 0;
+    while (true) {
+        var lanes: [n]SimdVec = @splat(@splat(0));
+        for (0..@min((data.len - pos) / PAIR, 126)) |_| {
+            inline for (0..2) |half| addHits(n, &lanes, matcher.match(data[pos + half * SIMD_CHUNK_SIZE ..][0..SIMD_CHUNK_SIZE].*));
+            pos += PAIR;
+            ends.step();
+        }
+        const rest = data.len - pos;
+        if (rest < PAIR) {
+            if (rest >= SIMD_CHUNK_SIZE) addHits(n, &lanes, matcher.match(data[pos..][0..SIMD_CHUNK_SIZE].*));
+            if (rest % SIMD_CHUNK_SIZE != 0) addHits(n, &lanes, matcher.match(lastBytes(data, rest % SIMD_CHUNK_SIZE)));
+        }
+        for (&totals, lanes) |*total, lane| total.* += @reduce(.Add, @as(@Vector(SIMD_CHUNK_SIZE, u16), lane));
+        if (rest < PAIR) break;
+    }
+    line_ends.* = ends;
+    return totals;
+}
+
+fn addHits(comptime n: usize, lanes: *[n]SimdVec, hits: [n]@Vector(SIMD_CHUNK_SIZE, bool)) void {
+    inline for (0..n) |k| lanes[k] += @select(u8, hits[k], @as(SimdVec, @splat(1)), @as(SimdVec, @splat(0)));
+}
+
+fn lastBytes(data: []const u8, count: usize) SimdVec {
+    if (data.len < SIMD_CHUNK_SIZE) {
+        var padded = [_]u8{0} ** SIMD_CHUNK_SIZE;
+        @memcpy(padded[0..count], data[data.len - count ..]);
+        return padded;
+    }
+    const last: SimdVec = data[data.len - SIMD_CHUNK_SIZE ..][0..SIMD_CHUNK_SIZE].*;
+    const wanted = std.simd.iota(u8, SIMD_CHUNK_SIZE) >= @as(SimdVec, @splat(@intCast(SIMD_CHUNK_SIZE - count)));
+    return @select(u8, wanted, last, @as(SimdVec, @splat(0)));
 }
 
 pub const RecordReader = struct {
@@ -468,6 +835,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
         diag: Diag,
         allocator: std.mem.Allocator,
         collect_side_tables: bool = false,
+        letters: ?*LetterCounter = null,
         skip_long_names: bool = false,
         name_too_long: bool = false,
         active: bool = false,
@@ -510,6 +878,20 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             if (uniform_lines == 0) return;
             const first = self.first_uniform_line orelse return self.recordDiagnostics().consistency(.missing_side_table);
             try self.appendLines(first, uniform_lines);
+        }
+
+        fn countLetters(self: *const Self, bytes: []const u8, bases: u64, start: u64) !void {
+            const letters = self.letters orelse return;
+            letters.add(bytes, bases, start) catch return self.recordDiagnostics().oom(.n_runs, null);
+        }
+
+        fn denseLines(self: *Self, data: []const u8, line_bases: u32, line_bytes: u32) !usize {
+            const run = if (self.letters) |letters|
+                letters.addDenseLines(data, line_bases, line_bytes, self.dense_block_lines, self.line_builder.metrics.seq_len) catch return self.recordDiagnostics().oom(.n_runs, null)
+            else
+                countDenseLines(Bases, data, 0, line_bases, line_bytes, self.dense_block_lines);
+            self.dense_block_lines = run.block_lines;
+            return run.lines;
         }
 
         fn startHeader(self: *Self, header_start_offset: u64) !void {
@@ -642,14 +1024,13 @@ pub fn RecordScannerWith(comptime Diag: type) type {
         fn extendLastRun(self: *Self, data: []const u8, offset: u64) !usize {
             const run = self.side_table.getLastOrNull() orelse return 0;
             if (offset != self.side_table_end or self.side_table_bases - run.base_start < 2 * @as(u64, run.line_bases)) return 0;
-            const dense = countDenseLines(Bases, data, 0, run.line_bases, run.line_bytes, self.dense_block_lines);
-            self.dense_block_lines = dense.block_lines;
-            if (dense.lines == 0) return 0;
-            try self.appendLines(.{ .bases = run.line_bases, .bytes = run.line_bytes, .offset = offset }, dense.lines);
-            self.line_builder.metrics.seq_len += dense.lines * @as(u64, run.line_bases);
-            self.line_builder.metrics.line_count += dense.lines;
+            const lines = try self.denseLines(data, run.line_bases, run.line_bytes);
+            if (lines == 0) return 0;
+            try self.appendLines(.{ .bases = run.line_bases, .bytes = run.line_bytes, .offset = offset }, lines);
+            self.line_builder.metrics.seq_len += lines * @as(u64, run.line_bases);
+            self.line_builder.metrics.line_count += lines;
             self.line_builder.blank_after_bases = false;
-            return dense.lines * @as(usize, run.line_bytes);
+            return lines * @as(usize, run.line_bytes);
         }
 
         fn ingestSequenceLine(
@@ -668,6 +1049,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             const actual_bytes: u32 = @intCast((if (has_lf) line_end + 1 else line_end) - line_start);
             const content_len: u32 = @intCast(content_end - line_start);
             const bases = countBasesInLineSlice(data, line_start, content_end);
+            try self.countLetters(data[line_start..content_end], bases, self.line_builder.metrics.seq_len);
             if (bases > 0) self.noteSeqOffset(line_file_offset);
 
             try self.recordSequenceLine(bases, actual_bytes, has_lf, content_len, line_file_offset);
@@ -689,7 +1071,13 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                 self.in_pending_line = true;
                 self.pending_line_file_offset = fragment_file_offset;
             }
-            const fragment_bases = countBasesInLineSlice(fragment, 0, fragment.len);
+            const start = self.line_builder.metrics.seq_len + self.pending_line_bases;
+            const only_bases = if (self.letters) |letters|
+                letters.addIfDense(fragment, fragment.len, start) catch return self.recordDiagnostics().oom(.n_runs, null)
+            else
+                false;
+            const fragment_bases: u32 = if (only_bases) @intCast(fragment.len) else countBasesInLineSlice(fragment, 0, fragment.len);
+            if (!only_bases) try self.countLetters(fragment, fragment_bases, start);
             var diag = self.recordDiagnostics();
             diag.at.location.offset = self.pending_line_file_offset;
             const next_bases = std.math.add(u32, self.pending_line_bases, fragment_bases) catch
@@ -751,6 +1139,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             }
             self.deferred_short_tail = null;
             if (self.name_too_long) return;
+            defer self.finishRecord();
             try emit(ctx, .{
                 .name = self.name.items,
                 .header_offset = self.header_start_offset,
@@ -766,6 +1155,10 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             });
         }
 
+        fn finishRecord(self: *Self) void {
+            if (self.letters) |letters| letters.record +%= 1;
+        }
+
         fn takeWholeRecord(
             self: *Self,
             data: []const u8,
@@ -778,6 +1171,12 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             const record = wholeRecord(data, header) orelse return null;
             const name = data[header + 1 .. record.name_end];
             if (max_name_len) |limit| if (name.len > limit) return null;
+            const dense = if (self.letters) |letters|
+                letters.addIfDense(record.sequence, record.bases, 0) catch return self.recordDiagnostics().oom(.n_runs, null)
+            else
+                countBases(record.sequence) == record.bases;
+            if (!dense) return null;
+            defer self.finishRecord();
             self.source_record += 1;
             self.header_start_offset = file_offset + header;
             self.source_reference.location.offset = self.header_start_offset;
@@ -880,9 +1279,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                 if (state.at_line_start and state.strideEligible()) {
                     const line_bases = state.line_builder.metrics.line_bases;
                     const line_bytes = state.line_builder.metrics.line_bytes;
-                    const run = countDenseLines(Bases, data, i, line_bases, line_bytes, state.dense_block_lines);
-                    state.dense_block_lines = run.block_lines;
-                    const run_lines = run.lines;
+                    const run_lines = try state.denseLines(data[i..], line_bases, line_bytes);
                     if (run_lines > 0) {
                         state.ingestStrideRun(run_lines);
                         i += run_lines * @as(usize, line_bytes);
@@ -933,7 +1330,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
 
 const WHOLE_RECORD_BYTES = 16 * 1024;
 
-const WholeRecord = struct { name_end: usize, sequence_start: usize, next_header: usize, bases: u64, line_bases: u32 };
+const WholeRecord = struct { name_end: usize, sequence_start: usize, sequence: []const u8, next_header: usize, bases: u64, line_bases: u32 };
 
 fn wholeRecord(data: []const u8, header: usize) ?WholeRecord {
     const window = data[0..@min(data.len, header + WHOLE_RECORD_BYTES)];
@@ -958,8 +1355,7 @@ fn wholeRecord(data: []const u8, header: usize) ?WholeRecord {
     while (next_header < window.len and window[next_header] == '\n') next_header += 1;
     if (next_header >= window.len or window[next_header] != '>') return null;
     const sequence = window[sequence_start..sequence_end];
-    if (countWhitespace(SIMD_CHUNK_SIZE, sequence) != lines) return null;
-    return .{ .name_end = name_end, .sequence_start = sequence_start, .next_header = next_header, .bases = sequence.len - lines, .line_bases = @intCast(line_bases) };
+    return .{ .name_end = name_end, .sequence_start = sequence_start, .sequence = sequence, .next_header = next_header, .bases = sequence.len - lines, .line_bases = @intCast(line_bases) };
 }
 
 const LineMetrics = struct {
@@ -1570,11 +1966,7 @@ fn countDenseLinesWith(comptime vector_len: usize, comptime Symbols: type, data:
     while (data.len - cursor >= line_bytes) {
         const block_lines: usize = @min((data.len - cursor) / line_bytes, run.block_lines);
         const block = data[cursor..][0 .. block_lines * line_bytes];
-        const separated_lines = switch (line_bytes - line_bases) {
-            1 => separatedLines("\n", block, line_bases, line_bytes),
-            2 => separatedLines("\r\n", block, line_bases, line_bytes),
-            else => unreachable,
-        };
+        const separated_lines = separatedLines(block, line_bases, line_bytes);
         if (separated_lines == 0) return run;
         if (Symbols.countOutside(vector_len, block[0 .. separated_lines * line_bytes]) != separated_lines * (line_bytes - line_bases)) {
             run.lines += denseLinesBeforeOutside(vector_len, Symbols, block, separated_lines, line_bases, line_bytes);
@@ -1584,7 +1976,7 @@ fn countDenseLinesWith(comptime vector_len: usize, comptime Symbols: type, data:
         run.lines += separated_lines;
         if (separated_lines != block_lines) return run;
         cursor += block_lines * line_bytes;
-        if (run.block_lines < DENSE_BLOCK_LINES and run.lines >= 2 * @as(usize, run.block_lines)) run.block_lines *= 2;
+        run.growBlocks();
     }
     return run;
 }
@@ -1596,7 +1988,11 @@ fn denseLinesBeforeOutside(comptime vector_len: usize, comptime Symbols: type, b
     return 0;
 }
 
-fn separatedLines(comptime separator: []const u8, block: []const u8, line_bases: usize, line_bytes: usize) usize {
+fn separatedLines(block: []const u8, line_bases: usize, line_bytes: usize) usize {
+    return if (line_bytes - line_bases == 2) linesEndingWith("\r\n", block, line_bases, line_bytes) else linesEndingWith("\n", block, line_bases, line_bytes);
+}
+
+fn linesEndingWith(comptime separator: []const u8, block: []const u8, line_bases: usize, line_bytes: usize) usize {
     var line_start: usize = 0;
     while (line_start != block.len) : (line_start += line_bytes) {
         if (block[line_start] == '>') break;

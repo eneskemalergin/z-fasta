@@ -213,6 +213,7 @@ pub const AllocationRole = enum {
     name_map,
     dedup_table,
     side_tables,
+    n_runs,
     retained_names,
     name_cache,
     reader_buffer,
@@ -318,7 +319,7 @@ pub const FaiField = enum { name, length, offset, line_bases, line_bytes };
 pub const BedField = enum { chrom, start, end };
 pub const BedCoordinate = enum { start, end };
 pub const CoordinateSystem = enum { one_based_inclusive, zero_based_half_open };
-pub const Section = enum { header, records, side_tables, name_table, unknown };
+pub const Section = enum { header, records, side_tables, name_table, letters, n_runs, unknown };
 pub const GeometryConstraint = enum { bases_zero, bytes_zero, bytes_below_bases };
 pub const Geometry = struct { line_bases: u64, line_bytes: u64 };
 pub const NonuniformReason = enum {

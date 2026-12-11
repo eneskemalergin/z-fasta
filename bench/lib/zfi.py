@@ -5,14 +5,16 @@
 Decodes the records and side tables of a version 3 .zfi, reads each name in the
 FASTA where the index puts the record's header, and compares them with the .fai
 truth beside FASTA, or with a scan of FASTA when no .fai can describe it. The
-name table must lead to each record once. Prints accept, or "wrong: " and the
-first difference.
+name table must lead to each record once, the letters must add up to the bases,
+and each run of N must be one in the FASTA, with none left out. Prints accept,
+or "wrong: " and the first difference.
 """
 
 import mmap
 import re
 import struct
 import sys
+from collections import deque
 from itertools import zip_longest
 from pathlib import Path
 
@@ -69,6 +71,23 @@ def named(table, count):
     return sorted(filter(None, ordinals)) == list(range(1, count + 1))
 
 
+def cut(text, record, start, end):
+    """The bases of a record from start up to end, from the FASTA."""
+    if len(record) == 5:
+        bases, width = record[3:]
+        first, last = (record[2] + at // bases * width + at % bases for at in (start, end - 1))
+        return text[first : last + 1].translate(None, b"\r\n")
+    covered = [line for line in record[3] if line[0] < end and line[0] + line[3] > start]
+    return b"".join(text[line[1] : line[1] + line[2]] for line in covered).translate(None, b" \t\r\n")[start - covered[0][0] :][: end - start]
+
+
+def is_run(text, record, start, size):
+    """Whether a record has size N at start, and another base or its end on both sides."""
+    before, after = min(start, 1), min(record[1] - start - size, 1)
+    found = cut(text, record, start - before, start + size + after).upper()
+    return found[before : before + size] == b"N" * size and b"N" not in found[:before] + found[before + size :]
+
+
 def described(index):
     for line in index.read_bytes().splitlines():
         name, length, offset, bases, width = line.rsplit(b"\t", 4)
@@ -113,11 +132,25 @@ def main(index, fasta):
     if source != Path(fasta).stat().st_size:
         return "wrong: another file's size"
     parts, truth = sections(data), Path(f"{fasta}.fai")
+    letters = {word >> 56: low(word, 56) for word, in struct.iter_unpack("<Q", parts[b"LETT"][16:])}
+    runs, bases, ns = deque(struct.iter_unpack("<QII", parts.get(b"NRUN", bytes(8))[8:])), 0, 0
     with open(fasta, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as text:
-        for at, (got, want) in enumerate(zip_longest(records(parts, text), described(truth) if truth.exists() else scanned(fasta)), 1):
+        for at, (got, want) in enumerate(zip_longest(records(parts, text), described(truth) if truth.exists() else scanned(fasta))):
             if not same(got, want):
-                return f"wrong: record {at}"
-    return "accept" if len(parts[b"RECS"]) == 16 * count and named(parts[b"NAME"], count) else "wrong: the name table"
+                return f"wrong: record {at + 1}"
+            bases += got[1]
+            while runs and runs[0][1] == at:
+                start, _, size = runs.popleft()
+                if not is_run(text, got, start, size):
+                    return f"wrong: a run of N in record {at + 1}"
+                ns += size
+    if len(parts[b"RECS"]) != 16 * count or not named(parts[b"NAME"], count):
+        return "wrong: the name table"
+    if sum(letters.values()) != bases:
+        return "wrong: the letters"
+    if b"NRUN" in parts and (runs or ns != letters.get(ord("N"), 0)):
+        return "wrong: the runs of N"
+    return "accept"
 
 
 if __name__ == "__main__":

@@ -235,6 +235,11 @@ pub const ZfiFile = struct {
         seal(table, runs, 16, @intCast(16 + 24 * runs), 0);
     }
 
+    pub fn sealSection(self: *ZfiFile, tag: *const [4]u8) void {
+        const bytes = self.section(tag).?;
+        seal(bytes, 0, 8, bytes.len, 0);
+    }
+
     pub fn sealNameBlock(self: *ZfiFile, block: usize) void {
         const table = self.section("NAME").?[block * 512 ..];
         seal(table, block, 8, @min(512, table.len), 0);

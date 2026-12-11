@@ -1,7 +1,9 @@
-//! Computes `z-fasta stats` from an index. Entries stream from the index through fixed buffers:
-//! each one's length is kept, and its sequence span is read once, in file order, through one
-//! fixed read window. Records listed out of file order are scanned after the stream, from the
-//! loaded index. Names and the path are escaped in the report, as diagnostics escape them.
+//! Computes `z-fasta stats` from an index. Record lengths stream from it and are kept, one number
+//! each. A `.zfi` also holds the letters of the whole file, so only the headers of the shortest and
+//! longest records are read from the FASTA. With a `.fai`, each record's span is read once, in file
+//! order, through one fixed window, and its letters are counted; records listed out of file order
+//! are scanned after the stream, from the loaded index. Names and the path are escaped in the
+//! report, as diagnostics escape them.
 
 const std = @import("std");
 
@@ -34,11 +36,6 @@ pub fn runStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8
 }
 
 const IndexRecord = index_format.IndexRecord;
-
-const LoadedIndex = index_format.LoadedIndex;
-const Records = index_format.Records;
-
-const LineRun = index_format.LineRun;
 
 const Diagnostics = struct {
     failure: *diagnostics.Failure,
@@ -91,18 +88,13 @@ const Diagnostics = struct {
     }
 };
 
-const CompositionStats = struct {
-    counts: [256]u64 = .{0} ** 256,
-    total_bases: u64 = 0,
-    seq_type: fasta.SequenceType = .nucleotide,
-    lowercase_count: u64 = 0,
-};
-
 const LengthSummary = struct {
     record_count: usize,
     total_symbols: u64,
     shortest_length: u64,
     longest_length: u64,
+    shortest_ordinal: usize,
+    longest_ordinal: usize,
     mean: u64,
     q1: u64,
     median: u64,
@@ -306,6 +298,8 @@ fn summarizeLengths(comptime T: type, lengths: []T, diag: *Diagnostics) diagnost
         .total_symbols = total,
         .shortest_length = shortest_length,
         .longest_length = longest_length,
+        .shortest_ordinal = shortest_index,
+        .longest_ordinal = longest_index,
         .mean = total / lengths.len,
         .q1 = q1,
         .median = medianSorted(T, lengths),
@@ -347,23 +341,17 @@ fn writeFixedSigned(writer: *std.Io.Writer, numerator: i128, denominator: u128, 
     try writeFixedUnsigned(writer, magnitude, denominator, decimals);
 }
 
-fn countLetter(comp: *const CompositionStats, upper: u8) u128 {
-    return @as(u128, comp.counts[upper]) + comp.counts[upper + ('a' - 'A')];
-}
-
-fn summarizeComposition(comp: *const CompositionStats, diag: *Diagnostics) diagnostics.Error!CompositionSummary {
-    if (comp.total_bases == 0 or comp.lowercase_count > comp.total_bases) return diag.consistency(.composition_accounting);
-    if (comp.seq_type == .nucleotide) {
-        const a = countLetter(comp, 'A');
-        const c = countLetter(comp, 'C');
-        const g = countLetter(comp, 'G');
-        const t = countLetter(comp, 'T');
-        const u = countLetter(comp, 'U');
-        const n = countLetter(comp, 'N');
+fn summarizeComposition(letters: *const fasta.Letters, total: u64, diag: *Diagnostics) diagnostics.Error!CompositionSummary {
+    if (total == 0 or letters.lowercase > total) return diag.consistency(.composition_accounting);
+    const counts = &letters.counts;
+    if (fasta.detectSequenceType(counts, total) == .nucleotide) {
+        const canonical = [_]u64{ counts['A'], counts['C'], counts['G'], counts['T'], counts['U'] };
         var ambiguous: u128 = 0;
-        for ("RYSWKMBDHV") |code| ambiguous += countLetter(comp, code);
-        const assigned = @as(u128, a) + c + g + t + u + n + ambiguous;
-        if (assigned > comp.total_bases) return diag.consistency(.composition_accounting);
+        for ("RYSWKMBDHV") |code| ambiguous += counts[code];
+        var assigned: u128 = ambiguous + counts['N'];
+        for (canonical) |count| assigned += count;
+        if (assigned > total) return diag.consistency(.composition_accounting);
+        const a, const c, const g, const t, const u = canonical;
         return .{ .nucleotide = .{
             .type_name = if (t > 0 and u > 0)
                 "nucleotide_mixed_tu"
@@ -373,28 +361,20 @@ fn summarizeComposition(comp: *const CompositionStats, diag: *Diagnostics) diagn
                 "nucleotide_u"
             else
                 "nucleotide",
-            .categories = .{ @intCast(a), @intCast(c), @intCast(g), @intCast(t), @intCast(u), @intCast(n), @intCast(ambiguous), @intCast(@as(u128, comp.total_bases) - assigned) },
-            .canonical = @intCast(a + c + g + t + u),
-            .gc_total = @intCast(g + c),
+            .categories = .{ a, c, g, t, u, counts['N'], @intCast(ambiguous), @intCast(total - assigned) },
+            .canonical = a + c + g + t + u,
+            .gc_total = g + c,
         } };
     }
 
     var categories: [PROTEIN_FIELDS.len]u64 = undefined;
-    var assigned: u128 = 0;
-    for (PROTEIN_FIELDS, 0..) |field, i| {
-        const count = countLetter(comp, field.code);
-        assigned += count;
-        if (assigned > comp.total_bases) return diag.consistency(.composition_accounting);
-        categories[i] = @intCast(count);
+    var assigned: u128 = counts['*'];
+    for (PROTEIN_FIELDS, &categories) |field, *category| {
+        category.* = counts[field.code];
+        assigned += category.*;
     }
-    const stop = comp.counts['*'];
-    assigned += stop;
-    if (assigned > comp.total_bases) return diag.consistency(.composition_accounting);
-    return .{ .protein = .{
-        .categories = categories,
-        .stop = stop,
-        .invalid = @intCast(@as(u128, comp.total_bases) - assigned),
-    } };
+    if (assigned > total) return diag.consistency(.composition_accounting);
+    return .{ .protein = .{ .categories = categories, .stop = counts['*'], .invalid = @intCast(total - assigned) } };
 }
 
 fn writeCountPercent(writer: *std.Io.Writer, key: []const u8, count: u64, total: u64) std.Io.Writer.Error!void {
@@ -403,10 +383,10 @@ fn writeCountPercent(writer: *std.Io.Writer, key: []const u8, count: u64, total:
     try writer.writeAll("%\n");
 }
 
-fn writeNucleotide(writer: *std.Io.Writer, summary: NucleotideSummary, comp: *const CompositionStats) std.Io.Writer.Error!void {
+fn writeNucleotide(writer: *std.Io.Writer, summary: NucleotideSummary, total: u64, lowercase: u64) std.Io.Writer.Error!void {
     try writer.print("  type: {s}\n  percent_denominator: total_symbols\n", .{summary.type_name});
     const keys = [_][]const u8{ "a", "c", "g", "t", "u", "n", "iupac_ambiguous", "invalid" };
-    for (keys, summary.categories) |key, count| try writeCountPercent(writer, key, count, comp.total_bases);
+    for (keys, summary.categories) |key, count| try writeCountPercent(writer, key, count, total);
     if (summary.canonical == 0) {
         try writer.writeAll("  gc: n/a\n");
     } else {
@@ -426,17 +406,17 @@ fn writeNucleotide(writer: *std.Io.Writer, summary: NucleotideSummary, comp: *co
         );
         try writer.writeByte('\n');
     }
-    try writeCountPercent(writer, "lowercase", comp.lowercase_count, comp.total_bases);
+    try writeCountPercent(writer, "lowercase", lowercase, total);
 }
 
-fn writeProtein(writer: *std.Io.Writer, summary: ProteinSummary, comp: *const CompositionStats) std.Io.Writer.Error!void {
+fn writeProtein(writer: *std.Io.Writer, summary: ProteinSummary, total: u64, lowercase: u64) std.Io.Writer.Error!void {
     try writer.writeAll("  type: protein\n  percent_denominator: total_symbols\n");
     for (PROTEIN_FIELDS, summary.categories) |field, count| {
-        try writeCountPercent(writer, field.key, count, comp.total_bases);
+        try writeCountPercent(writer, field.key, count, total);
     }
-    try writeCountPercent(writer, "stop", summary.stop, comp.total_bases);
-    try writeCountPercent(writer, "invalid", summary.invalid, comp.total_bases);
-    try writeCountPercent(writer, "lowercase", comp.lowercase_count, comp.total_bases);
+    try writeCountPercent(writer, "stop", summary.stop, total);
+    try writeCountPercent(writer, "invalid", summary.invalid, total);
+    try writeCountPercent(writer, "lowercase", lowercase, total);
 }
 
 fn renderReport(
@@ -447,7 +427,7 @@ fn renderReport(
     summary: LengthSummary,
     shortest_name: []const u8,
     longest_name: []const u8,
-    comp: *const CompositionStats,
+    lowercase: u64,
     composition: CompositionSummary,
 ) std.Io.Writer.Error!void {
     try writer.writeAll("File:\n  path: ");
@@ -476,14 +456,14 @@ fn renderReport(
     try writeFixedUnsigned(writer, summary.aun_numerator, summary.total_symbols, 2);
     try writer.writeAll("\n\nComposition:\n");
     switch (composition) {
-        .nucleotide => |nucleotide| try writeNucleotide(writer, nucleotide, comp),
-        .protein => |protein| try writeProtein(writer, protein, comp),
+        .nucleotide => |nucleotide| try writeNucleotide(writer, nucleotide, summary.total_symbols, lowercase),
+        .protein => |protein| try writeProtein(writer, protein, summary.total_symbols, lowercase),
     }
 }
 
 const ComputedStats = struct {
     summary: LengthSummary,
-    comp: CompositionStats,
+    lowercase: u64,
     composition: CompositionSummary,
     shortest_name: []u8,
     longest_name: []u8,
@@ -493,23 +473,6 @@ const ComputedStats = struct {
     fn deinit(self: *ComputedStats, allocator: std.mem.Allocator) void {
         allocator.free(self.shortest_name);
         allocator.free(self.longest_name);
-    }
-};
-
-const Extreme = struct {
-    length: u64 = 0,
-    ordinal: usize = 0,
-    name: std.ArrayList(u8) = .empty,
-
-    fn replace(self: *Extreme, allocator: std.mem.Allocator, entry: *const index_format.EntryStream.Entry, diag: *Diagnostics) diagnostics.Error!void {
-        self.length = entry.record.seq_len;
-        self.ordinal = @intCast(entry.ordinal - 1);
-        try self.copyName(allocator, entry.name, diag);
-    }
-
-    fn copyName(self: *Extreme, allocator: std.mem.Allocator, name: []const u8, diag: *Diagnostics) diagnostics.Error!void {
-        self.name.clearRetainingCapacity();
-        self.name.appendSlice(allocator, name) catch return diag.oom(.retained_names);
     }
 };
 
@@ -525,73 +488,111 @@ fn computeStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8
 
     var lengths: Lengths = .{};
     defer lengths.deinit(allocator);
-    if (stream.recordCount()) |count| lengths.narrow.ensureTotalCapacityPrecise(allocator, count) catch return diag.oom(.lengths);
-    var shortest: Extreme = .{};
-    errdefer shortest.name.deinit(allocator);
-    var longest: Extreme = .{};
-    errdefer longest.name.deinit(allocator);
-    var reader = BoundedFastaReader{ .io = io, .file = index.fasta_file, .file_size = index.fasta_size, .buffer = buffer, .diag = diag };
-    computed.comp = .{};
-    var in_file_order = true;
-    var previous_offset: u64 = 0;
-    while (try stream.next()) |entry| {
-        const rec = entry.record;
-        const first = lengths.len() == 0;
-        try lengths.append(allocator, rec.seq_len, diag);
-        if (first or rec.seq_len < shortest.length) try shortest.replace(allocator, entry, diag);
-        if (first or rec.seq_len > longest.length) try longest.replace(allocator, entry, diag);
-        if (!in_file_order or rec.seq_offset < previous_offset) {
-            in_file_order = false;
-            continue;
+    var shortest: std.ArrayList(u8) = .empty;
+    defer shortest.deinit(allocator);
+    var longest: std.ArrayList(u8) = .empty;
+    defer longest.deinit(allocator);
+    if (stream.recordCount()) |count| {
+        lengths.narrow.ensureTotalCapacityPrecise(allocator, count) catch return diag.oom(.lengths);
+        while (true) {
+            const block = try stream.nextLengths();
+            if (block.len == 0) break;
+            for (block) |length| try lengths.append(allocator, length, diag);
         }
-        previous_offset = rec.seq_offset;
-        diag.record = entry.ordinal;
-        try scanRecord(&reader, rec, &computed.comp);
     }
-    diag.record = null;
-    if (index.source == .zfi) {
-        for ([_]*Extreme{ &shortest, &longest }) |extreme| try extreme.copyName(allocator, try index.recordName(extreme.ordinal, diag.failure), diag);
-    }
-    if (in_file_order) {
-        computed.comp.seq_type = fasta.detectSequenceType(&computed.comp.counts, computed.comp.total_bases);
-    } else {
-        try scanOutOfOrder(allocator, io, fasta_path, buffer, &computed.comp, diag);
-    }
+    var letters: fasta.Letters = undefined;
+    if (!try index.readLetters(&letters, diag.failure)) try scanLetters(allocator, io, fasta_path, stream, &lengths, &shortest, &longest, &letters, buffer, diag);
     computed.summary = try lengths.summarize(diag);
-    try checkTotal(computed.summary.total_symbols, computed.comp.total_bases, diag);
-    computed.composition = try summarizeComposition(&computed.comp, diag);
-    computed.shortest_name = shortest.name.toOwnedSlice(allocator) catch return diag.oom(.retained_names);
-    computed.longest_name = longest.name.toOwnedSlice(allocator) catch {
+    if (index.source == .zfi) {
+        try keepName(allocator, &shortest, try index.recordName(computed.summary.shortest_ordinal, diag.failure), diag);
+        try keepName(allocator, &longest, try index.recordName(computed.summary.longest_ordinal, diag.failure), diag);
+    }
+    try checkTotal(computed.summary.total_symbols, letters.total(), diag);
+    computed.composition = try summarizeComposition(&letters, computed.summary.total_symbols, diag);
+    computed.lowercase = letters.lowercase;
+    computed.shortest_name = shortest.toOwnedSlice(allocator) catch return diag.oom(.retained_names);
+    computed.longest_name = longest.toOwnedSlice(allocator) catch {
         allocator.free(computed.shortest_name);
         return diag.oom(.retained_names);
     };
     diag.failure.work_complete = true;
 }
 
-fn scanOutOfOrder(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, buffer: []u8, comp: *CompositionStats, diag: *Diagnostics) diagnostics.Error!void {
+fn keepName(allocator: std.mem.Allocator, kept: *std.ArrayList(u8), name: []const u8, diag: *Diagnostics) diagnostics.Error!void {
+    kept.clearRetainingCapacity();
+    kept.appendSlice(allocator, name) catch return diag.oom(.retained_names);
+}
+
+fn scanLetters(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, stream: *index_format.EntryStream, lengths: *Lengths, shortest: *std.ArrayList(u8), longest: *std.ArrayList(u8), letters: *fasta.Letters, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
+    const counter = allocator.create(fasta.LetterCounter) catch return diag.oom(.reader_buffer);
+    defer allocator.destroy(counter);
+    counter.* = .{ .allocator = allocator };
+    var reader = BoundedFastaReader{ .io = io, .file = stream.index.fasta_file, .file_size = stream.index.fasta_size, .buffer = buffer, .diag = diag };
+    var in_file_order = true;
+    var previous_offset: u64 = 0;
+    var fewest: u64 = std.math.maxInt(u64);
+    var most: u64 = 0;
+    while (try stream.next()) |entry| {
+        const record = entry.record;
+        try lengths.append(allocator, record.seq_len, diag);
+        if (record.seq_len < fewest) {
+            fewest = record.seq_len;
+            try keepName(allocator, shortest, entry.name, diag);
+        }
+        if (record.seq_len > most) {
+            most = record.seq_len;
+            try keepName(allocator, longest, entry.name, diag);
+        }
+        if (!in_file_order or record.seq_offset < previous_offset) {
+            in_file_order = false;
+            continue;
+        }
+        previous_offset = record.seq_offset;
+        diag.record = entry.ordinal;
+        try scanRecord(&reader, record, counter);
+    }
+    diag.record = null;
+    if (!in_file_order) {
+        counter.* = .{ .allocator = allocator };
+        try scanOutOfOrder(allocator, io, fasta_path, buffer, counter, diag);
+    }
+    letters.* = counter.finish().*;
+}
+
+fn scanOutOfOrder(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, buffer: []u8, counter: *fasta.LetterCounter, diag: *Diagnostics) diagnostics.Error!void {
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const fai_path = std.fmt.bufPrint(&path_buffer, "{s}.fai", .{fasta_path}) catch return diag.consistency(.reader_buffer);
     var index = try index_format.loadIndex(allocator, io, fasta_path, .{ .fai = fai_path }, .stats_scan, diag.failure);
     defer index.deinit();
-    try scanComposition(allocator, &index, buffer, comp, diag);
+    const order = allocator.alloc(u128, index.records.len()) catch return diag.oom(.traversal_order);
+    defer allocator.free(order);
+    for (order, 0..) |*key, i| key.* = @as(u128, index.records.get(i).seq_offset) << 64 | i;
+    sortKeys(u128, order);
+    var reader = BoundedFastaReader{ .io = io, .file = index.fasta_file, .file_size = index.fasta_size, .buffer = buffer, .diag = diag };
+    for (order) |key| {
+        const ordinal: usize = @intCast(key & std.math.maxInt(u64));
+        diag.record = ordinal + 1;
+        try scanRecord(&reader, index.records.get(ordinal), counter);
+    }
+    diag.record = null;
 }
 
 fn writeComputedReport(writer: *std.Io.Writer, fasta_path: []const u8, computed: *const ComputedStats, diag: *Diagnostics) diagnostics.Error!void {
-    try writeReport(writer, fasta_path, if (computed.source == .zfi) ".zfi" else ".fai", computed.fasta_size, computed.summary, computed.shortest_name, computed.longest_name, &computed.comp, computed.composition, diag);
+    try writeReport(writer, fasta_path, if (computed.source == .zfi) ".zfi" else ".fai", computed.fasta_size, computed.summary, computed.shortest_name, computed.longest_name, computed.lowercase, computed.composition, diag);
 }
 
 fn checkTotal(indexed: u64, observed: u64, diag: *Diagnostics) diagnostics.Error!void {
     if (observed != indexed) return diag.fail(.{ .@"pair.total_length_mismatch" = .{
         .indexed_total = indexed,
         .observed_total = observed,
-    } }, .scan, .fasta, null, null);
+    } }, .scan, if (diag.index_source == .zfi) .zfi else .fasta, null, null);
 }
 
-fn writeReport(writer: *std.Io.Writer, fasta_path: []const u8, extension: []const u8, size: u64, summary: LengthSummary, shortest: []const u8, longest: []const u8, comp: *const CompositionStats, composition: CompositionSummary, diag: *Diagnostics) diagnostics.Error!void {
+fn writeReport(writer: *std.Io.Writer, fasta_path: []const u8, extension: []const u8, size: u64, summary: LengthSummary, shortest: []const u8, longest: []const u8, lowercase: u64, composition: CompositionSummary, diag: *Diagnostics) diagnostics.Error!void {
     const output = if (diag.output_source == .stdout) &diag.failure.outputs.stdout else &diag.failure.outputs.file;
     output.state = .streaming;
     output.may_be_partial = true;
-    renderReport(writer, fasta_path, extension, size, summary, shortest, longest, comp, composition) catch |err|
+    renderReport(writer, fasta_path, extension, size, summary, shortest, longest, lowercase, composition) catch |err|
         return diag.fail(.{ .@"io.write_failed" = {} }, .write, diag.output_source, null, err);
 }
 
@@ -634,17 +635,8 @@ const BoundedFastaReader = struct {
     }
 };
 
-fn scanRecord(reader: *BoundedFastaReader, rec: IndexRecord, comp: *CompositionStats) diagnostics.Error!void {
+fn scanRecord(reader: *BoundedFastaReader, rec: IndexRecord, counter: *fasta.LetterCounter) diagnostics.Error!void {
     if (rec.seq_len == 0) return;
-    if (rec.isUniformWidth()) return scanUniformRecord(reader, rec, comp);
-    for (rec.side_table, 1..) |run, i| {
-        const end = if (i < rec.side_table.len) rec.side_table[i].base_start else rec.seq_len;
-        const lines = (end - run.base_start) / run.line_bases;
-        try scanSpan(reader, run.byte_offset, run.byte_offset + lines * run.line_bytes, comp);
-    }
-}
-
-fn scanUniformRecord(reader: *BoundedFastaReader, rec: IndexRecord, comp: *CompositionStats) diagnostics.Error!void {
     if (rec.line_bases == 0 or rec.line_bytes < rec.line_bases) return reader.diag.consistency(.traversal_position);
 
     const last_base = rec.seq_len - 1;
@@ -656,127 +648,12 @@ fn scanUniformRecord(reader: *BoundedFastaReader, rec: IndexRecord, comp: *Compo
     const span_end = std.math.add(u64, rec.seq_offset, span_len) catch return reader.diag.consistency(.traversal_position);
     if (span_end > reader.file_size) return reader.diag.span(span_end, reader.file_size, null);
 
-    try scanSpan(reader, rec.seq_offset, span_end, comp);
-}
-
-fn scanSpan(reader: *BoundedFastaReader, start: u64, end: u64, comp: *CompositionStats) diagnostics.Error!void {
-    var offset = start;
-    while (offset < end) {
-        const data = try reader.read(offset, end - offset);
-        try countFiltered(data, comp, reader.diag);
+    var offset = rec.seq_offset;
+    while (offset < span_end) {
+        const data = try reader.read(offset, span_end - offset);
+        counter.add(data, fasta.countBases(data), 0) catch return reader.diag.oom(.n_runs);
         offset += data.len;
     }
-}
-
-fn scanComposition(allocator: std.mem.Allocator, idx: *const LoadedIndex, buffer: []u8, comp: *CompositionStats, diag: *Diagnostics) diagnostics.Error!void {
-    comp.* = .{};
-    var reader = BoundedFastaReader{
-        .io = idx.io,
-        .file = idx.fasta_file,
-        .file_size = idx.fasta_size,
-        .buffer = buffer,
-        .diag = diag,
-    };
-
-    if (recordsInSeqOffsetOrder(idx.records)) {
-        for (0..idx.records.len()) |i| {
-            const rec = idx.records.get(i);
-            diag.record = i + 1;
-            try scanRecord(&reader, rec, comp);
-        }
-    } else {
-        const order = allocator.alloc(u128, idx.records.len()) catch return diag.oom(.traversal_order);
-        defer allocator.free(order);
-        for (order, 0..) |*key, i| key.* = @as(u128, idx.records.get(i).seq_offset) << 64 | i;
-        sortKeys(u128, order);
-        for (order) |key| {
-            const rec_index: usize = @intCast(key & std.math.maxInt(u64));
-            const rec = idx.records.get(rec_index);
-            diag.record = rec_index + 1;
-            try scanRecord(&reader, rec, comp);
-        }
-    }
-
-    diag.record = null;
-    comp.seq_type = fasta.detectSequenceType(&comp.counts, comp.total_bases);
-}
-
-fn recordsInSeqOffsetOrder(records: Records) bool {
-    var prev: u64 = 0;
-    for (0..records.len()) |i| {
-        const offset = records.get(i).seq_offset;
-        if (offset < prev) return false;
-        prev = offset;
-    }
-    return true;
-}
-
-fn countFiltered(data: []const u8, comp: *CompositionStats, diag: *Diagnostics) diagnostics.Error!void {
-    if (data.len <= std.math.maxInt(u64) - comp.total_bases) {
-        countSymbols(data, comp);
-        return;
-    }
-    for (data) |byte| {
-        if (!fasta.isBase(byte)) continue;
-        if (comp.total_bases == std.math.maxInt(u64)) return diag.overflow(.total_symbols, comp.total_bases, 1, std.math.maxInt(u64), .fasta);
-        comp.counts[byte] += 1;
-        comp.total_bases += 1;
-        if (byte >= 'a' and byte <= 'z') comp.lowercase_count += 1;
-    }
-}
-
-fn countSymbols(data: []const u8, comp: *CompositionStats) void {
-    const Block = @Vector(32, u8);
-    const Lanes = @Vector(32, u8);
-    const letters = "ACGT";
-    var lanes: [letters.len + 2]Lanes = @splat(@splat(0));
-    var totals: [letters.len + 2]u64 = @splat(0);
-    var pending: usize = 0;
-    var pos: usize = 0;
-    while (data.len - pos >= 32) : (pos += 32) {
-        const block: Block = data[pos..][0..32].*;
-        const folded = block | @as(Block, @splat(0x20));
-        const space = block <= @as(Block, @splat(' '));
-        const lowercase = (block >= @as(Block, @splat('a'))) & (block <= @as(Block, @splat('z')));
-        const n = folded == @as(Block, @splat('n'));
-        var hits: [letters.len]@Vector(32, bool) = undefined;
-        var known = space | n;
-        inline for (letters, 0..) |letter, i| {
-            hits[i] = folded == @as(Block, @splat(letter | 0x20));
-            known = known | hits[i];
-        }
-        if (!@reduce(.And, known)) {
-            inline for (0..32) |j| comp.counts[block[j]] += 1;
-            comp.total_bases += 32 - @popCount(@as(u32, @bitCast(space)));
-            comp.lowercase_count += @popCount(@as(u32, @bitCast(lowercase)));
-            continue;
-        }
-        const one: Lanes = @splat(1);
-        const zero: Lanes = @splat(0);
-        inline for (hits, 0..) |hit, i| lanes[i] += @select(u8, hit, one, zero);
-        lanes[letters.len] += @select(u8, n, one, zero);
-        lanes[letters.len + 1] += @select(u8, lowercase, one, zero);
-        pending += 1;
-        if (pending == 255) {
-            for (&lanes, &totals) |*lane, *total| {
-                total.* += @reduce(.Add, @as(@Vector(32, u16), lane.*));
-                lane.* = zero;
-            }
-            pending = 0;
-        }
-    }
-    for (&lanes, &totals) |lane, *total| total.* += @reduce(.Add, @as(@Vector(32, u16), lane));
-    for (data[pos..]) |byte| {
-        if (byte <= ' ') continue;
-        comp.counts[byte] += 1;
-        comp.total_bases += 1;
-        if (byte >= 'a' and byte <= 'z') comp.lowercase_count += 1;
-    }
-    inline for (letters ++ "N", 0..) |letter, i| {
-        comp.counts[letter] += totals[i];
-        comp.total_bases += totals[i];
-    }
-    comp.lowercase_count += totals[letters.len + 1];
 }
 
 fn testIndexRecord(seq_offset: u64, seq_len: u64, line_bases: u32, line_bytes: u32) IndexRecord {
@@ -816,52 +693,6 @@ fn recordStatsAllocationFailure(err: diagnostics.Error, failure: *const diagnost
     try std.testing.expectEqual(.not_started, failure.outputs.file.state);
 }
 
-test "[unit] - [stats composition]: detects sorted and unsorted offsets" {
-    const sorted = [_]IndexRecord{
-        testIndexRecord(10, 1, 1, 2),
-        testIndexRecord(20, 1, 1, 2),
-        testIndexRecord(30, 1, 1, 2),
-    };
-    try std.testing.expect(recordsInSeqOffsetOrder(.{ .owned = &sorted }));
-
-    const unsorted = [_]IndexRecord{
-        testIndexRecord(30, 1, 1, 2),
-        testIndexRecord(10, 1, 1, 2),
-    };
-    try std.testing.expect(!recordsInSeqOffsetOrder(.{ .owned = &unsorted }));
-}
-
-test "[property] - [stats composition]: vector blocks match a byte-by-byte count at every length" {
-    var prng = std.Random.DefaultPrng.init(0x57a7);
-    const random = prng.random();
-    var data: [700]u8 = undefined;
-    for (0..3) |round| {
-        for (&data, 0..) |*byte, i| byte.* = if (round == 0) @truncate(i) else if (random.uintLessThan(u8, 40) == 0) "\n\r Rx*"[random.uintLessThan(usize, 6)] else "ACGTNacgtn"[random.uintLessThan(usize, 10)];
-        for (0..data.len + 1) |len| {
-            var expected: [256]u64 = .{0} ** 256;
-            var expected_total: u64 = 0;
-            var expected_lowercase: u64 = 0;
-            for (data[0..len]) |byte| {
-                if (byte <= ' ') continue;
-                expected[byte] += 1;
-                expected_total += 1;
-                if (byte >= 'a' and byte <= 'z') expected_lowercase += 1;
-            }
-            var comp: CompositionStats = .{};
-            countSymbols(data[0..len], &comp);
-            try std.testing.expectEqual(expected_total, comp.total_bases);
-            try std.testing.expectEqual(expected_lowercase, comp.lowercase_count);
-            for (' ' + 1..256) |byte| {
-                const folds = std.mem.indexOfScalar(u8, "ACGTN", std.ascii.toUpper(@intCast(byte))) != null;
-                if (folds and byte >= 'a') continue;
-                const both = if (folds) expected[byte] + expected[byte | 0x20] else expected[byte];
-                const actual = if (folds) comp.counts[byte] + comp.counts[byte | 0x20] else comp.counts[byte];
-                try std.testing.expectEqual(both, actual);
-            }
-        }
-    }
-}
-
 test "[integration] - [stats composition]: scans uniform line-ending variants" {
     var failure: diagnostics.Failure = undefined;
     failure.reset(.stats);
@@ -889,7 +720,7 @@ test "[integration] - [stats composition]: scans uniform line-ending variants" {
         defer file.close(std.testing.io);
         try std.Io.File.writeStreamingAll(file, std.testing.io, case.bytes);
         for (buffer_sizes) |buffer_size| {
-            var comp: CompositionStats = .{};
+            var letters = fasta.LetterCounter{ .allocator = std.testing.allocator };
             var storage: [33]u8 = undefined;
             var reader = BoundedFastaReader{
                 .io = std.testing.io,
@@ -899,12 +730,12 @@ test "[integration] - [stats composition]: scans uniform line-ending variants" {
                 .diag = &diag,
             };
 
-            try scanUniformRecord(&reader, case.record, &comp);
-            try std.testing.expectEqual(@as(u64, 10), comp.total_bases);
-            try std.testing.expectEqual(@as(u64, 4), comp.lowercase_count);
-            try std.testing.expectEqual(@as(u64, 1), comp.counts['A']);
-            try std.testing.expectEqual(@as(u64, 1), comp.counts['a']);
-            try std.testing.expectEqual(@as(u64, 2), comp.counts['N']);
+            try scanRecord(&reader, case.record, &letters);
+            const found = letters.finish();
+            try std.testing.expectEqual(@as(u64, 10), found.total());
+            try std.testing.expectEqual(@as(u64, 4), found.lowercase);
+            try std.testing.expectEqual(@as(u64, 2), found.counts['A']);
+            try std.testing.expectEqual(@as(u64, 2), found.counts['N']);
         }
     }
 }
@@ -922,7 +753,7 @@ test "[integration] - [stats composition]: excludes bytes outside indexed spans"
     try std.Io.File.writeStreamingAll(file, std.testing.io, bytes);
     for (buffer_sizes) |buffer_size| {
         var storage: [32]u8 = undefined;
-        var comp: CompositionStats = .{};
+        var letters = fasta.LetterCounter{ .allocator = std.testing.allocator };
         var reader = BoundedFastaReader{
             .io = std.testing.io,
             .file = file,
@@ -931,58 +762,16 @@ test "[integration] - [stats composition]: excludes bytes outside indexed spans"
             .diag = &diag,
         };
 
-        try scanUniformRecord(
-            &reader,
-            testIndexRecord(5, 4, 2, 3),
-            &comp,
-        );
-        try scanUniformRecord(
-            &reader,
-            testIndexRecord(16, 2, 2, 3),
-            &comp,
-        );
+        try scanRecord(&reader, testIndexRecord(5, 4, 2, 3), &letters);
+        try scanRecord(&reader, testIndexRecord(16, 2, 2, 3), &letters);
+        const found = letters.finish();
 
-        try std.testing.expectEqual(@as(u64, 6), comp.total_bases);
-        try std.testing.expectEqual(@as(u64, 1), comp.counts['A']);
-        try std.testing.expectEqual(@as(u64, 1), comp.counts['C']);
-        try std.testing.expectEqual(@as(u64, 1), comp.counts['G']);
-        try std.testing.expectEqual(@as(u64, 3), comp.counts['T']);
-        try std.testing.expectEqual(@as(u64, 0), comp.counts['>']);
-    }
-}
-
-test "[integration] - [stats composition]: counts the lines of a side table and nothing between them" {
-    var failure: diagnostics.Failure = undefined;
-    failure.reset(.stats);
-    var diag = Diagnostics{ .failure = &failure };
-    const bytes = "AC\nGT\nignored\nnn\r\n";
-    var record = testIndexRecord(0, 6, 0, 0);
-    record.side_table = &[_]LineRun{
-        .{ .base_start = 0, .byte_offset = 0, .line_bytes = 3, .line_bases = 2 },
-        .{ .base_start = 4, .byte_offset = 14, .line_bytes = 4, .line_bases = 2 },
-    };
-    const buffer_sizes = [_]usize{ 1, 2, 3, 4, 5, 6, 7 };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const file = try tmp.dir.createFile(std.testing.io, "source.fa", .{ .read = true });
-    defer file.close(std.testing.io);
-    try std.Io.File.writeStreamingAll(file, std.testing.io, bytes);
-    for (buffer_sizes) |buffer_size| {
-        var comp: CompositionStats = .{};
-        var storage: [7]u8 = undefined;
-        var reader = BoundedFastaReader{
-            .io = std.testing.io,
-            .file = file,
-            .file_size = bytes.len,
-            .buffer = storage[0..buffer_size],
-            .diag = &diag,
-        };
-
-        try scanRecord(&reader, record, &comp);
-        try std.testing.expectEqual(@as(u64, 6), comp.total_bases);
-        try std.testing.expectEqual(@as(u64, 2), comp.lowercase_count);
-        try std.testing.expectEqual(@as(u64, 0), comp.counts['i']);
-        try std.testing.expectEqual(@as(u64, 2), comp.counts['n']);
+        try std.testing.expectEqual(@as(u64, 6), found.total());
+        try std.testing.expectEqual(@as(u64, 1), found.counts['A']);
+        try std.testing.expectEqual(@as(u64, 1), found.counts['C']);
+        try std.testing.expectEqual(@as(u64, 1), found.counts['G']);
+        try std.testing.expectEqual(@as(u64, 3), found.counts['T']);
+        try std.testing.expectEqual(@as(u64, 0), found.counts['>']);
     }
 }
 
@@ -996,7 +785,7 @@ test "[failure] - [stats composition]: rejects invalid uniform geometry" {
     defer file.close(std.testing.io);
     try std.Io.File.writeStreamingAll(file, std.testing.io, "ACGT");
     var storage: [2]u8 = undefined;
-    var comp: CompositionStats = .{};
+    var letters = fasta.LetterCounter{ .allocator = std.testing.allocator };
     var reader = BoundedFastaReader{
         .io = std.testing.io,
         .file = file,
@@ -1015,7 +804,7 @@ test "[failure] - [stats composition]: rejects invalid uniform geometry" {
     for (invalid) |record| {
         failure.reset(.stats);
         const expected: diagnostics.Error = if (record.seq_offset == 0 and record.seq_len == 5) error.InvalidIndex else error.Internal;
-        try std.testing.expectError(expected, scanUniformRecord(&reader, record, &comp));
+        try std.testing.expectError(expected, scanRecord(&reader, record, &letters));
         const primary = failure.primary().?;
         if (expected == error.InvalidIndex) {
             const detail = primary.details.@"index.sequence_span_out_of_bounds";
@@ -1211,6 +1000,8 @@ test "[failure] - [stats report]: propagates a full destination" {
         .total_symbols = 4,
         .shortest_length = 4,
         .longest_length = 4,
+        .shortest_ordinal = 0,
+        .longest_ordinal = 0,
         .mean = 4,
         .q1 = 4,
         .median = 4,
@@ -1222,8 +1013,8 @@ test "[failure] - [stats report]: propagates a full destination" {
         .l90 = 1,
         .aun_numerator = 16,
     };
-    var comp: CompositionStats = .{ .total_bases = 4 };
-    comp.counts['A'] = 4;
+    var letters = fasta.Letters{};
+    letters.counts['A'] = 4;
     var buffer: [1]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
 
@@ -1237,8 +1028,8 @@ test "[failure] - [stats report]: propagates a full destination" {
             summary,
             "x",
             "x",
-            &comp,
-            try summarizeComposition(&comp, &diag),
+            0,
+            try summarizeComposition(&letters, 4, &diag),
             &diag,
         ),
     );
@@ -1248,19 +1039,19 @@ test "[failure] - [stats report]: propagates a full destination" {
     try std.testing.expectEqual(.not_attempted, failure.outputs.stdout.final_flush);
 }
 
-test "[failure] - [stats composition]: rejects categories above total symbols" {
+test "[failure] - [stats composition]: rejects letters that do not fit the total" {
     var failure: diagnostics.Failure = undefined;
-    failure.reset(.stats);
     var diag = Diagnostics{ .failure = &failure };
-    const sequence_types = [_]fasta.SequenceType{ .nucleotide, .protein };
-    for (sequence_types) |sequence_type| {
-        var comp: CompositionStats = .{
-            .total_bases = 4,
-            .seq_type = sequence_type,
-        };
-        comp.counts['A'] = 5;
-
-        try std.testing.expectError(error.Internal, summarizeComposition(&comp, &diag));
+    var nucleotides = fasta.Letters{};
+    nucleotides.counts['A'] = 5;
+    var protein = fasta.Letters{};
+    protein.counts['L'] = 5;
+    var masked = fasta.Letters{ .lowercase = 5 };
+    masked.counts['A'] = 4;
+    for ([_]fasta.Letters{ nucleotides, protein, masked }) |letters| {
+        failure.reset(.stats);
+        try std.testing.expectError(error.Internal, summarizeComposition(&letters, 4, &diag));
+        try std.testing.expectEqual(diagnostics.Check.composition_accounting, failure.primary().?.details.@"internal.consistency_failed".check);
     }
 }
 
@@ -1302,24 +1093,6 @@ test "[failure] - [stats composition]: retains read causes, short counts and ori
             try std.testing.expect(primary.cause == null);
         }
     }
-}
-
-test "[failure] - [stats composition]: guards slices and accepts whitespace near the limit" {
-    var failure: diagnostics.Failure = undefined;
-    failure.reset(.stats);
-    var diag = Diagnostics{ .failure = &failure, .record = 3 };
-    var comp = CompositionStats{ .total_bases = std.math.maxInt(u64) - 1 };
-    comp.counts['A'] = comp.total_bases;
-    try countFiltered(" A ", &comp, &diag);
-    try std.testing.expectEqual(std.math.maxInt(u64), comp.total_bases);
-    try countFiltered(" \r\n", &comp, &diag);
-    try std.testing.expectError(error.CountOverflow, countFiltered(" a", &comp, &diag));
-    try std.testing.expectEqual(@as(?u128, 1), failure.primary().?.details.@"resource.count_overflow".increment);
-    try std.testing.expectEqual(@as(?u64, 3), failure.primary().?.at.record);
-    failure.reset(.stats);
-    comp.counts['a'] = 1;
-    try std.testing.expectError(error.Internal, summarizeComposition(&comp, &diag));
-    try std.testing.expectEqual(diagnostics.Check.composition_accounting, failure.primary().?.details.@"internal.consistency_failed".check);
 }
 
 test "[failure] - [stats diagnostics]: reports the indexed and observed totals" {

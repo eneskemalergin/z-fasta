@@ -1,13 +1,13 @@
-//! Loads and checks `.zfi` and `.fai` sidecars; owns the `.zfi` byte layout and `LoadedIndex`.
-//! A present `.zfi` wins, else `.fai`, unless one is selected. A `.zfi` fails when its stored
-//! FASTA size or mtime differs, a `.fai` when it is older than the FASTA. `.zfi` version 3 is
-//! little-endian: a header that lists the sections and carries a check, 16-byte records, side
-//! tables, and the name table, whose slot placement is part of the format. It stores no names: a
-//! table entry is a claim, and only the header line in the FASTA proves it. A name read there
-//! lasts until the next lookup; records and side tables last until `LoadedIndex.deinit`, which
-//! releases the FASTA too, and in an `EntryStream` until the next entry. Loaders never reset the
-//! `Failure`; an open `EntryStream` must not move. `Zfi.facts` is inline because handing back its
-//! 48-byte result through memory costs more than the rest of the call.
+//! Loads and checks `.zfi` and `.fai` sidecars; owns the `.zfi` byte layout and `LoadedIndex`. A
+//! present `.zfi` wins, else `.fai`, unless one is selected. A `.zfi` fails when its stored FASTA
+//! size or mtime differs, a `.fai` when it is older than the FASTA. `.zfi` version 3 is
+//! little-endian: a checked header that lists the sections, 16-byte records, side tables, the name
+//! table, whose slot placement is part of the format, the letters, and the runs of N. It stores no
+//! names: a table entry is a claim, and only the header line in the FASTA proves it. A name read
+//! there lasts until the next lookup; records and side tables last until `LoadedIndex.deinit`,
+//! which releases the FASTA too, and in an `EntryStream` until the next entry. Loaders never reset
+//! the `Failure`; an open `EntryStream` must not move. `Zfi.facts` is inline because handing back
+//! its 48-byte result through memory costs more than the rest of the call.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -42,20 +42,23 @@ const SECTIONS = [_]struct { id: Section, tag: [4]u8 }{
     .{ .id = .records, .tag = "RECS".* },
     .{ .id = .side_tables, .tag = "SIDE".* },
     .{ .id = .name_table, .tag = "NAME".* },
+    .{ .id = .letters, .tag = "LETT".* },
+    .{ .id = .n_runs, .tag = "NRUN".* },
 };
 
-pub const ZFI_FRONT_BYTES = @sizeOf(ZfiHeader) + SECTIONS.len * @sizeOf(ZfiSection) + @sizeOf(u64);
+pub const ZFI_FRONT_BYTES = @sizeOf(ZfiHeader) + SECTIONS.len * @sizeOf(ZfiSection) + CHECK_BYTES;
 
-pub const SectionLengths = [SECTIONS.len]u64;
+pub const SectionLengths = [SECTIONS.len]?u64;
 
 pub fn encodeZfiFront(record_count: u32, source_size: u64, source_mtime_ns: u64, lengths: SectionLengths) [ZFI_FRONT_BYTES]u8 {
     var front: [ZFI_FRONT_BYTES]u8 = undefined;
     const header = ZfiHeader{ .record_count = record_count, .source_size = source_size, .source_mtime_ns = source_mtime_ns };
     front[0..@sizeOf(ZfiHeader)].* = std.mem.toBytes(header);
     for (SECTIONS, lengths, 0..) |section, length, i| {
-        front[@sizeOf(ZfiHeader) + i * @sizeOf(ZfiSection) ..][0..@sizeOf(ZfiSection)].* = std.mem.toBytes(ZfiSection{ .tag = section.tag, .length = length });
+        const entry: ZfiSection = if (length) |bytes| .{ .tag = section.tag, .length = bytes } else .{ .tag = @splat(0), .length = 0 };
+        front[@sizeOf(ZfiHeader) + i * @sizeOf(ZfiSection) ..][0..@sizeOf(ZfiSection)].* = std.mem.toBytes(entry);
     }
-    const check_start = ZFI_FRONT_BYTES - @sizeOf(u64);
+    const check_start = ZFI_FRONT_BYTES - CHECK_BYTES;
     std.mem.writeInt(u64, front[check_start..], checksum(0, front[0..check_start]), .little);
     return front;
 }
@@ -136,7 +139,7 @@ pub const ZfiRecord = extern struct {
         const words = self.words;
         if (parity(words) != CHECK) return null;
         const shape = words[0] >> OFFSET_BITS | (words[1] >> LENGTH_BITS & low(SHAPE_BITS - SHAPE_LOW_BITS)) << SHAPE_LOW_BITS;
-        const seq_len = words[1] & MAX_SEQUENCE_LENGTH;
+        const seq_len = self.sequenceLength();
         const line_bases = shape >> GAP_BITS;
         return .{
             .header_offset = words[0] & MAX_ZFI_SOURCE_BYTES,
@@ -148,9 +151,14 @@ pub const ZfiRecord = extern struct {
         };
     }
 
+    fn sequenceLength(self: ZfiRecord) u64 {
+        return self.words[1] & MAX_SEQUENCE_LENGTH;
+    }
+
     fn parity(words: [2]u64) u8 {
-        const bytes: @Vector(16, u8) = @bitCast(words);
-        return @reduce(.Xor, bytes);
+        var folded = words[0] ^ words[1];
+        inline for (.{ 32, 16, 8 }) |shift| folded ^= folded >> shift;
+        return @truncate(folded);
     }
 };
 
@@ -172,6 +180,50 @@ pub fn lineRuns(record: fasta.ScannedRecord, storage: *[2]LineRun) []const LineR
         .{ .base_start = record.seq_len - last_line, .byte_offset = record.seq_offset + lines * record.line_bytes, .line_bytes = @intCast(last_line), .line_bases = @intCast(last_line) },
     };
     return storage[@intFromBool(lines == 0)..];
+}
+
+pub const EncodedLetters = struct {
+    words: [WORDS]u64 = undefined,
+    len: usize = 2,
+
+    const WORDS = 2 + 256;
+    const COUNT_BITS = 56;
+    const MIN_BYTES = 3 * @sizeOf(u64);
+
+    pub fn encode(self: *EncodedLetters, letters: *const fasta.Letters) void {
+        self.len = 2;
+        self.words[1] = letters.lowercase;
+        for (&letters.counts, 0..) |count, symbol| if (count != 0) {
+            self.words[self.len] = @as(u64, symbol) << COUNT_BITS | count;
+            self.len += 1;
+        };
+        self.words[0] = checksum(0, self.checkedBytes());
+    }
+
+    pub fn bytes(self: *const EncodedLetters) []const u8 {
+        return std.mem.sliceAsBytes(self.words[0..self.len]);
+    }
+
+    pub fn checkedBytes(self: *const EncodedLetters) []const u8 {
+        return self.bytes()[CHECK_BYTES..];
+    }
+
+    fn decode(self: *const EncodedLetters, letters: *fasta.Letters) bool {
+        if (checksum(0, self.checkedBytes()) != self.words[0]) return false;
+        letters.* = .{ .lowercase = self.words[1] };
+        for (self.words[2..self.len]) |word| letters.counts[@intCast(word >> COUNT_BITS)] = word & (1 << COUNT_BITS) - 1;
+        return true;
+    }
+};
+
+pub fn nRunsBytes(count: usize) u64 {
+    return CHECK_BYTES + count * @sizeOf(fasta.NRun);
+}
+
+pub fn writeNRuns(runs: []const fasta.NRun, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    const bytes = std.mem.sliceAsBytes(runs);
+    try writer.writeInt(u64, checksum(0, bytes), .little);
+    try writer.writeAll(bytes);
 }
 
 pub const IndexRecord = struct {
@@ -230,12 +282,11 @@ pub const NameTable = struct {
     }
 
     const BLOCK_BYTES = 512;
-    const BLOCK_CHECK_BYTES = @sizeOf(u64);
-    const BLOCK_SLOTS = (BLOCK_BYTES - BLOCK_CHECK_BYTES) / @sizeOf(u32);
+    const BLOCK_SLOTS = (BLOCK_BYTES - CHECK_BYTES) / @sizeOf(u32);
 
     pub fn storedBytes(record_count: u64) u64 {
         const slots = slotCount(record_count);
-        return slots * @sizeOf(u32) + (slots + BLOCK_SLOTS - 1) / BLOCK_SLOTS * BLOCK_CHECK_BYTES;
+        return slots * @sizeOf(u32) + (slots + BLOCK_SLOTS - 1) / BLOCK_SLOTS * CHECK_BYTES;
     }
 
     pub fn write(slots: []const u32, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -249,8 +300,8 @@ pub const NameTable = struct {
     }
 
     fn checkedSlots(block: []const u8, index: u64) ?[]const u8 {
-        const slots = block[BLOCK_CHECK_BYTES..];
-        return if (checksum(index, slots) == std.mem.readInt(u64, block[0..BLOCK_CHECK_BYTES], .little)) slots else null;
+        const slots = block[CHECK_BYTES..];
+        return if (checksum(index, slots) == std.mem.readInt(u64, block[0..CHECK_BYTES], .little)) slots else null;
     }
 
     const Entry = struct { ordinal: usize, fingerprint: u64 };
@@ -476,6 +527,13 @@ pub const LoadedIndex = struct {
         }
     }
 
+    pub fn readLetters(self: *const LoadedIndex, letters: *fasta.Letters, failure: *diagnostics.Failure) diagnostics.Error!bool {
+        const zfi = self.zfi orelse return false;
+        var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi } };
+        try zfi.readLetters(letters, &context);
+        return true;
+    }
+
     pub fn fastaBytesAt(self: *const LoadedIndex, start: u64) ?[]const u8 {
         const zfi = self.zfi orelse return null;
         return zfi.headers.from(start);
@@ -610,7 +668,7 @@ const ZfiLayout = struct {
         const header = std.mem.bytesToValue(ZfiHeader, front[0..@sizeOf(ZfiHeader)]);
         if (header.section_count > MAX_SECTIONS) return context.damaged(.header);
         const check_start = @sizeOf(ZfiHeader) + @as(usize, header.section_count) * @sizeOf(ZfiSection);
-        const front_end = check_start + @sizeOf(u64);
+        const front_end = check_start + CHECK_BYTES;
         if (front.len < front_end) return context.truncated(.header, front_end, zfi_size);
         if (checksum(0, front[0..check_start]) != std.mem.readInt(u64, front[check_start..][0..8], .little)) return context.damaged(.header);
 
@@ -635,6 +693,7 @@ const ZfiLayout = struct {
         }
         try layout.require(.records, @as(u64, header.record_count) * @sizeOf(ZfiRecord), context);
         try layout.require(.name_table, NameTable.storedBytes(header.record_count), context);
+        try layout.require(.letters, EncodedLetters.MIN_BYTES, context);
         return layout;
     }
 
@@ -743,6 +802,17 @@ const Zfi = struct {
             },
         }
         return record;
+    }
+
+    fn readLetters(self: *Zfi, letters: *fasta.Letters, context: *Diagnostics) diagnostics.Error!void {
+        const section = self.layout.sections.get(.letters);
+        context.at = .{ .source = .zfi, .location = .{ .offset = section.start } };
+        var encoded = EncodedLetters{ .len = @intCast(section.len / @sizeOf(u64)) };
+        if (section.len % @sizeOf(u64) != 0 or encoded.len > encoded.words.len) return context.damaged(.letters);
+        const wanted = std.mem.sliceAsBytes(encoded.words[0..encoded.len]);
+        const got = try self.read(section.start, wanted, context);
+        if (got.ptr != wanted.ptr) @memcpy(wanted, got);
+        if (!encoded.decode(letters)) return context.damaged(.letters);
     }
 
     fn sideTable(self: *Zfi, offset: u64, seq_len: u64, context: *Diagnostics) diagnostics.Error![]const LineRun {
@@ -899,7 +969,7 @@ const Zfi = struct {
             if (block < self.first or block >= self.first + self.blocks) {
                 if (!self.load(slot, following)) return null;
             }
-            const start = (block - self.first) * NameTable.BLOCK_BYTES + NameTable.BLOCK_CHECK_BYTES + slot % NameTable.BLOCK_SLOTS * @sizeOf(u32);
+            const start = (block - self.first) * NameTable.BLOCK_BYTES + CHECK_BYTES + slot % NameTable.BLOCK_SLOTS * @sizeOf(u32);
             return std.mem.readInt(u32, self.buffer[@intCast(start)..][0..4], .little);
         }
 
@@ -1067,19 +1137,63 @@ pub const EntryStream = struct {
         return null;
     }
 
-    fn nextZfi(self: *EntryStream, zfi: *Zfi) diagnostics.Error!?*const Entry {
-        const remaining = zfi.layout.record_count - self.ordinal;
-        if (remaining == 0) return null;
-        const ordinal: usize = @intCast(self.ordinal);
-        const place = ordinal % RECORDS_PER_READ;
-        const block = std.mem.bytesAsSlice(ZfiRecord, &self.buffers[0]);
-        if (place == 0) {
-            self.context.at = zfi.reference(ordinal);
-            const bytes = std.mem.sliceAsBytes(block[0..@intCast(@min(RECORDS_PER_READ, remaining))]);
-            const got = try zfi.read(self.context.at.location.offset.?, bytes, &self.context);
-            if (got.ptr != bytes.ptr) @memcpy(bytes, got);
+    pub fn sectionDifference(self: *EntryStream, id: Section, expected: ?[]const u8) diagnostics.Error!?diagnostics.Reference {
+        const zfi = self.index.zfi.?;
+        const section = zfi.layout.sections.get(id);
+        self.context.at = .{ .source = .zfi, .location = .{ .offset = section.start } };
+        const at = self.context.at;
+        if (section.len == 0) return if (expected == null) null else at;
+        if (section.len < CHECK_BYTES) return self.context.damaged(id);
+        const buffer = &self.buffers[0];
+        const check = std.mem.readInt(u64, (try zfi.read(section.start, buffer[0..CHECK_BYTES], &self.context))[0..CHECK_BYTES], .little);
+        var same = if (expected) |bytes| bytes.len == section.len - CHECK_BYTES else false;
+        var hasher = std.hash.XxHash3.init(0);
+        var offset: u64 = CHECK_BYTES;
+        while (offset < section.len) {
+            const bytes = try zfi.read(section.start + offset, buffer[0..@intCast(@min(buffer.len, section.len - offset))], &self.context);
+            hasher.update(bytes);
+            same = same and std.mem.eql(u8, bytes, expected.?[@intCast(offset - CHECK_BYTES)..][0..bytes.len]);
+            offset += bytes.len;
         }
-        const facts = block[place].decode() orelse {
+        if (hasher.final() != check) return self.context.damaged(id);
+        return if (same) null else at;
+    }
+
+    pub fn nextLengths(self: *EntryStream) diagnostics.Error![]const u64 {
+        const zfi = self.index.zfi.?;
+        const records = try self.readRecords(zfi);
+        const lengths = std.mem.bytesAsSlice(u64, &self.buffers[1])[0..records.len];
+        var odd: u8 = 0;
+        for (records, lengths) |record, *length| {
+            length.* = record.sequenceLength();
+            odd |= (ZfiRecord.parity(record.words) ^ ZfiRecord.CHECK) | @intFromBool(length.* == 0);
+        }
+        if (odd != 0) for (records, lengths, @as(usize, @intCast(self.ordinal))..) |record, length, ordinal| {
+            self.context.at = zfi.reference(ordinal);
+            if (record.decode() == null) return self.context.damaged(.records);
+            if (length == 0) return self.context.fail(.{ .@"index.zero_sequence_length" = .{} });
+        };
+        self.ordinal += records.len;
+        return lengths;
+    }
+
+    fn readRecords(self: *EntryStream, zfi: *Zfi) diagnostics.Error![]const ZfiRecord {
+        const remaining = zfi.layout.record_count - self.ordinal;
+        const records = std.mem.bytesAsSlice(ZfiRecord, &self.buffers[0])[0..@intCast(@min(RECORDS_PER_READ, remaining))];
+        if (records.len == 0) return records;
+        self.context.at = zfi.reference(@intCast(self.ordinal));
+        const bytes = std.mem.sliceAsBytes(records);
+        const got = try zfi.read(self.context.at.location.offset.?, bytes, &self.context);
+        if (got.ptr != bytes.ptr) @memcpy(bytes, got);
+        return records;
+    }
+
+    fn nextZfi(self: *EntryStream, zfi: *Zfi) diagnostics.Error!?*const Entry {
+        const ordinal: usize = @intCast(self.ordinal);
+        if (ordinal == zfi.layout.record_count) return null;
+        const place = ordinal % RECORDS_PER_READ;
+        if (place == 0) _ = try self.readRecords(zfi);
+        const facts = std.mem.bytesAsSlice(ZfiRecord, &self.buffers[0])[place].decode() orelse {
             self.context.at = zfi.reference(ordinal);
             return self.context.damaged(.records);
         };
@@ -1185,12 +1299,14 @@ pub fn loadIndex(
 
 const SECTION_ALIGNMENT = 8;
 
+const CHECK_BYTES = @sizeOf(u64);
+
 const FAI_READER_BUFFER_BYTES: usize = 65_600;
 
 comptime {
     if (builtin.cpu.arch.endian() != .little) @compileError(".zfi records are read in place, which needs a little-endian target");
-    if (@sizeOf(ZfiHeader) != 32 or @sizeOf(ZfiSection) != 16 or @sizeOf(ZfiRecord) != 16 or @sizeOf(SideTableHead) != 16 or @sizeOf(LineRun) != 24) @compileError("a .zfi structure differs from its size on disk");
-    for (.{ ZfiHeader, ZfiSection, ZfiRecord, SideTableHead, LineRun }) |Type| {
+    if (@sizeOf(ZfiHeader) != 32 or @sizeOf(ZfiSection) != 16 or @sizeOf(ZfiRecord) != 16 or @sizeOf(SideTableHead) != 16 or @sizeOf(LineRun) != 24 or @sizeOf(fasta.NRun) != 16) @compileError("a .zfi structure differs from its size on disk");
+    for (.{ ZfiHeader, ZfiSection, ZfiRecord, SideTableHead, LineRun, fasta.NRun }) |Type| {
         if (@sizeOf(Type) % SECTION_ALIGNMENT != 0 or @alignOf(Type) > SECTION_ALIGNMENT) @compileError("a .zfi structure breaks the section alignment");
     }
 }

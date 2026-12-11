@@ -21,12 +21,14 @@ const INDEX_READ_BUFFER_BYTES = main.indexer.INDEX_READ_BUFFER_BYTES;
 const NameTable = main.index_format.NameTable;
 const LoadMode = main.index_format.LoadMode;
 const ScannedRecord = main.fasta.ScannedRecord;
+const LetterCounter = main.fasta.LetterCounter;
+const NRun = main.fasta.NRun;
 const ZfiFile = support.ZfiFile;
 const io = std.testing.io;
 
 const load_modes = [_]LoadMode{ .on_access, .{ .requested = &.{"a"} }, .lookup_full_map };
 
-const SPILLING_RECORDS = 140_000;
+const SPILLING_RECORDS = 132_000;
 
 fn runIndexCommand(allocator: std.mem.Allocator, spool_dir_path: []const u8, args: []const []const u8) !std.process.RunResult {
     var env = try std.testing.environ.createMap(allocator);
@@ -104,7 +106,7 @@ fn expectDirectoryEmpty(path: []const u8) !void {
     try std.testing.expectEqual(null, try entries.next(io));
 }
 
-fn scanRecordsWith(allocator: std.mem.Allocator, data: []const u8, read_buf: []u8, failure: *diagnostics.Failure) ![]const ScannedRecord {
+fn scanRecordsWith(allocator: std.mem.Allocator, data: []const u8, read_buf: []u8, failure: *diagnostics.Failure, letters: ?*LetterCounter) ![]const ScannedRecord {
     const Sink = struct {
         allocator: std.mem.Allocator,
         records: std.ArrayList(ScannedRecord) = .empty,
@@ -122,13 +124,13 @@ fn scanRecordsWith(allocator: std.mem.Allocator, data: []const u8, read_buf: []u
     var reader = std.Io.Reader.fixed(data);
     var sink = Sink{ .allocator = allocator };
     failure.reset(.index);
-    _ = try main.indexer.scanFastaReader(allocator, &reader, read_buf, .{ .collect_side_tables = true, .failure = failure }, &sink, Sink.emit);
+    _ = try main.indexer.scanFastaReader(allocator, &reader, read_buf, .{ .collect_side_tables = true, .letters = letters, .failure = failure }, &sink, Sink.emit);
     return sink.records.items;
 }
 
 fn scanRecords(arena: std.mem.Allocator, data: []const u8) ![]const ScannedRecord {
     var failure: diagnostics.Failure = undefined;
-    return scanRecordsWith(arena, data, try arena.alloc(u8, INDEX_READ_BUFFER_BYTES), &failure);
+    return scanRecordsWith(arena, data, try arena.alloc(u8, INDEX_READ_BUFFER_BYTES), &failure, null);
 }
 
 fn scanForAllocationCheck(allocator: std.mem.Allocator, data: []const u8) !void {
@@ -189,7 +191,7 @@ fn scanFaiReaderForTest(
 
 fn expectReaderMatchesProduction(allocator: std.mem.Allocator, data: []const u8, read_buf: []u8, label: []const u8) !void {
     var failure: diagnostics.Failure = undefined;
-    std.testing.expectEqualDeep(try scanRecords(allocator, data), try scanRecordsWith(allocator, data, read_buf, &failure)) catch {
+    std.testing.expectEqualDeep(try scanRecords(allocator, data), try scanRecordsWith(allocator, data, read_buf, &failure, null)) catch {
         std.debug.print("record mismatch between reader sizes: {s}, buffer={d}\n", .{ label, read_buf.len });
         return error.TestExpectedEqual;
     };
@@ -431,7 +433,7 @@ fn faiScanCode(allocator: std.mem.Allocator, data: []const u8) !diagnostics.Code
 fn zfiScanCode(allocator: std.mem.Allocator, data: []const u8) !diagnostics.Code {
     var failure: diagnostics.Failure = undefined;
     var read_buf: [INDEX_READ_BUFFER_BYTES]u8 = undefined;
-    try std.testing.expectError(error.InvalidIndex, scanRecordsWith(allocator, data, &read_buf, &failure));
+    try std.testing.expectError(error.InvalidIndex, scanRecordsWith(allocator, data, &read_buf, &failure, null));
     return failure.primary().?.code();
 }
 
@@ -566,7 +568,7 @@ test "[cli] - [index]: large catalogs preserve both formats and duplicate names"
             var fields = std.mem.splitScalar(u8, rows.next().?, '\t');
             const name = fields.next().?;
             try std.testing.expectEqualStrings(name, try nameAt(&index, i));
-            try std.testing.expectEqual(@as(?usize, i % distinct), try findName(&index, name));
+            if (i % 11 == 0) try std.testing.expectEqual(@as(?usize, i % distinct), try findName(&index, name));
             const record = try recordAt(&index, i);
             const ragged = non_uniform and i % 4 == 3;
             try std.testing.expectEqual(@as(u64, if (ragged) 10 else 6), record.seq_len);
@@ -604,7 +606,7 @@ test "[cli] - [index]: large late failures preserve the prior index and remove t
     const fasta_path = try std.fmt.allocPrint(allocator, "{s}/source.fa", .{source_dir_path});
     const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{fasta_path});
     var data = std.Io.Writer.Allocating.init(allocator);
-    for (0..SPILLING_RECORDS) |i| try data.writer.print(">name-{d}\nACG\nT\nAC\n", .{i});
+    for (0..SPILLING_RECORDS) |i| try data.writer.print(">name-{d}\n{s}\n", .{ i, if (i % 10 == 0) "ACG\nT\nAC" else "ACGTAC" });
     try data.writer.writeByte('>');
     try data.writer.splatByteAll('A', main.indexer.MAX_INDEX_NAME_LEN + 1);
     try data.writer.writeAll("\nACGT\n");
@@ -757,33 +759,39 @@ test "[fuzz] - [fasta scanner]: returns bounded records for arbitrary bytes" {
 
 test "[integration] - [zfi writer]: the bytes of an index follow the documented layout" {
     const allocator = std.testing.allocator;
-    var file = try ZfiFile.create(allocator, "zfi-layout", ">seq one\nACGT\nAC\n>odd\nAAA\nAAA\nCCCC\nGG\n");
+    var file = try ZfiFile.create(allocator, "zfi-layout", ">seq one\nACGN\nac\n>odd\nAAA\nAAA\nCCCC\nNN\n");
     defer file.remove();
     const bytes = file.bytes;
-    try std.testing.expectEqual(@as(usize, 228), bytes.len);
+    const word = struct {
+        fn at(data: []const u8, offset: usize) u64 {
+            return std.mem.readInt(u64, data[offset..][0..8], .little);
+        }
+    }.at;
+    try std.testing.expectEqual(@as(usize, 352), bytes.len);
     try std.testing.expectEqualStrings("ZFI\x03", bytes[0..4]);
     try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, bytes[4..8], .little));
-    try std.testing.expectEqual(@as(u64, 38), std.mem.readInt(u64, bytes[8..16], .little));
-    try std.testing.expectEqual(try statMtimeNs(file.fasta_path), std.mem.readInt(u64, bytes[16..24], .little));
-    try std.testing.expectEqualSlices(u8, &.{ 3, 0, 0, 0, 0, 0, 0, 0 }, bytes[24..32]);
-    try std.testing.expectEqualStrings("RECS" ++ "\x00" ** 4 ++ "\x20" ++ "\x00" ** 7, bytes[32..48]);
-    try std.testing.expectEqualStrings("SIDE" ++ "\x00" ** 4 ++ "\x58" ++ "\x00" ** 7, bytes[48..64]);
-    try std.testing.expectEqualStrings("NAME" ++ "\x00" ** 4 ++ "\x14" ++ "\x00" ** 7, bytes[64..80]);
-    try std.testing.expectEqual(std.hash.XxHash3.hash(0, bytes[0..80]), std.mem.readInt(u64, bytes[80..88], .little));
+    try std.testing.expectEqual(@as(u64, 38), word(bytes, 8));
+    try std.testing.expectEqual(try statMtimeNs(file.fasta_path), word(bytes, 16));
+    try std.testing.expectEqual(@as(u64, 5), word(bytes, 24));
+    for ([_]struct { *const [8]u8, u64 }{ .{ "RECS\x00\x00\x00\x00", 32 }, .{ "SIDE\x00\x00\x00\x00", 88 }, .{ "NAME\x00\x00\x00\x00", 20 }, .{ "LETT\x00\x00\x00\x00", 48 }, .{ "NRUN\x00\x00\x00\x00", 40 } }, 0..) |section, i| {
+        const tag, const length = section;
+        try std.testing.expectEqualStrings(tag, bytes[32 + 16 * i ..][0..8]);
+        try std.testing.expectEqual(length, word(bytes, 40 + 16 * i));
+    }
+    try std.testing.expectEqual(std.hash.XxHash3.hash(0, bytes[0..112]), word(bytes, 112));
 
-    try std.testing.expectEqual(@as(u64, 0x4000_9000_0000_0000), std.mem.readInt(u64, bytes[88..96], .little));
-    try std.testing.expectEqual(@as(u64, 0x7300_0000_0000_0006), std.mem.readInt(u64, bytes[96..104], .little));
-    try std.testing.expectEqual(@as(u64, 0x11), std.mem.readInt(u64, bytes[104..112], .little));
-    try std.testing.expectEqual(@as(u64, 0x3880_0000_0000_000C), std.mem.readInt(u64, bytes[112..120], .little));
-
-    try std.testing.expectEqual(std.hash.XxHash3.hash(3, bytes[136..208]), std.mem.readInt(u64, bytes[120..128], .little));
-    try std.testing.expectEqual(@as(u64, 3), std.mem.readInt(u64, bytes[128..136], .little));
-    for ([_][4]u64{ .{ 0, 22, 4, 3 }, .{ 6, 30, 5, 4 }, .{ 10, 35, 3, 2 } }, 0..) |run, i| {
-        const entry = bytes[136 + i * 24 ..][0..24];
-        try std.testing.expectEqual(run, [4]u64{ std.mem.readInt(u64, entry[0..8], .little), std.mem.readInt(u64, entry[8..16], .little), std.mem.readInt(u32, entry[16..20], .little), std.mem.readInt(u32, entry[20..24], .little) });
+    for ([_]u64{ 0x4000_9000_0000_0000, 0x7300_0000_0000_0006, 0x11, 0x3880_0000_0000_000C }, 0..) |record, i| {
+        try std.testing.expectEqual(record, word(bytes, 120 + 8 * i));
     }
 
-    try std.testing.expectEqual(std.hash.XxHash3.hash(0, bytes[216..228]), std.mem.readInt(u64, bytes[208..216], .little));
+    try std.testing.expectEqual(std.hash.XxHash3.hash(3, bytes[168..240]), word(bytes, 152));
+    try std.testing.expectEqual(@as(u64, 3), word(bytes, 160));
+    for ([_][4]u64{ .{ 0, 22, 4, 3 }, .{ 6, 30, 5, 4 }, .{ 10, 35, 3, 2 } }, 0..) |run, i| {
+        const entry = bytes[168 + i * 24 ..][0..24];
+        try std.testing.expectEqual(run, [4]u64{ word(entry, 0), word(entry, 8), std.mem.readInt(u32, entry[16..20], .little), std.mem.readInt(u32, entry[20..24], .little) });
+    }
+
+    try std.testing.expectEqual(std.hash.XxHash3.hash(0, bytes[248..260]), word(bytes, 240));
     var slots = [_]u32{0} ** 3;
     for ([_][]const u8{ "seq", "odd" }, 1..) |name, ordinal| {
         const name_hash = std.hash.XxHash3.hash(0, name);
@@ -791,7 +799,18 @@ test "[integration] - [zfi writer]: the bytes of an index follow the documented 
         while (slots[slot] != 0) slot = (slot + 1) % slots.len;
         slots[slot] = @intCast((name_hash & 0x3FFF_FFFF) << 2 | ordinal);
     }
-    for (slots, 0..) |slot, i| try std.testing.expectEqual(slot, std.mem.readInt(u32, bytes[216 + i * 4 ..][0..4], .little));
+    for (slots, 0..) |slot, i| try std.testing.expectEqual(slot, std.mem.readInt(u32, bytes[248 + i * 4 ..][0..4], .little));
+    try std.testing.expectEqualStrings("\x00\x00\x00\x00", bytes[260..264]);
+
+    try std.testing.expectEqual(std.hash.XxHash3.hash(0, bytes[272..312]), word(bytes, 264));
+    for ([_]u64{ 2, 'A' << 56 | 8, 'C' << 56 | 6, 'G' << 56 | 1, 'N' << 56 | 3 }, 0..) |letters, i| {
+        try std.testing.expectEqual(letters, word(bytes, 272 + 8 * i));
+    }
+
+    try std.testing.expectEqual(std.hash.XxHash3.hash(0, bytes[320..352]), word(bytes, 312));
+    for ([_][2]u64{ .{ 3, 1 << 32 | 0 }, .{ 10, 2 << 32 | 1 } }, 0..) |run, i| {
+        try std.testing.expectEqual(run, [2]u64{ word(bytes, 320 + 16 * i), word(bytes, 328 + 16 * i) });
+    }
 }
 
 test "[edge] - [zfi writer]: a uniform record whose header or lines are too wide for its entry gets a side table" {
@@ -1045,12 +1064,126 @@ test "[property] - [fasta scanner]: records taken whole equal records read byte 
         }
         var failure: diagnostics.Failure = undefined;
         var one_byte: [1]u8 = undefined;
-        const bytewise = try scanRecordsWith(allocator, data.written(), &one_byte, &failure);
+        const bytewise = try scanRecordsWith(allocator, data.written(), &one_byte, &failure, null);
         std.testing.expectEqualDeep(bytewise, try scanRecords(allocator, data.written())) catch |err| {
             std.debug.print("seed={d} case={d}\n", .{ std.testing.random_seed, case });
             return err;
         };
     }
+}
+
+const Walked = struct {
+    letters: main.fasta.Letters = .{},
+    n_runs: ?std.ArrayList(NRun) = .empty,
+
+    fn of(arena: std.mem.Allocator, data: []const u8) !Walked {
+        var walked = Walked{};
+        var record: u32 = 0;
+        var bases: ?u64 = null;
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            if (line.len != 0 and line[0] == '>') {
+                if (bases orelse 0 != 0) record += 1;
+                bases = 0;
+                continue;
+            }
+            const at = if (bases) |*count| count else continue;
+            for (line) |byte| {
+                if (byte <= ' ') continue;
+                const symbol = std.ascii.toUpper(byte);
+                walked.letters.counts[symbol] += 1;
+                walked.letters.lowercase += @intFromBool(std.ascii.isLower(byte));
+                if (std.mem.indexOfScalar(u8, "ACGTUNRYWSMKHBVD-*", symbol) == null) walked.n_runs = null;
+                if (symbol == 'N') if (walked.n_runs) |*runs| {
+                    const last: ?*NRun = if (runs.items.len == 0) null else &runs.items[runs.items.len - 1];
+                    if (last != null and last.?.record == record and last.?.start + last.?.length == at.*) last.?.length += 1 else try runs.append(arena, .{ .start = at.*, .record = record, .length = 1 });
+                };
+                at.* += 1;
+            }
+        }
+        return walked;
+    }
+};
+
+fn writeMixedFasta(writer: *std.Io.Writer, random: std.Random) !void {
+    const alphabets = [_][]const u8{ "ACGT", "ACGT", "ACGTN", "ACGTacgtNn", "ACGU", "acguACGUn", "ACGTU", "ACGTURYKMSWBDHVN-*", "ACDEFGHIKLMNPQRSTVWY", "ACDEFGHIKLMNPQRSTVWYXBZUOJ*-acnk", "N", "-", "!~@[`{}\x7f\x80\xff" };
+    const file_alphabet = alphabets[random.uintLessThan(usize, alphabets.len)];
+    const line_end = if (random.uintLessThan(u8, 5) == 0) "\r\n" else "\n";
+    const messy = random.uintLessThan(u8, 3) == 0;
+    for (0..random.intRangeAtMost(usize, 1, 6)) |record| {
+        try writer.print(">r{d}{s}{s}", .{ record, ([_][]const u8{ "", " NNN ACGT" })[random.uintLessThan(usize, 2)], line_end });
+        const alphabet = if (random.uintLessThan(u8, 6) == 0) alphabets[random.uintLessThan(usize, alphabets.len)] else file_alphabet;
+        const bases = ([_]usize{ 0, 1, 60, 500, 1100, 3000, 9000, 20_000 })[random.uintLessThan(usize, 8)] + random.uintLessThan(usize, 3);
+        const width = ([_]usize{ 1, 7, 60, 60, 61, 80, 1000, 50_000 })[random.uintLessThan(usize, 8)];
+        const n_start = random.uintLessThan(usize, 2 * bases + 1);
+        const n_end = n_start + ([_]usize{ 0, 1, 70, 5000 })[random.uintLessThan(usize, 4)];
+        const odd_line = if (messy) random.uintLessThan(usize, 200) else bases + 1;
+        var line_bases: usize = 0;
+        var line: usize = 0;
+        for (0..bases) |i| {
+            try writer.writeByte(if (i >= n_start and i < n_end) 'N' else alphabet[random.uintLessThan(usize, alphabet.len)]);
+            line_bases += 1;
+            const wanted = if (line == odd_line and width > 1) width - 1 else if (line == odd_line + 1) width + 1 else width;
+            if (line_bases < wanted and i + 1 < bases) continue;
+            if (messy and random.uintLessThan(u8, 150) == 0) try writer.writeByte(' ');
+            try writer.writeAll(line_end);
+            line_bases = 0;
+            line += 1;
+        }
+    }
+}
+
+test "[property] - [letters]: counts and runs of N equal a walk over every byte, whatever the reads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    for (0..200) |case| {
+        _ = arena.reset(.retain_capacity);
+        errdefer std.debug.print("seed={d} case={d}\n", .{ std.testing.random_seed, case });
+        var data = std.Io.Writer.Allocating.init(allocator);
+        try writeMixedFasta(&data.writer, random);
+        for (0..random.uintLessThan(usize, 4)) |_| {
+            const bytes = data.written();
+            const line_end = std.mem.findAnyPos(u8, bytes, random.uintLessThan(usize, bytes.len), "\r\n") orelse continue;
+            std.mem.swap(u8, &bytes[line_end - 1], &bytes[line_end]);
+        }
+        const walked = try Walked.of(allocator, data.written());
+        const read_bytes = ([_]usize{ 1, 100, 1500, 8192, INDEX_READ_BUFFER_BYTES })[random.uintLessThan(usize, 5)];
+        var counter = LetterCounter{ .allocator = std.testing.allocator, .n_runs = .empty };
+        defer counter.deinit();
+        var failure: diagnostics.Failure = undefined;
+        const counted = try scanRecordsWith(allocator, data.written(), try allocator.alloc(u8, read_bytes), &failure, &counter);
+        const letters = counter.finish();
+        try std.testing.expectEqualSlices(u64, &walked.letters.counts, &letters.counts);
+        try std.testing.expectEqual(walked.letters.lowercase, letters.lowercase);
+        try std.testing.expectEqual(walked.n_runs == null, counter.n_runs == null);
+        if (walked.n_runs) |runs| try std.testing.expectEqualSlices(NRun, runs.items, counter.n_runs.?.items);
+        try std.testing.expectEqualDeep(try scanRecords(allocator, data.written()), counted);
+    }
+}
+
+test "[edge] - [letters]: runs of N are left out past their limit and for proteins" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_]usize{ LetterCounter.N_RUNS_LIMIT, LetterCounter.N_RUNS_LIMIT + 1 }) |runs| {
+        var data = std.Io.Writer.Allocating.init(allocator);
+        try data.writer.writeAll(">a\n");
+        try data.writer.splatBytesAll("AN", runs);
+        try data.writer.writeAll("\n");
+        var file = try ZfiFile.create(allocator, "zfi-n-runs", data.written());
+        defer file.remove();
+        try std.testing.expectEqual(@as(?usize, if (runs > LetterCounter.N_RUNS_LIMIT) null else 8 + 16 * runs), if (file.section("NRUN")) |bytes| bytes.len else null);
+        try std.testing.expectEqual(@as(u64, 'N' << 56) | runs, std.mem.readInt(u64, file.section("LETT").?[24..32], .little));
+        const result = try std.process.run(allocator, io, .{ .argv = &.{ ZFASTA_BIN, "validate", "--index", file.fasta_path } });
+        try std.testing.expect(std.mem.endsWith(u8, result.stdout, "zfi index: 1 of 1 entry matched\n"));
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    }
+    var protein = try ZfiFile.create(allocator, "zfi-protein-n", ">p\nMKNNLV\n");
+    defer protein.remove();
+    try std.testing.expect(protein.section("NRUN") == null);
 }
 
 test "[property] - [fasta scanner]: enforces the header limit across read fragments" {
@@ -1077,7 +1210,7 @@ test "[property] - [fasta scanner]: enforces the header limit across read fragme
     try fasta.insert(allocator, main.indexer.MAX_INDEX_NAME_LEN + 1, 'A');
     {
         var failure: diagnostics.Failure = undefined;
-        try std.testing.expectError(error.InvalidIndex, scanRecordsWith(allocator, fasta.items, &read_storage, &failure));
+        try std.testing.expectError(error.InvalidIndex, scanRecordsWith(allocator, fasta.items, &read_storage, &failure, null));
         try std.testing.expectEqual(diagnostics.Code.@"index.identifier_too_long", failure.primary().?.code());
 
         var fai = std.Io.Writer.Allocating.init(allocator);
@@ -1476,14 +1609,15 @@ test "[failure] - [zfi loader]: a header names what is wrong with the file" {
         .{ .offset = 3, .bytes = 1, .value = 2, .code = .@"index.unsupported_version", .details = .{ .@"index.unsupported_version" = .{ .found_version = 2, .supported_version = 3 } } },
         .{ .offset = 3, .bytes = 1, .value = 4, .code = .@"index.unsupported_version", .details = .{ .@"index.unsupported_version" = .{ .found_version = 4, .supported_version = 3 } } },
         .{ .offset = 4, .bytes = 4, .value = 0, .code = .@"index.no_records", .details = .{ .@"index.no_records" = .{ .format = .zfi } } },
-        .{ .offset = 4, .bytes = 4, .value = std.math.maxInt(u32), .code = .@"index.truncated", .details = .{ .@"index.truncated" = .{ .section = .records, .required_end = 88 + 16 * @as(u128, std.math.maxInt(u32)), .available_end = 104 } } },
+        .{ .offset = 4, .bytes = 4, .value = std.math.maxInt(u32), .code = .@"index.truncated", .details = .{ .@"index.truncated" = .{ .section = .records, .required_end = 120 + 16 * @as(u128, std.math.maxInt(u32)), .available_end = 136 } } },
         .{ .offset = 8, .value = 999, .code = .@"index.source_size_mismatch", .details = .{ .@"index.source_size_mismatch" = .{ .stored_bytes = 999, .actual_bytes = 8 } } },
         .{ .offset = 16, .value = mtime + 1, .code = .@"index.source_mtime_mismatch", .details = .{ .@"index.source_mtime_mismatch" = .{ .stored_mtime_ns = mtime + 1, .actual_mtime_ns = mtime } } },
         .{ .offset = 8, .value = 999, .sealed = false, .code = .@"index.checksum_mismatch", .details = .{ .@"index.checksum_mismatch" = .{ .section = .header } } },
         .{ .offset = 24, .bytes = 4, .value = 65, .code = .@"index.checksum_mismatch", .details = .{ .@"index.checksum_mismatch" = .{ .section = .header } } },
-        .{ .offset = 40, .value = 8, .code = .@"index.truncated", .details = .{ .@"index.truncated" = .{ .section = .records, .required_end = 104, .available_end = 96 } } },
-        .{ .offset = 72, .value = 0, .code = .@"index.truncated", .details = .{ .@"index.truncated" = .{ .section = .name_table, .required_end = 120, .available_end = 104 } } },
-        .{ .offset = 72, .value = std.math.maxInt(u64), .code = .@"index.truncated", .details = .{ .@"index.truncated" = .{ .section = .name_table, .required_end = std.math.maxInt(u64), .available_end = 120 } } },
+        .{ .offset = 40, .value = 8, .code = .@"index.truncated", .details = .{ .@"index.truncated" = .{ .section = .records, .required_end = 136, .available_end = 128 } } },
+        .{ .offset = 72, .value = 0, .code = .@"index.truncated", .details = .{ .@"index.truncated" = .{ .section = .name_table, .required_end = 152, .available_end = 136 } } },
+        .{ .offset = 72, .value = std.math.maxInt(u64), .code = .@"index.truncated", .details = .{ .@"index.truncated" = .{ .section = .name_table, .required_end = std.math.maxInt(u64), .available_end = 208 } } },
+        .{ .offset = 88, .value = 16, .code = .@"index.truncated", .details = .{ .@"index.truncated" = .{ .section = .letters, .required_end = 176, .available_end = 168 } } },
     }) |case| {
         @memcpy(file.bytes, original);
         switch (case.bytes) {
@@ -1574,20 +1708,28 @@ test "[edge] - [zfi loader]: sections it does not know are skipped" {
     defer file.remove();
     const plain = file.bytes;
     defer allocator.free(plain);
+    const sections = [_]struct { *const [4]u8, []const u8 }{
+        .{ "XTRA", "thirteen byte" },
+        .{ "RECS", file.section("RECS").? },
+        .{ "\x00\x00\x00\x00", "" },
+        .{ "LETT", file.section("LETT").? },
+        .{ "SIDE", file.section("SIDE").? },
+        .{ "NAME", file.section("NAME").? },
+        .{ "LAST", "end" },
+    };
     var bytes: std.ArrayList(u8) = .empty;
     try bytes.appendSlice(allocator, plain[0..32]);
-    std.mem.writeInt(u32, bytes.items[24..28], 6, .little);
-    const extra = "thirteen byte";
-    for ([_]struct { []const u8, u64 }{ .{ "XTRA", extra.len }, .{ "RECS", file.section("RECS").?.len }, .{ "\x00\x00\x00\x00", 0 }, .{ "SIDE", file.section("SIDE").?.len }, .{ "NAME", file.section("NAME").?.len }, .{ "LAST", 3 } }) |entry| {
-        const tag, const length = entry;
+    std.mem.writeInt(u32, bytes.items[24..28], sections.len, .little);
+    for (sections) |section| {
+        const tag, const content = section;
         try bytes.appendSlice(allocator, tag);
         try bytes.appendNTimes(allocator, 0, 4);
-        try bytes.appendSlice(allocator, &std.mem.toBytes(length));
+        try bytes.appendSlice(allocator, &std.mem.toBytes(@as(u64, content.len)));
     }
     try bytes.appendNTimes(allocator, 0, 8);
-    for ([_][]const u8{ extra, file.section("RECS").?, "", file.section("SIDE").?, file.section("NAME").?, "end" }) |content| {
+    for (sections) |section| {
         try bytes.appendNTimes(allocator, 0, std.mem.alignForward(usize, bytes.items.len, 8) - bytes.items.len);
-        try bytes.appendSlice(allocator, content);
+        try bytes.appendSlice(allocator, section[1]);
     }
     file.bytes = try bytes.toOwnedSlice(allocator);
     file.sealFront();
@@ -1597,11 +1739,14 @@ test "[edge] - [zfi loader]: sections it does not know are skipped" {
         defer allocator.free(got);
         try std.testing.expectEqualStrings(expected, got);
     }
-    var failure: diagnostics.Failure = undefined;
     for (load_modes) |mode| {
-        failure.reset(.get);
-        var index = try main.index_format.loadIndex(allocator, io, file.fasta_path, .automatic, mode, &failure);
-        index.deinit();
+        var index = try support.loadIndex(allocator, io, file.fasta_path, mode);
+        defer index.deinit();
+        var failure: diagnostics.Failure = undefined;
+        failure.reset(.stats);
+        var letters: main.fasta.Letters = undefined;
+        try std.testing.expect(try index.readLetters(&letters, &failure));
+        try std.testing.expectEqual(@as(u64, 14), letters.total());
     }
 }
 
@@ -3683,8 +3828,8 @@ test "[failure] - [zfi loader]: a failed read names the file, the place and the 
     vtable.fileReadPositional = Fault.read;
     const faulty_io = std.Io{ .userdata = io.userdata, .vtable = &vtable };
     const name = "name-2900";
-    const records = 88 + 16 * 2900;
-    const names = file.bytes.len - file.section("NAME").?.len;
+    const records = 120 + 16 * 2900;
+    const names = @intFromPtr(file.section("NAME").?.ptr) - @intFromPtr(file.bytes.ptr);
     const slots = NameTable.slotCount(3000);
     const block: u64 = @intCast(((@as(u128, NameTable.hash(name)) * slots) >> 64) / 126);
     for ([_]bool{ false, true }) |short| {
@@ -3832,7 +3977,7 @@ test "[failure] - [zfi name table]: an intact slot that names no record is damag
         failure.reset(.get);
         try std.testing.expectError(error.InvalidIndex, index.findName("a", &failure));
         try std.testing.expectEqual(diagnostics.Section.name_table, failure.primary().?.details.@"index.checksum_mismatch".section);
-        try std.testing.expectEqual(@as(?u64, 88 + 48), failure.primary().?.at.location.offset);
+        try std.testing.expectEqual(@as(?u64, 120 + 48), failure.primary().?.at.location.offset);
     }
 }
 

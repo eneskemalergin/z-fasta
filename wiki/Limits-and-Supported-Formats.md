@@ -43,16 +43,16 @@ Three decisions rest on a sample of the sequence, not on all of it:
 
 ## Memory
 
-Sequence passes through buffers of a fixed size, so the length of a chromosome does not matter: every command handles one record of 30 million bases in under 1 MiB. Memory follows the number of records instead. These peaks were measured on Linux, on files whose records have four bases each, so that names outweigh sequence:
+Sequence passes through buffers of a fixed size, so the length of a chromosome does not matter: every command handles one record of 30 million bases in 1 MiB or less. Memory follows the number of records instead. These peaks were measured on Linux, on files whose records have four bases each, so that names outweigh sequence:
 
 | Command                        | 1 million records, 14 MB | 4 million records, 59 MB |
 | ------------------------------ | -----------------------: | -----------------------: |
-| `get`, one record              |                  0.6 MiB |                  0.6 MiB |
+| `get`, one record              |                  0.8 MiB |                  0.8 MiB |
 | `index --emit-fai`             |                  0.9 MiB |                  0.9 MiB |
-| `stats`                        |                    5 MiB |                   16 MiB |
+| `stats`                        |                    4 MiB |                   16 MiB |
 | `validate`                     |                   19 MiB |                   72 MiB |
 | `validate`, from a pipe        |                   33 MiB |                  133 MiB |
-| `validate --index`             |                   24 MiB |                   91 MiB |
+| `validate --index`             |                   23 MiB |                   89 MiB |
 | `index`                        |                    6 MiB |                   20 MiB |
 
 - `validate` remembers every name to find repeats, at about 18 bytes each. From a pipe it keeps the names themselves too. `--max-name-memory` sets a cap ([Validation and repair](Validation-and-Repair#memory)).

@@ -631,3 +631,33 @@ test "[cli] - [stats]: a gapped nucleotide alignment classifies as nucleotide" {
     const report = try runStatsAndCapture(allocator, path);
     try std.testing.expect(std.mem.find(u8, report, "  type: nucleotide") != null);
 }
+
+test "[integration] - [stats]: a .zfi answers without a look at the sequence, and must agree with itself" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var file = try support.ZfiFile.create(allocator, "stats-from-index", ">a\nACGT\nacgn\n>b\nCC\n");
+    defer file.remove();
+    const before = try runStatsAndCapture(allocator, file.fasta_path);
+    try std.testing.expect(std.mem.find(u8, before, "  c: 4 40.00%\n") != null);
+    try std.testing.expect(std.mem.find(u8, before, "  lowercase: 4 40.00%\n") != null);
+
+    const cwd = std.Io.Dir.cwd();
+    const written = (try cwd.statFile(io, file.fasta_path, .{})).mtime;
+    try cwd.writeFile(io, .{ .sub_path = file.fasta_path, .data = ">a\nTTTT\nTTTT\n>b\nTT\n" });
+    try cwd.setTimestamps(io, file.fasta_path, .{ .modify_timestamp = .{ .new = written } });
+    try std.testing.expectEqualStrings(before, try runStatsAndCapture(allocator, file.fasta_path));
+
+    file.section("LETT").?[16] += 1;
+    try file.save();
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "stats", file.fasta_path }, .@"index.checksum_mismatch");
+    try support.expectCliSuccess(allocator, &.{ ZFASTA_BIN, "get", file.fasta_path, "b" }, ">b\nTT\n");
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", file.fasta_path, "b", "--rc" }, .@"index.checksum_mismatch");
+    file.sealSection("LETT");
+    try file.save();
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "stats", file.fasta_path }, .@"pair.total_length_mismatch");
+    const empty = main.index_format.ZfiRecord.encode(.{ .header_offset = 0, .seq_len = 0, .shape = .{ .lines = .{ .gap = 3, .line_bases = 4, .crlf = false } } }).?;
+    file.section("RECS").?[0..16].* = std.mem.toBytes(empty);
+    try file.save();
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "stats", file.fasta_path }, .@"index.zero_sequence_length");
+}

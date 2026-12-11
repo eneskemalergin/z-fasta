@@ -102,10 +102,12 @@ Uniform records in the same file still use the sum. Only the uneven ones carry a
 - 16 bytes for each record: where its header is, how many bases it has, and its line shape
 - a table that leads from a name to the first record with that name, about 5 bytes per record
 - a side table for each uneven record: 16 bytes, and 24 more for each run of equal lines
+- how often each letter occurs in the whole file, and how many are lower case: 8 bytes per letter
+- for a file of nucleotides, where each run of `N` is: 16 bytes per run
 
 It does not hold the names. The table says which record should have the name you ask for, and z-fasta reads that record's header in the FASTA to be sure. If another header is there, the index belongs to another version of the file, and the command stops with `pair.header_mismatch`.
 
-`get` reads only the parts that lead to the records you ask for, so opening the index of a large assembly costs about as much as opening a small one. Every part carries a check number, and a part with a changed byte stops the command that reads it with `index.checksum_mismatch`, before it can point at a wrong base. The layout is little-endian and carries a version number, and a version this z-fasta does not know is refused with `index.unsupported_version` instead of guessed at. Rebuilding with `z-fasta index` is the fix.
+`get` reads only the parts that lead to the records you ask for, so opening the index of a large assembly costs about as much as opening a small one. Every part carries a check number, and a part with a changed byte stops the command that reads it with `index.checksum_mismatch`, before it can point at a wrong base. [`stats`](Statistics) needs the lengths and the letters, and reads no sequence at all. The layout is little-endian and carries a version number, and a version this z-fasta does not know is refused with `index.unsupported_version` instead of guessed at. Rebuilding with `z-fasta index` is the fix.
 
 ## Which index is used
 

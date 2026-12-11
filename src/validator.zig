@@ -605,6 +605,7 @@ const Pair = struct {
     catalog: ?index_format.LoadedIndex = null,
     lookup: ?Lookup = null,
     scanner: fasta.RecordScannerWith(ScanDiag),
+    letters: ?*fasta.LetterCounter = null,
     fed: u64 = 0,
     taken_in_order: usize = 0,
     matched: u64 = 0,
@@ -624,8 +625,11 @@ const Pair = struct {
         try stream.open(allocator, io, fasta_path, selection, failure);
         errdefer stream.close();
         const format: diagnostics.Format = if (stream.index.source == .zfi) .zfi else .fai;
+        const letters = if (format == .zfi) allocator.create(fasta.LetterCounter) catch return outOfMemory(failure, .reader_buffer) else null;
+        errdefer if (letters) |counter| allocator.destroy(counter);
+        if (letters) |counter| counter.* = .{ .allocator = allocator, .n_runs = .empty };
         const name_table = if (stream.recordCount()) |count|
-            index_format.NameTable.Builder.init(allocator, count) catch return failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = .name_map } }, .stage = .allocate, .at = .{ .source = .zfi }, .cause = .{ .zig = error.OutOfMemory } })
+            index_format.NameTable.Builder.init(allocator, count) catch return outOfMemory(failure, .name_map)
         else
             null;
         self.* = .{
@@ -636,12 +640,22 @@ const Pair = struct {
             .selection = selection,
             .stream = stream,
             .name_table = name_table,
-            .scanner = .{ .allocator = allocator, .collect_side_tables = format == .zfi, .skip_long_names = true, .diag = .{ .failure = failure, .format = format } },
+            .letters = letters,
+            .scanner = .{ .allocator = allocator, .collect_side_tables = format == .zfi, .letters = letters, .skip_long_names = true, .diag = .{ .failure = failure, .format = format } },
         };
+    }
+
+    fn outOfMemory(failure: *diagnostics.Failure, role: diagnostics.AllocationRole) diagnostics.Error {
+        @branchHint(.cold);
+        return failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = role } }, .stage = .allocate, .at = .{ .source = .zfi }, .cause = .{ .zig = error.OutOfMemory } });
     }
 
     fn deinit(self: *Pair) void {
         if (self.name_table) |*table| table.deinit(self.allocator);
+        if (self.letters) |letters| {
+            letters.deinit();
+            self.allocator.destroy(letters);
+        }
         self.stream.close();
         self.allocator.destroy(self.stream);
         self.scanner.name.deinit(self.allocator);
@@ -1350,9 +1364,18 @@ const Scan = struct {
         pair.head = null;
         while (try pair.stream.next()) |entry| self.countMissingEntry(entry.offset, entry.ordinal, entry.name);
         if (pair.name_table) |*table| {
-            if (pair.matched != pair.stream.recordCount().?) return;
-            if (try pair.stream.nameTableDifference(table.finish())) |at| self.countIndexFinding(.{ .@"pair.section_mismatch" = .{ .section = .name_table } }, at, null);
+            if (pair.matched != pair.stream.recordCount().? or self.report.finding(.@"pair.record_missing_from_index").occurrences != 0) return;
+            var letters = index_format.EncodedLetters{};
+            letters.encode(pair.letters.?.finish());
+            const n_runs = if (pair.letters.?.n_runs) |runs| std.mem.sliceAsBytes(runs.items) else null;
+            self.countSectionFinding(.name_table, try pair.stream.nameTableDifference(table.finish()));
+            self.countSectionFinding(.letters, try pair.stream.sectionDifference(.letters, letters.checkedBytes()));
+            self.countSectionFinding(.n_runs, try pair.stream.sectionDifference(.n_runs, n_runs));
         }
+    }
+
+    fn countSectionFinding(self: *Scan, section: diagnostics.Section, difference: ?diagnostics.Reference) void {
+        if (difference) |at| self.countIndexFinding(.{ .@"pair.section_mismatch" = .{ .section = section } }, at, null);
     }
 
     fn countMissingEntry(self: *Scan, offset: u64, ordinal: u64, name: []const u8) void {

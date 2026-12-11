@@ -1,6 +1,6 @@
 # Statistics
 
-`stats` answers what an assembly or a proteome looks like as a whole: how many sequences, how long, how evenly spread, and made of what. It reads the index for the lengths and every base for the composition.
+`stats` answers what an assembly or a proteome looks like as a whole: how many sequences, how long, how evenly spread, and made of what. A `.zfi` already holds the lengths and the letter counts, so the report takes milliseconds, whatever the size of the genome. With a `.fai`, which holds only the lengths, `stats` reads every base once.
 
 <!-- file: contigs.fa -->
 ```text
@@ -161,7 +161,7 @@ $ z-fasta stats assembly-b.fa > b.txt
 $ diff a.txt b.txt
 ```
 
-Before it prints, `stats` checks that the symbols it counted add up to the lengths in the index. If they do not, the index does not fit the file, and it fails instead of reporting numbers that look right.
+Before it prints, `stats` checks that the letters add up to the lengths. If they do not, the index does not fit the file, and it fails instead of reporting numbers that look right. With a `.zfi` the report describes the FASTA as it was indexed, so the rules for [stale indexes](Index-Formats#stale-indexes) hold here too.
 
 ## Related pages
 
