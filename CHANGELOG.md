@@ -28,6 +28,10 @@ All notable changes to z-fasta are documented here. The format follows [Keep a C
 
 - **Diagnostic codes for parts a `.zfi` no longer has:** `index.arithmetic_overflow`, `index.name_blob_out_of_bounds`, `index.name_footer_missing`, `index.name_out_of_bounds`, `index.name_table_invalid`, and the ten `index.side_` codes that `index.side_table_invalid` and `index.checksum_mismatch` replace. `index.record_count_limit_exceeded` loses `limit_role`, which had one value left.
 
+### Fixed
+
+- **`validate`** names a line that starts with `;` as a comment (`fasta.comment_line`, an error), and no longer counts its letters as sequence or lets them decide between nucleotide and protein. `--fix` wrote the comment's text in front of the bases; it now refuses the file, as it does for text before the first header.
+
 ## [0.4.3] - 2026-12-09
 
 `index` needs less memory for files with many records, and `validate` is faster on short sequence lines. The wiki is rewritten, and the benchmarks are built anew. Index files stay valid, and the output of every command is the same as in 0.4.2, except for one prefix of UniProt names.

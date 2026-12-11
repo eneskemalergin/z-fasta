@@ -1,13 +1,13 @@
 //! Validates FASTA for `z-fasta validate` in one streaming pass through a fixed buffer; `--fix`
-//! writes the repaired copy during the same pass. Rules follow `fasta.zig`; a line ends at LF or
-//! CRLF. Each finding code keeps an exact count, its affected records, and its first occurrence.
-//! Memory is the buffer, one identifier, and the duplicate-name set (a fingerprint and an offset
-//! per name on a file). The alphabet comes from the first 100,000 symbols unless set.
-//! `--fix` wraps at a fixed width, refuses content it cannot keep, and publishes atomically, from
-//! a regular file only if it is unchanged; after a failed `repair` the caller discards the output,
-//! and a failed `validate` reports what it examined. `--index` runs `index`'s scanner on the same
-//! windows: a `.zfi` is compared in file order, then its name table; a `.fai` by name. `Pair` must
-//! not move once open, and the name set starts only once `Scan` has its final address.
+//! writes the repaired copy during the same pass. Rules follow `fasta.zig`, but a line that starts
+//! with `;` is a comment unless a custom alphabet holds `;`. A line ends at LF or CRLF. Each code
+//! keeps an exact count, its records, and its first occurrence. Memory is the buffer, one
+//! identifier, and the duplicate-name set (a fingerprint and an offset per name on a file). The
+//! alphabet comes from the first 100,000 symbols unless set. `--fix` refuses content it cannot keep
+//! and publishes atomically, from a regular file only if it is unchanged; after a failed `repair`
+//! the caller discards the output. `--index` runs `index`'s scanner on the same windows: a `.zfi` is
+//! compared in file order, then its other sections; a `.fai` by name. `Pair` must not move once
+//! open, and the name set starts only once `Scan` has its final address.
 
 const std = @import("std");
 
@@ -185,6 +185,7 @@ const UTF8_BOM = "\xEF\xBB\xBF";
 const REPORT_CODES = [_]diagnostics.Code{
     .@"fasta.no_records",
     .@"fasta.content_before_header",
+    .@"fasta.comment_line",
     .@"fasta.header_control_byte",
     .@"fasta.sequence_control_byte",
     .@"fasta.sequence_header_marker",
@@ -319,6 +320,7 @@ fn fixBlocker(report: *const Report) ?FixBlocker {
     if (report.finding(.@"fasta.no_records").occurrences != 0) return .{ .blocker = .{ .no_records = {} }, .at = .{ .source = .fasta } };
     var best: ?FixBlocker = null;
     if (report.finding(.@"fasta.content_before_header").first) |first| keepEarliest(&best, .{ .content_before_header = first.details.@"fasta.content_before_header" }, first.at);
+    if (report.finding(.@"fasta.comment_line").first) |first| keepEarliest(&best, .{ .comment_line = {} }, first.at);
     if (report.finding(.@"fasta.header_control_byte").first) |first| keepEarliest(&best, .{ .header_control_byte = first.details.@"fasta.header_control_byte" }, first.at);
     if (report.finding(.@"fasta.sequence_control_byte").first) |first| keepEarliest(&best, .{ .sequence_control_byte = first.details.@"fasta.sequence_control_byte" }, first.at);
     if (report.finding(.@"fasta.sequence_header_marker").first) |first| keepEarliest(&best, .{ .sequence_header_marker = {} }, first.at);
@@ -475,7 +477,7 @@ const Record = struct {
 };
 
 const Line = struct {
-    kind: enum { start, preamble, header, sequence } = .start,
+    kind: enum { start, preamble, comment, header, sequence } = .start,
     start: u64 = 0,
     len: u64 = 0,
     content_at: ?u64 = null,
@@ -755,6 +757,7 @@ const Scan = struct {
     pending_name: ?u32 = null,
     file: ?NameSource,
     classes: [256]u8,
+    semicolon_is_symbol: bool,
     fast_after_choice: FastSet,
     fast: FastSet = .none,
     chosen: ?u1 = null,
@@ -811,6 +814,7 @@ const Scan = struct {
             },
             .names = .stopped,
             .budget = if (rules.max_name_bytes) |limit| .{ .child = allocator, .limit = limit } else null,
+            .semicolon_is_symbol = if (rules.custom_alphabet) |custom| std.mem.findScalar(u8, custom, ';') != null else false,
         };
         if (rules.custom_alphabet != null or rules.alphabet != .auto) self.chooseAlphabet(0);
         return self;
@@ -920,17 +924,16 @@ const Scan = struct {
                     i += 1;
                     continue;
                 }
-                if (self.record.ordinal == 0) {
-                    self.line = .{ .kind = .preamble, .start = at };
-                } else {
+                const kind: @FieldType(Line, "kind") = if (data[i] == ';' and !self.semicolon_is_symbol) .comment else if (self.record.ordinal == 0) .preamble else .sequence;
+                if (kind == .sequence) {
                     const lines = self.denseLines(data, i);
                     if (lines != 0) {
                         try self.takeDenseLines(data[i..], at, lines);
                         i += lines * @as(usize, @intCast(self.record.width.? + self.endingBytes()));
                         continue;
                     }
-                    self.line = .{ .kind = .sequence, .start = at };
                 }
+                self.line = .{ .kind = kind, .start = at };
             }
             const lf = std.mem.indexOfScalarPos(u8, data, i, '\n') orelse data.len;
             if (lf == data.len) {
@@ -971,7 +974,7 @@ const Scan = struct {
             .plain_dna => fasta.countDenseLines(fasta.PlainDna, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
             .plain_rna => fasta.countDenseLines(fasta.PlainRna, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
             .protein => fasta.countDenseLines(fasta.ProteinSymbols, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
-            .any => fasta.countDenseLines(fasta.Bases, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
+            .any => linesBeforeComment(fasta.countDenseLines(fasta.Bases, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines), data[i..], @intCast(line_bytes)),
         };
         self.dense_block_lines = run.block_lines;
         return run.lines;
@@ -1015,6 +1018,7 @@ const Scan = struct {
     fn content(self: *Scan, bytes: []const u8, at: u64) diagnostics.Error!void {
         switch (self.line.kind) {
             .start => unreachable,
+            .comment => {},
             .preamble => {
                 if (self.line.content_at == null) {
                     for (bytes, 0..) |byte, index| {
@@ -1157,6 +1161,7 @@ const Scan = struct {
             .preamble => if (self.line.content_at) |index| {
                 self.count(.{ .@"fasta.content_before_header" = .{ .content_bytes = .{ .exact = self.line.len } } }, self.fileAt(self.line.start + index));
             },
+            .comment => self.count(.{ .@"fasta.comment_line" = {} }, self.recordAt(self.line.start)),
             .header => try self.endHeader(),
             .sequence => self.endSequenceLine(ending),
         }
@@ -1473,6 +1478,11 @@ const Scan = struct {
         return self.failure.fail(.{ .details = .{ .@"io.write_failed" = {} }, .stage = .write, .at = .{ .source = .output }, .cause = .{ .zig = cause } });
     }
 };
+
+fn linesBeforeComment(run: fasta.DenseRun, data: []const u8, line_bytes: usize) fasta.DenseRun {
+    for (0..run.lines) |line| if (data[line * line_bytes] == ';') return .{ .lines = line, .block_lines = run.block_lines };
+    return run;
+}
 
 const FIRST_DEFINITION_BUFFER_BYTES = 64 * 1024;
 

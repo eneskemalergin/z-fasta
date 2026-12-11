@@ -834,6 +834,7 @@ fn message(code: diagnostics.Code) []const u8 {
         .@"input.unsupported_format" => "Input uses a compressed format that is not accepted here.",
         .@"fasta.no_records" => "No FASTA records were found.",
         .@"fasta.content_before_header" => "Content appears before the first FASTA header.",
+        .@"fasta.comment_line" => "Line is a ';' comment, which most tools refuse or read as sequence.",
         .@"fasta.header_control_byte" => "Header contains a prohibited control byte.",
         .@"fasta.sequence_header_marker" => "Sequence line contains '>', which starts a header at a line start.",
         .@"fasta.sequence_control_byte" => "Sequence contains a prohibited control byte.",

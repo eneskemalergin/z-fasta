@@ -139,6 +139,7 @@ fn largeInput(allocator: std.mem.Allocator, random: std.Random, protein: bool) !
             const start = out.items.len;
             for (0..len) |_| try out.append(allocator, alphabet[random.uintLessThan(usize, alphabet.len)]);
             if (random.uintLessThan(u8, 25) == 0) out.items[start + random.uintLessThan(usize, len)] = odd[random.uintLessThan(usize, odd.len)];
+            if (random.uintLessThan(u8, 40) == 0) out.items[start] = ';';
             try out.appendSlice(allocator, if (random.uintLessThan(u8, 100) == 0) "\r\n" else eol);
         }
     }
@@ -321,6 +322,26 @@ test "[unit] - [validate report]: counts sequence and format codes in their unit
     try std.testing.expectEqual(reporting.Validation.Examined{ .bytes = 61, .lines = 10, .records = 2, .records_completed = 2, .symbols = 40 }, report.examined);
     try std.testing.expectEqual(@as(u64, 2), report.records_with_errors);
     try std.testing.expectEqual(@as(u64, 2), report.records_with_warnings);
+}
+
+test "[unit] - [validate report]: names comment lines and leaves their text out of the symbols" {
+    const allocator = std.testing.allocator;
+    const data = ";made by export\n>p\nMKWVLL\n;NOTE AAAAAAAAAAAA\nMKWV\n>q\n;\nEFIL\n";
+    for ([_]validator.Rules{ .{}, .{ .alphabet = .protein }, .{ .alphabet = .any }, .{ .custom_alphabet = "EFIKLMVW" } }) |rules| {
+        const report = try reportBytes(allocator, data, rules);
+        defer allocator.destroy(report);
+        try expectFindings(report, &.{
+            .{ .code = .@"fasta.comment_line", .occurrences = 3, .records = 2, .offset = 0, .line = 1, .column = 1, .record = null },
+        });
+        try std.testing.expectEqual(@as(u64, 14), report.examined.symbols);
+        try std.testing.expectEqual(@as(u64, 8), report.examined.lines);
+        if (report.alphabet.sample) |sample| try std.testing.expectEqual(@as(u32, 14), sample.symbols);
+        try std.testing.expectEqual(@as(u8, 1), report.status(false, false));
+    }
+    const symbol = try reportBytes(allocator, ">a\nACGT\n;CGT\n", .{ .custom_alphabet = "ACGT;" });
+    defer allocator.destroy(symbol);
+    try expectFindings(symbol, &.{});
+    try std.testing.expectEqual(@as(u64, 8), symbol.examined.symbols);
 }
 
 test "[edge] - [validate report]: repeated findings in one record count the record once" {
@@ -687,7 +708,7 @@ test "[property] - [validate alphabet]: an explicit alphabet does not depend on 
 test "[property] - [validate scan]: explicit vector checks agree with the per-byte path" {
     const allocator = std.testing.allocator;
     var everything: [223]u8 = undefined;
-    for (&everything, 0x21..) |*byte, value| byte.* = @intCast(value);
+    for (&everything, 0x21..) |*byte, value| byte.* = @intCast(if (value == ';') 'A' else value);
     var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     const Case = struct { protein: bool, alphabet: validator.Alphabet, symbols: []const u8 };
     const cases = [_]Case{
@@ -826,7 +847,7 @@ test "[unit] - [validate fix]: rewrites layout and keeps headers and symbols" {
 }
 
 test "[failure] - [validate fix]: refuses what it cannot keep" {
-    for ([_][]const u8{ "junk\n>a\nAC\n", ">a\x01\nAC\n", ">a\nA\x00C\n", "", "  \n" }) |data| {
+    for ([_][]const u8{ "junk\n>a\nAC\n", ";note\n>a\nAC\n", ">a\n;note\nAC\n", ">a\x01\nAC\n", ">a\nA\x00C\n", "", "  \n" }) |data| {
         try std.testing.expectError(error.RepairRefused, repairBytes(std.testing.allocator, data, 60));
     }
 }
@@ -1090,6 +1111,12 @@ test "[cli] - [validate fix]: refuses blocked rewrites and keeps the destination
         \\1 error in 1 code, 0 warnings in 0 codes; 0 of 1 record with errors, 0 with warnings
         \\error [fasta.content_before_header] 1 line; first at line 1 column 1: Content appears before the first FASTA header. content_bytes=4
         \\complete: examined 16 bytes, 3 lines, 1 record, 4 symbols; nucleotide alphabet chosen from 4 symbols
+        \\
+        },
+        .{ .data = ">a\nACGT\n;a note\nAC\n", .report =
+        \\1 error in 1 code, 0 warnings in 0 codes; 1 of 1 record with errors, 0 with warnings
+        \\error [fasta.comment_line] 1 line in 1 record; first at line 3 column 1, record 1 "a": Line is a ';' comment, which most tools refuse or read as sequence.
+        \\complete: examined 19 bytes, 4 lines, 1 record, 6 symbols; nucleotide alphabet chosen from 6 symbols
         \\
         },
         .{ .data = ">a\x01\nAC\n", .report =

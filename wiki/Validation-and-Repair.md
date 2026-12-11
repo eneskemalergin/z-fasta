@@ -72,6 +72,7 @@ An error means that a command, or another tool, will refuse the file or read it 
 | ------------------------------ | ------------------------------------------------------- |
 | `fasta.no_records`             | the file holds no header                                |
 | `fasta.content_before_header`  | text before the first `>`                               |
+| `fasta.comment_line`           | a line that starts with `;`, an old form of comment     |
 | `fasta.empty_identifier`       | nothing between `>` and the first space                 |
 | `fasta.duplicate_identifier`   | a name already used by an earlier record                |
 | `fasta.identifier_too_long`    | a name over 65,535 bytes, which no index can hold       |
@@ -108,7 +109,7 @@ complete: examined 9 bytes, 2 lines, 1 record, 4 symbols; dna alphabet
 - `--type dna` accepts the IUPAC codes without `U`, and `--type rna` the same codes with `U` in place of `T`. The automatic nucleotide alphabet accepts both letters.
 - `--type protein` accepts the 26 letters, `*` for a stop, and `-` for a gap.
 - `--type any` accepts every symbol and still checks everything else.
-- `--custom-alphabet` takes the exact bytes to accept, and here case matters. An aligned DNA file is the usual reason. A gap is not a nucleotide code, so a few of them are reported as errors, and many of them make the file pass for protein:
+- `--custom-alphabet` takes the exact bytes to accept, and here case matters. A line that starts with `;` is a comment unless this alphabet holds `;`. An aligned DNA file is the usual reason. A gap is not a nucleotide code, so a few of them are reported as errors, and many of them make the file pass for protein:
 
 ```console
 $ printf '>a\nACG--T\n>b\nACGTTT\n' | z-fasta validate --custom-alphabet ACGTN- -
@@ -169,6 +170,7 @@ The copy goes to the file named by `-o`, which cannot be the input, whether by a
 **Some files are refused**, with `repair.blocked`, because a copy could not keep what they hold:
 
 - text before the first header, which belongs to no record
+- a `;` comment line, whose text is no sequence and has no place in the copy
 - a control byte in a header or a sequence line
 - a `>` in the middle of a sequence line, which new wrapping could turn into a header
 - no records at all

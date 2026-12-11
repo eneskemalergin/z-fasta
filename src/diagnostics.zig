@@ -417,6 +417,7 @@ pub const UnknownIdentity = struct { input: SourceId, output: SourceId };
 pub const Blocker = union(enum) {
     no_records: void,
     content_before_header: Preamble,
+    comment_line: void,
     header_control_byte: ControlByte,
     sequence_control_byte: ControlByte,
     sequence_header_marker: void,
@@ -425,6 +426,7 @@ pub const Blocker = union(enum) {
         return switch (self.*) {
             .no_records => .@"fasta.no_records",
             .content_before_header => .@"fasta.content_before_header",
+            .comment_line => .@"fasta.comment_line",
             .header_control_byte => .@"fasta.header_control_byte",
             .sequence_control_byte => .@"fasta.sequence_control_byte",
             .sequence_header_marker => .@"fasta.sequence_header_marker",
@@ -467,6 +469,7 @@ pub const Details = union(enum(u8)) {
     @"input.unsupported_format": UnsupportedFormat,
     @"fasta.no_records": void,
     @"fasta.content_before_header": Preamble,
+    @"fasta.comment_line": void,
     @"fasta.header_control_byte": ControlByte,
     @"fasta.sequence_control_byte": ControlByte,
     @"fasta.sequence_header_marker": void,
@@ -840,6 +843,7 @@ fn describeCode(code: Code) Metadata {
         .@"input.unsupported_format" => describe(code, .structure, .failure, .none, .correct_data, error.InvalidFasta),
         .@"fasta.no_records" => describe(code, .structure, .finding, .file, .correct_data, error.InvalidFasta),
         .@"fasta.content_before_header" => describe(code, .structure, .finding, .line, .correct_data, error.InvalidFasta),
+        .@"fasta.comment_line" => describe(code, .structure, .finding, .line, .correct_data, error.InvalidFasta),
         .@"fasta.header_control_byte" => describe(code, .structure, .finding, .byte, .correct_data, error.InvalidFasta),
         .@"fasta.sequence_control_byte" => describe(code, .structure, .finding, .byte, .correct_data, error.InvalidFasta),
         .@"fasta.sequence_header_marker" => warning(code, .structure, .byte),
