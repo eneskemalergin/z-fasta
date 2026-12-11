@@ -111,7 +111,7 @@ try testing.expectEqualStrings(">a desc\nACGT\nACG\n>a\nAC?\n", output.written()
 - `buffer` is the read window; the CLI uses `validation.READ_BUFFER_BYTES` (256 KiB). Results do not depend on its size.
 - `Report` is a fixed-size value of about 18 KiB, so allocate it rather than placing it on a small stack. `report.finding(code)` gives a code's occurrences, records, and first occurrence; `report.status(strict, repaired)` gives the CLI's exit status.
 - Pass a `validation.NameSource` (the `io`, the open file, and its size) when the input is a file: the duplicate check then keeps a fingerprint and an offset per identifier and re-reads names from the file. With `null`, it copies the identifiers.
-- `repair` writes the copy to any writer, wrapped at the given width, in the same pass. On any error, including `repair.blocked`, discard what the writer received.
+- `repair` writes the copy to any writer, wrapped at the given width, in the same pass. `report.copy` then says what the copy changed. On any error, including `repair.blocked`, it is null; discard what the writer received.
 - The index comparison (`validate --index`) is CLI-only for now.
 
 ## Related pages

@@ -165,6 +165,22 @@ complete: examined 70 bytes, 5 lines, 3 records, 26 symbols; nucleotide alphabet
 
 The report describes the input. The exit status leaves out the layout warnings, since the copy no longer has them; here it is 1 because of the two errors, which the copy still holds. Check the copy before you use it. Headers are copied byte for byte, and sequence lines are wrapped at 60 symbols, or at the number `--width` gives.
 
+The last line of the report says what the copy changed, and that can be more than the warnings name. CRLF line endings, blank lines before the first header, and even lines of another width are nothing to warn about, but the copy does not keep them:
+
+```console
+$ tail -1 report.txt
+copy wrapped at 60: 1 record rewrapped, 1 blank line removed, 1 line stripped of whitespace, final newline added
+$ printf '\r\n>chr1\r\nACGTAC\r\nGTAC\r\n' > windows.fa
+$ z-fasta validate --fix -o unix.fa windows.fa
+OK windows.fa: no findings
+complete: examined 23 bytes, 4 lines, 1 record, 10 symbols; nucleotide alphabet chosen from 10 symbols
+copy wrapped at 60: 1 record rewrapped, 3 lines changed from CRLF to LF, 1 blank line removed
+$ z-fasta validate --fix -o same.fa unix.fa | tail -1
+copy wrapped at 60: no changes
+```
+
+`no changes` means that the copy holds the same bytes as the input.
+
 The copy goes to the file named by `-o`, which cannot be the input, whether by another path or through a symbolic link. It appears only when it is complete; until then, a file already there stays as it was.
 
 **Some files are refused**, with `repair.blocked`, because a copy could not keep what they hold:
@@ -209,6 +225,7 @@ $ z-fasta validate --json messy.fa | jq -c '.validation.codes[] | [.code, .sever
 
 - `outcome` is `clean`, `warnings`, `invalid`, or `incomplete`.
 - `completion` is `complete`, or says that the scan stopped early. It is `interrupted` after a read error or when memory runs out: the report then covers what was read, and the failure is on standard error too.
+- `copy` holds what `--fix` changed, one field for each kind of change, and is `null` when no copy was written.
 - Counts and positions are strings, so that no JSON reader rounds a large one.
 
 [Error diagnostics](Error-Diagnostics) describes the object around `validation`, which every command shares.

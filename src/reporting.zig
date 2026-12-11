@@ -32,6 +32,7 @@ pub const Validation = struct {
     invalid_symbols: *const [256]u64,
     name_budget_stop: ?BudgetStop = null,
     index: ?IndexComparison = null,
+    copy: ?Copy = null,
 
     pub const Completion = enum { complete, incomplete, interrupted };
     pub const Outcome = enum { clean, warnings, invalid, incomplete };
@@ -41,6 +42,15 @@ pub const Validation = struct {
     const Totals = struct { errors: u64 = 0, warnings: u64 = 0 };
     pub const BudgetStop = struct { budget_bytes: u64, stopped_at_record: u64 };
     pub const IndexComparison = struct { format: diagnostics.Format, entries: u64, matched: u64, omitted_duplicates: u64 };
+    pub const Copy = struct {
+        wrap_width: u64,
+        records_rewrapped: u64 = 0,
+        crlf_lines_changed: u64 = 0,
+        blank_lines_removed: u64 = 0,
+        lines_stripped_of_whitespace: u64 = 0,
+        byte_order_mark_removed: bool = false,
+        final_newline_added: bool = false,
+    };
 
     pub fn codes(self: *const Validation, severity: diagnostics.Severity) u64 {
         var count: u64 = 0;
@@ -238,6 +248,29 @@ pub fn writeValidationText(writer: *std.Io.Writer, failure: *const diagnostics.F
         if (index.omitted_duplicates != 0) try writer.print(", {d} later duplicate{s} not indexed", .{ index.omitted_duplicates, plural(index.omitted_duplicates) });
     }
     try writer.writeByte('\n');
+    if (validation.copy) |*copy| try textCopy(writer, copy);
+}
+
+fn textCopy(writer: *std.Io.Writer, copy: *const Validation.Copy) std.Io.Writer.Error!void {
+    try writer.print("copy wrapped at {d}:", .{copy.wrap_width});
+    var separator: []const u8 = " ";
+    inline for (.{
+        .{ copy.records_rewrapped, "record", "rewrapped" },
+        .{ copy.crlf_lines_changed, "line", "changed from CRLF to LF" },
+        .{ copy.blank_lines_removed, "blank line", "removed" },
+        .{ copy.lines_stripped_of_whitespace, "line", "stripped of whitespace" },
+    }) |change| if (change[0] != 0) {
+        try writer.print("{s}{d} {s}{s} {s}", .{ separator, change[0], change[1], plural(change[0]), change[2] });
+        separator = ", ";
+    };
+    inline for (.{
+        .{ copy.byte_order_mark_removed, "byte-order mark removed" },
+        .{ copy.final_newline_added, "final newline added" },
+    }) |change| if (change[0]) {
+        try writer.print("{s}{s}", .{ separator, change[1] });
+        separator = ", ";
+    };
+    try writer.writeAll(if (separator.len == 1) " no changes\n" else "\n");
 }
 
 fn escapedLen(byte: u8) usize {
@@ -446,6 +479,7 @@ fn jsonValidation(json: *std.json.Stringify, failure: *const diagnostics.Failure
     try json.endObject();
     try jsonNamedValue(json, failure, "name_budget", validation.name_budget_stop);
     try jsonNamedValue(json, failure, "index", validation.index);
+    try jsonNamedValue(json, failure, "copy", validation.copy);
     try jsonNamedValue(json, failure, "records_with_errors", validation.records_with_errors);
     try jsonNamedValue(json, failure, "records_with_warnings", validation.records_with_warnings);
     try json.objectField("codes");

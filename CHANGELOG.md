@@ -31,6 +31,7 @@ All notable changes to z-fasta are documented here. The format follows [Keep a C
 ### Fixed
 
 - **`validate`** names a line that starts with `;` as a comment (`fasta.comment_line`, an error), and no longer counts its letters as sequence or lets them decide between nucleotide and protein. `--fix` wrote the comment's text in front of the bases; it now refuses the file, as it does for text before the first header.
+- **`validate --fix`** says what the copy changed, on the last line of the report and under `copy` in the JSON. A file with CRLF line endings, or with blank lines before the first header, was reported as `no findings` although its copy differed.
 
 ## [0.4.3] - 2026-12-09
 

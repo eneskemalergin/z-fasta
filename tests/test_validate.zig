@@ -43,6 +43,10 @@ fn reportBytes(allocator: std.mem.Allocator, data: []const u8, rules: validator.
 }
 
 fn repairBytes(allocator: std.mem.Allocator, data: []const u8, width: u64) ![]u8 {
+    return (try repairCopy(allocator, data, width)).bytes;
+}
+
+fn repairCopy(allocator: std.mem.Allocator, data: []const u8, width: u64) !struct { bytes: []u8, changes: reporting.Validation.Copy } {
     const report = try allocator.create(validator.Report);
     defer allocator.destroy(report);
     const buffer = try allocator.alloc(u8, 4096);
@@ -51,8 +55,44 @@ fn repairBytes(allocator: std.mem.Allocator, data: []const u8, width: u64) ![]u8
     var output: std.Io.Writer.Allocating = .init(allocator);
     errdefer output.deinit();
     var failure: diagnostics.Failure = undefined;
+    errdefer std.testing.expectEqual(null, report.copy) catch @panic("a failed repair described a copy");
     try validator.repair(allocator, &reader, buffer, null, .{}, width, &output.writer, report, &failure);
-    return output.toOwnedSlice();
+    return .{ .bytes = try output.toOwnedSlice(), .changes = report.copy.? };
+}
+
+fn differencesOf(allocator: std.mem.Allocator, input: []const u8, output: []const u8, width: u64) !reporting.Validation.Copy {
+    var differences = reporting.Validation.Copy{ .wrap_width = width, .byte_order_mark_removed = std.mem.startsWith(u8, input, "\xEF\xBB\xBF") };
+    var layouts: [2]std.ArrayList(std.ArrayList(usize)) = .{ .empty, .empty };
+    defer for (&layouts) |*records| {
+        for (records.items) |*lines| lines.deinit(allocator);
+        records.deinit(allocator);
+    };
+    for ([_][]const u8{ if (differences.byte_order_mark_removed) input[3..] else input, output }, &layouts, 0..) |data, *records, side| {
+        var rest = data;
+        while (rest.len != 0) {
+            const end = std.mem.findScalar(u8, rest, '\n');
+            const line = rest[0 .. end orelse rest.len];
+            rest = rest[if (end) |at| at + 1 else rest.len..];
+            const is_header = line.len != 0 and line[0] == '>';
+            var symbols: usize = 0;
+            for (line) |byte| symbols += @intFromBool(byte > ' ');
+            if (is_header) {
+                try records.append(allocator, .empty);
+            } else if (symbols != 0) try records.items[records.items.len - 1].append(allocator, symbols);
+            if (side == 1) continue;
+            if (!is_header and symbols == 0) {
+                differences.blank_lines_removed += 1;
+                continue;
+            }
+            const has_cr = end != null and line[line.len - 1] == '\r';
+            differences.crlf_lines_changed += @intFromBool(has_cr);
+            differences.final_newline_added = end == null;
+            differences.lines_stripped_of_whitespace += @intFromBool(!is_header and symbols != line.len - @intFromBool(has_cr));
+        }
+    }
+    try std.testing.expectEqual(layouts[0].items.len, layouts[1].items.len);
+    for (layouts[0].items, layouts[1].items) |before, after| differences.records_rewrapped += @intFromBool(!std.mem.eql(usize, before.items, after.items));
+    return differences;
 }
 
 fn renderJson(allocator: std.mem.Allocator, report: *const validator.Report, rules: validator.Rules) ![]u8 {
@@ -181,19 +221,22 @@ fn checkValidatorProperties(data: []const u8) !void {
     try std.testing.expectEqual(reporting.Validation.Completion.complete, report.completion);
     try std.testing.expectEqual(@as(u64, data.len), report.examined.bytes);
     try std.testing.expectEqual(report.examined.records, report.examined.records_completed);
-    const fixed = repairBytes(allocator, data, 7) catch |err| switch (err) {
+    const fixed = repairCopy(allocator, data, 7) catch |err| switch (err) {
         error.RepairRefused => return,
         else => return err,
     };
-    defer allocator.free(fixed);
-    const again = try reportBytes(allocator, fixed, .{});
+    defer allocator.free(fixed.bytes);
+    try std.testing.expectEqual(try differencesOf(allocator, data, fixed.bytes, 7), fixed.changes);
+    try std.testing.expectEqual(std.mem.eql(u8, data, fixed.bytes), std.meta.eql(fixed.changes, .{ .wrap_width = 7 }));
+    const again = try reportBytes(allocator, fixed.bytes, .{});
     defer allocator.destroy(again);
     for (again.findings) |finding| {
         if (finding.occurrences != 0) try std.testing.expect(diagnostics.metadata(finding.code).category != .format);
     }
-    const twice = try repairBytes(allocator, fixed, 7);
-    defer allocator.free(twice);
-    try std.testing.expectEqualStrings(fixed, twice);
+    const twice = try repairCopy(allocator, fixed.bytes, 7);
+    defer allocator.free(twice.bytes);
+    try std.testing.expectEqualStrings(fixed.bytes, twice.bytes);
+    try std.testing.expectEqual(reporting.Validation.Copy{ .wrap_width = 7 }, twice.changes);
 }
 
 fn checkReportAllocations(allocator: std.mem.Allocator, data: []const u8) !void {
@@ -861,6 +904,32 @@ test "[property] - [validate fix]: repairs once and keeps duplicates and invalid
     for (inputs) |data| try checkValidatorProperties(data);
 }
 
+test "[property] - [validate fix]: the report names every change of the copy, and none when the bytes are the same" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    for (0..12) |round| {
+        errdefer std.debug.print("seed={d} round={d}\n", .{ std.testing.random_seed, round });
+        const messy = try largeInput(allocator, random, round % 2 == 1);
+        defer allocator.free(messy);
+        for (messy, 0..) |*byte, i| {
+            const lone_cr = byte.* == '\r' and (i + 1 == messy.len or messy[i + 1] != '\n');
+            if (lone_cr or byte.* == ';' or (byte.* < ' ' and std.mem.findScalar(u8, "\r\n\t", byte.*) == null)) byte.* = 'A';
+        }
+        const lead = ([_][]const u8{ "", "\xEF\xBB\xBF", "\n \t\r\n", "\xEF\xBB\xBF\r\n" })[random.uintLessThan(usize, 4)];
+        const data = try std.mem.concat(allocator, u8, &.{ lead, messy });
+        defer allocator.free(data);
+        const width = ([_]u64{ 1, 7, 60, 61, 80, 1000 })[random.uintLessThan(usize, 6)];
+        const fixed = try repairCopy(allocator, data, width);
+        defer allocator.free(fixed.bytes);
+        try std.testing.expectEqual(try differencesOf(allocator, data, fixed.bytes, width), fixed.changes);
+        const twice = try repairCopy(allocator, fixed.bytes, width);
+        defer allocator.free(twice.bytes);
+        try std.testing.expectEqualStrings(fixed.bytes, twice.bytes);
+        try std.testing.expectEqual(reporting.Validation.Copy{ .wrap_width = width }, twice.changes);
+    }
+}
+
 test "[integration] - [validate fix]: preserves indexed retrieval across layout rewrites" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1049,6 +1118,7 @@ test "[cli] - [validate fix]: writes the repaired copy and reports the input" {
         \\warning [format.sequence_whitespace] 1 line in 1 record; first at line 2 column 5, record 1 "a": Sequence line contains whitespace. whitespace_bytes=1
         \\warning [format.mixed_line_endings] at line 4 column 3: File mixes LF and CRLF line endings.
         \\complete: examined 26 bytes, 5 lines, 2 records, 13 symbols; nucleotide alphabet chosen from 13 symbols
+        \\copy wrapped at 3: 1 record rewrapped, 3 lines changed from CRLF to LF, 1 line stripped of whitespace
         \\
     , .{input}), result.stdout);
     try std.testing.expectEqualStrings("", result.stderr);
@@ -1058,8 +1128,13 @@ test "[cli] - [validate fix]: writes the repaired copy and reports the input" {
     defer std.Io.Dir.cwd().deleteFile(io, warnings) catch {};
     const repaired = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ ZFASTA_BIN, "validate", "--json", "--fix", "-o", output, warnings } });
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, repaired.term);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, repaired.stdout, .{});
-    try std.testing.expectEqualStrings("warnings", parsed.value.object.get("validation").?.object.get("outcome").?.string);
+    const validation = (try std.json.parseFromSlice(std.json.Value, allocator, repaired.stdout, .{})).value.object.get("validation").?.object;
+    try std.testing.expectEqualStrings("warnings", validation.get("outcome").?.string);
+    const changes = validation.get("copy").?.object;
+    for ([_][]const u8{ "wrap_width", "records_rewrapped", "crlf_lines_changed", "blank_lines_removed", "lines_stripped_of_whitespace" }, [_][]const u8{ "60", "1", "0", "0", "1" }) |name, count| {
+        try std.testing.expectEqualStrings(count, changes.get(name).?.string);
+    }
+    try std.testing.expect(!changes.get("byte_order_mark_removed").?.bool and !changes.get("final_newline_added").?.bool);
     try std.testing.expectEqualStrings(">b\nACGTAC\n", try readTestFile(allocator, output));
 
     const strict = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ ZFASTA_BIN, "validate", "--json", "--strict", "--fix", "-o", output, warnings } });
@@ -1067,7 +1142,9 @@ test "[cli] - [validate fix]: writes the repaired copy and reports the input" {
     try std.testing.expect((try std.json.parseFromSlice(std.json.Value, allocator, strict.stdout, .{})).value.object.get("accepted").?.bool);
     const unrepaired = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ ZFASTA_BIN, "validate", "--json", "--strict", warnings } });
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, unrepaired.term);
-    try std.testing.expect(!(try std.json.parseFromSlice(std.json.Value, allocator, unrepaired.stdout, .{})).value.object.get("accepted").?.bool);
+    const report = (try std.json.parseFromSlice(std.json.Value, allocator, unrepaired.stdout, .{})).value.object;
+    try std.testing.expect(!report.get("accepted").?.bool);
+    try std.testing.expect(report.get("validation").?.object.get("copy").? == .null);
 }
 
 test "[unit] - [validate repair]: a '>' inside a sequence line is reported and blocks repair" {
@@ -1337,11 +1414,8 @@ test "[cli] - [validate]: reads standard input" {
         \\complete: examined 15 bytes, 4 lines, 2 records, 6 symbols; nucleotide alphabet chosen from 6 symbols
         \\
     ;
-    const runs = [_][]const []const u8{
-        &.{ ZFASTA_BIN, "validate", "-" },
-        &.{ ZFASTA_BIN, "validate", "--fix", "-o", output, "-" },
-    };
-    for (runs) |argv| try support.expectCliStdinResult(allocator, argv, data, 1, report, "");
+    try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "validate", "-" }, data, 1, report, "");
+    try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "validate", "--fix", "-o", output, "-" }, data, 1, report ++ "copy wrapped at 60: 1 line stripped of whitespace\n", "");
     try std.testing.expectEqualStrings(">a\nACGT\n>a\nAC\n", try readTestFile(allocator, output));
 }
 
@@ -1357,12 +1431,10 @@ test "[cli] - [validate]: a pipe path gets the report and the repair that standa
         \\complete: examined 21 bytes, 6 lines, 3 records, 9 symbols; nucleotide alphabet chosen from 9 symbols
         \\
     ;
-    const runs = [_][]const []const u8{
-        &.{ ZFASTA_BIN, "validate", "/dev/stdin" },
-        &.{ ZFASTA_BIN, "validate", "--fix", "-o", output, "/dev/stdin" },
-    };
-    for (runs) |argv| try support.expectCliStdinResult(allocator, argv, ">a\nACG\n>b\nACG\n>a\nACG\n", 1, report, "");
-    try std.testing.expectEqualStrings(">a\nACG\n>b\nACG\n>a\nACG\n", try readTestFile(allocator, output));
+    const data = ">a\nACG\n>b\nACG\n>a\nACG\n";
+    try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "validate", "/dev/stdin" }, data, 1, report, "");
+    try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "validate", "--fix", "-o", output, "/dev/stdin" }, data, 1, report ++ "copy wrapped at 60: no changes\n", "");
+    try std.testing.expectEqualStrings(data, try readTestFile(allocator, output));
 }
 
 test "[failure] - [validate diagnostics]: a report delivered after an interrupted validate is not partial" {

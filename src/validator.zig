@@ -63,6 +63,7 @@ pub const Report = struct {
     invalid_symbols: [256]u64 = @splat(0),
     name_budget_stop: ?reporting.Validation.BudgetStop = null,
     index: ?reporting.Validation.IndexComparison = null,
+    copy: ?reporting.Validation.Copy = null,
 
     pub fn validation(self: *const Report, rules: Rules, strict: bool) reporting.Validation {
         return .{
@@ -78,6 +79,7 @@ pub const Report = struct {
             .invalid_symbols = &self.invalid_symbols,
             .name_budget_stop = self.name_budget_stop,
             .index = self.index,
+            .copy = self.copy,
         };
     }
 
@@ -401,6 +403,7 @@ const Rewrite = struct {
 };
 
 fn repairInto(allocator: std.mem.Allocator, source: *std.Io.Reader, buffer: []u8, names: ?NameSource, rules: Rules, sink: *Rewrite, pair: ?*Pair, report: *Report, failure: *diagnostics.Failure) diagnostics.Error!void {
+    errdefer report.copy = null;
     try scan(allocator, source, buffer, names, rules, sink, pair, report, failure);
     if (fixBlocker(report)) |blocker| return failure.fail(.{ .details = .{ .@"repair.blocked" = .{ .blocker = blocker.blocker, .repair_policy = .preserve_symbols } }, .stage = .scan, .at = blocker.at });
     sink.finish() catch |err| return failure.fail(.{ .details = .{ .@"io.write_failed" = {} }, .stage = .write, .at = .{ .source = .output }, .cause = .{ .zig = if (sink.file) |file| file.err orelse err else err } });
@@ -769,6 +772,7 @@ const Scan = struct {
     last_records: [REPORT_CODES.len]u64 = @splat(0),
     record: Record = .{},
     line: Line = .{},
+    copy: reporting.Validation.Copy = .{ .wrap_width = 0 },
     offset: u64 = 0,
     line_number: u64 = 1,
     origin: u64 = 0,
@@ -895,6 +899,11 @@ const Scan = struct {
         invalid.first = self.candidates[chosen].first;
         if (invalid.first) |*first| first.details.@"sequence.invalid_symbol".policy = report.alphabet;
         report.records_with_errors = self.candidates[chosen].records_with_errors;
+        if (self.rewrite) |sink| if (completion == .complete) {
+            self.copy.wrap_width = sink.width;
+            self.copy.byte_order_mark_removed = report.finding(.@"format.leading_bom").occurrences != 0;
+            report.copy = self.copy;
+        };
         if (self.pair) |pair| report.index = .{ .format = pair.scanner.diag.format, .entries = pair.entriesRead(), .matched = pair.matched, .omitted_duplicates = pair.omitted };
     }
 
@@ -985,7 +994,10 @@ const Scan = struct {
         self.record.width = width;
         const symbols_per_line: usize = @intCast(width);
         const line_bytes: usize = symbols_per_line + @as(usize, @intCast(self.endingBytes()));
-        if (self.rewrite) |sink| sink.wholeLines(data, symbols_per_line, line_bytes, lines) catch |err| return self.writeFailed(err);
+        if (self.rewrite) |sink| {
+            sink.wholeLines(data, symbols_per_line, line_bytes, lines) catch |err| return self.writeFailed(err);
+            if (self.record.last_line.?.ending == .crlf) self.copy.crlf_lines_changed += lines;
+        }
         const symbols = width * lines;
         self.record.symbols += symbols;
         self.report.examined.symbols += symbols;
@@ -1165,6 +1177,7 @@ const Scan = struct {
             .header => try self.endHeader(),
             .sequence => self.endSequenceLine(ending),
         }
+        if (self.rewrite != null) self.countCopiedLine(ending);
         self.report.examined.lines += 1;
         if (ending) |kind| {
             self.line_number += 1;
@@ -1172,6 +1185,16 @@ const Scan = struct {
             self.report.examined.bytes = self.origin;
         } else self.report.examined.bytes = at;
         self.line = .{};
+    }
+
+    fn countCopiedLine(self: *Scan, ending: ?LineEnding) void {
+        if (self.line.kind != .header and self.line.symbols == 0) {
+            self.copy.blank_lines_removed += 1;
+            return;
+        }
+        if (self.line.whitespace != 0) self.copy.lines_stripped_of_whitespace += 1;
+        if (ending == null) self.copy.final_newline_added = true;
+        if (ending == .crlf) self.copy.crlf_lines_changed += 1;
     }
 
     fn endHeader(self: *Scan) diagnostics.Error!void {
@@ -1261,6 +1284,10 @@ const Scan = struct {
         if (record.last_line) |last| {
             if (record.width) |width| {
                 if (last.symbols > width) self.reportWrapping(width, last);
+            }
+            if (self.rewrite) |sink| {
+                const keeps_lines = if (record.width) |width| width == sink.width and !record.wrapping_reported else last.symbols <= sink.width;
+                if (!keeps_lines) self.copy.records_rewrapped += 1;
             }
         }
         if (record.symbols == 0) self.count(.{ .@"fasta.empty_record" = {} }, self.inRecord(record.header));
