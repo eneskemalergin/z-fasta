@@ -1846,7 +1846,17 @@ test "[regression] - [index loader]: a FASTA dated ahead of the clock loads thro
     try support.expectCliSuccess(allocator, &.{ ZFASTA_BIN, "get", fasta_path, "seq1:3-6" }, ">seq1:3-6\nGTAC\n");
 
     try std.Io.Dir.cwd().deleteFile(io, zfi_path);
-    try expectLoadFailure(std.testing.allocator, fasta_path, .on_access, .@"index.older_than_source");
+    try expectLoadFailure(std.testing.allocator, fasta_path, .on_access, .@"index.source_mtime_in_future");
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "stats", fasta_path }, .@"index.source_mtime_in_future");
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const refused = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ ZFASTA_BIN, "get", fasta_path, "seq1" } });
+    const start = try std.fmt.allocPrint(allocator, "error [index.source_mtime_in_future] get: {s}: FASTA is dated in the future, so every new FAI counts as older than it. source_mtime_ns=", .{try support.textLabel(allocator, fasta_path)});
+    try std.testing.expect(std.mem.startsWith(u8, refused.stderr, start));
+    try std.testing.expect(std.mem.endsWith(u8, refused.stderr, try std.fmt.allocPrint(allocator, "\nhint: Use a .zfi, which works with any date: z-fasta index {s}\n", .{fasta_path})));
+
+    try shiftModifiedTime(fasta_path, -10 * 365 * 24 * 3600);
+    try shiftModifiedTime(fai_path, -3600);
     try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", fasta_path, "seq1" }, .@"index.older_than_source");
 }
 

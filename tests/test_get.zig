@@ -189,6 +189,42 @@ test "[cli] - [get]: NAME:START and NAME:-END are regions unless a record has th
     }
 }
 
+test "[cli] - [get diagnostics]: a failed request names its cause and what to type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const path = try writeFastaArtifact(allocator, "get-hints", ">chr1\nACGTACGTAC\n");
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{path});
+    defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
+    const bed = try writeFastaArtifact(allocator, "get-hints-bed", "# spaces\nchr1 0 4\n");
+    defer std.Io.Dir.cwd().deleteFile(io, bed) catch {};
+
+    const make_one = try std.fmt.allocPrint(allocator, "No index was found for the FASTA input. zfi_source=zfi fai_source=fai\nhint: Make one with: z-fasta index {s}\n", .{path});
+    const fai_label = try support.textLabel(allocator, try std.fmt.allocPrint(allocator, "{s}.fai", .{path}));
+    try expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", path, "chr1" }, 1, try std.fmt.allocPrint(allocator, "error [index.not_found] get: {s}: {s}", .{ fai_label, make_one }));
+    try expectCliFailure(allocator, &.{ ZFASTA_BIN, "stats", path }, 1, try std.fmt.allocPrint(allocator, "error [index.not_found] stats: {s}: {s}", .{ fai_label, make_one }));
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", path, "chr1" }, .@"index.not_found");
+
+    try support.writeZfi(allocator, path, ">chr1\nACGTACGTAC\n");
+    for ([_][]const u8{ "chr1:1,0-1,2", "chr1:1,0-", "chr1:1,0", "chr1:-1,0" }) |region| {
+        const text = try std.fmt.allocPrint(allocator, "error [request.commas_in_region] get: \"positional requests\" request=1: Region has commas in its numbers. region=\"{s}\"\nhint: Write the numbers without commas, as in chr1:1000-2000.\n", .{region});
+        try expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", path, region }, 1, text);
+        try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", path, region }, .@"request.commas_in_region");
+    }
+    for ([_][]const u8{ "chr1,2", "chr1:1,x", "chr1:,", "chr1:1,0-2,0-3", "chr1:" ++ "1," ** 70 ++ "1" }) |name| {
+        try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", path, name }, .@"request.sequence_not_found");
+    }
+
+    const listed = try writeFastaArtifact(allocator, "get-hints-names", "chr1:1,0-1,2\n");
+    defer std.Io.Dir.cwd().deleteFile(io, listed) catch {};
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", path, "--names", listed }, .@"request.sequence_not_found");
+
+    const bed_text = try std.fmt.allocPrint(allocator, "error [request.bed.not_tab_separated] get: {s}:2 column=5 offset=13 request=1: BED row has spaces where it needs tabs.\nhint: Separate the fields of each row with one tab.\n", .{try support.textLabel(allocator, bed)});
+    try expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", path, "--bed", bed }, 1, bed_text);
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", path, "--bed", bed }, .@"request.bed.not_tab_separated");
+}
+
 test "[integration] - [region resolution]: accepts a pipe-delimited protein identifier" {
     var idx = try support.loadIndex(std.testing.allocator, io, "tests/data/proteome.fasta", .on_access);
     defer idx.deinit();
@@ -873,6 +909,8 @@ test "[failure] - [bed parser]: retains field locations and distinguishes decima
     }{
         .{ .row = "\t0\t1", .code = .@"request.bed.field_missing", .column = 1, .field = .chrom },
         .{ .row = "seq", .code = .@"request.bed.field_missing", .column = 4, .field = .start },
+        .{ .row = "seq 0 1", .code = .@"request.bed.not_tab_separated", .column = 4 },
+        .{ .row = "seq   0\r", .code = .@"request.bed.not_tab_separated", .column = 4 },
         .{ .row = "seq\t\t1", .code = .@"request.bed.field_missing", .column = 5, .field = .start },
         .{ .row = "seq\t0", .code = .@"request.bed.field_missing", .column = 6, .field = .end },
         .{ .row = "seq\t0\t", .code = .@"request.bed.field_missing", .column = 7, .field = .end },
@@ -903,6 +941,7 @@ test "[failure] - [bed parser]: retains field locations and distinguishes decima
         try std.testing.expectEqual(diagnostics.Stage.parse, primary.stage);
         try std.testing.expect(primary.cause == null);
         switch (primary.details) {
+            .@"request.bed.not_tab_separated" => {},
             .@"request.bed.field_missing" => |detail| {
                 const expected = case.field.?;
                 try std.testing.expectEqual(expected, detail.field);

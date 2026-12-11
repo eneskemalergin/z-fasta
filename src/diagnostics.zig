@@ -3,8 +3,9 @@
 //! the `Error` tag. Tags are coarse, so callers read the code and facts from `Failure`.
 //! The first failure is primary; later cleanup or report failures become secondaries.
 //! Nothing here allocates. Previews and views borrow the `Failure` until its next reset.
-//! Offsets are zero-based; lines, columns, records, and requests are one-based; null means not
-//! observed. A fact's `Interval` is one-based inclusive, unlike the package's zero-based one.
+//! A retained source label that is shortened holds the end of the path; any other preview holds the
+//! beginning. Offsets are zero-based; lines, columns, records, and requests are one-based; null
+//! means not observed. A fact's `Interval` is one-based inclusive, unlike the package's.
 
 const std = @import("std");
 
@@ -60,6 +61,7 @@ pub const Action = enum {
     check_source,
     correct_data,
     select_index_format,
+    make_index,
     rebuild_index,
     correct_request,
     select_transform,
@@ -387,6 +389,7 @@ pub const MissingFaiField = struct { field: FaiField, column_number: u8 };
 pub const FaiInteger = struct { field: FaiField, value: ?Preview = null };
 pub const FaiIntegerRange = struct { field: FaiField, max_value: u64, value: ?Preview = null };
 pub const IndexAge = struct { index_mtime_ns: i128, source_mtime_ns: i128 };
+pub const FutureSource = struct { source_mtime_ns: i128, clock_ns: i128 };
 pub const SourceSize = struct { stored_bytes: u64, actual_bytes: u64 };
 pub const SourceTime = struct { stored_mtime_ns: u64, actual_mtime_ns: i128 };
 pub const RegionMismatch = struct { requested_symbols: u64, observed_symbols: u64, interval: Interval, examined_span: ByteSpan };
@@ -508,6 +511,7 @@ pub const Details = union(enum(u8)) {
     @"index.fai.integer_out_of_range": FaiIntegerRange,
     @"index.side_table_invalid": struct { entry: u64 },
     @"index.older_than_source": IndexAge,
+    @"index.source_mtime_in_future": FutureSource,
     @"index.source_size_mismatch": SourceSize,
     @"index.source_mtime_mismatch": SourceTime,
     @"pair.header_mismatch": void,
@@ -522,6 +526,7 @@ pub const Details = union(enum(u8)) {
     @"pair.side_table_mismatch": SideTableMismatch,
     @"request.no_regions": struct { request_source: enum { positional, names, bed } },
     @"request.sequence_not_found": MissingSequence,
+    @"request.commas_in_region": struct { region: ?Preview = null },
     @"request.start_before_one": struct { start: u64, coordinate_system: CoordinateSystem },
     @"request.start_after_sequence": StartAfter,
     @"request.end_before_start": ReversedInterval,
@@ -529,6 +534,7 @@ pub const Details = union(enum(u8)) {
     @"request.ordinal_out_of_range": OrdinalRange,
     @"request.output_buffer_too_small": BufferShortfall,
     @"request.identifier_too_long": RequestIdentifier,
+    @"request.bed.not_tab_separated": void,
     @"request.bed.field_missing": MissingBedField,
     @"request.bed.invalid_coordinate": BedInteger,
     @"request.bed.coordinate_out_of_range": BedIntegerRange,
@@ -752,14 +758,15 @@ pub fn retainReaderCause(failure: *Failure, reader: *const std.Io.File.Reader) v
 
 pub fn registerTemporaryPath(failure: *Failure, role: SourceId, directory: []const u8, name: []const u8) void {
     if (failure.sources.get(role) != null) return;
-    var prefix: [64]u8 = undefined;
-    var retained: usize = 0;
-    for ([_][]const u8{ directory, "/", name }) |part| {
-        const n = @min(part.len, prefix.len - retained);
-        @memcpy(prefix[retained..][0..n], part[0..n]);
-        retained += n;
+    var end: [64]u8 = undefined;
+    var start = end.len;
+    for ([_][]const u8{ name, "/", directory }) |part| {
+        const n = @min(part.len, start);
+        start -= n;
+        @memcpy(end[start..][0..n], part[part.len - n ..]);
     }
-    failure.sources.set(role, .{ .label = .{ .retained = failure.retainPrefix(prefix[0..retained], .{ .exact = directory.len + 1 + name.len }, 64) }, .kind = .path });
+    const kept = end[@max(start, end.len -| (PREVIEW_BYTES - failure.preview_len))..];
+    failure.sources.set(role, .{ .label = .{ .retained = failure.retainPrefix(kept, .{ .exact = directory.len + 1 + name.len }, end.len) }, .kind = .path });
 }
 
 pub fn discardStaged(file: *std.Io.File.Atomic, io: std.Io, failure: ?*Failure, owner: SourceId) void {
@@ -867,7 +874,7 @@ fn describeCode(code: Code) Metadata {
         .@"index.record_count_limit_exceeded" => describe(code, .index_compatibility, .finding, .file, .correct_data, error.InvalidIndex),
         .@"index.source_timestamp_out_of_range" => describe(code, .index_compatibility, .finding, .file, .check_source, error.InvalidIndex),
         .@"index.nonuniform_fai" => describe(code, .index_compatibility, .finding, .record, .select_index_format, error.InvalidIndex),
-        .@"index.not_found" => describe(code, .index_integrity, .failure, .none, .rebuild_index, error.InvalidIndex),
+        .@"index.not_found" => describe(code, .index_integrity, .failure, .none, .make_index, error.InvalidIndex),
         .@"index.no_records" => describe(code, .index_integrity, .finding, .file, .rebuild_index, error.InvalidIndex),
         .@"index.invalid_magic" => describe(code, .index_integrity, .finding, .file, .rebuild_index, error.InvalidIndex),
         .@"index.unsupported_version" => describe(code, .index_integrity, .finding, .file, .rebuild_index, error.InvalidIndex),
@@ -882,6 +889,7 @@ fn describeCode(code: Code) Metadata {
         .@"index.fai.integer_out_of_range" => describe(code, .index_integrity, .finding, .field, .rebuild_index, error.InvalidIndex),
         .@"index.side_table_invalid" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
         .@"index.older_than_source" => describe(code, .index_match, .finding, .file, .rebuild_index, error.InvalidIndex),
+        .@"index.source_mtime_in_future" => describe(code, .index_match, .finding, .file, .check_source, error.InvalidIndex),
         .@"index.source_size_mismatch" => describe(code, .index_match, .finding, .file, .rebuild_index, error.InvalidIndex),
         .@"index.source_mtime_mismatch" => describe(code, .index_match, .finding, .file, .rebuild_index, error.InvalidIndex),
         .@"pair.header_mismatch" => describe(code, .index_match, .finding, .record, .rebuild_index, error.InvalidIndex),
@@ -896,6 +904,7 @@ fn describeCode(code: Code) Metadata {
         .@"pair.side_table_mismatch" => describe(code, .index_match, .finding, .record, .rebuild_index, error.InvalidIndex),
         .@"request.no_regions" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.sequence_not_found" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
+        .@"request.commas_in_region" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.start_before_one" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.start_after_sequence" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.end_before_start" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
@@ -903,6 +912,7 @@ fn describeCode(code: Code) Metadata {
         .@"request.ordinal_out_of_range" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.output_buffer_too_small" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.identifier_too_long" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
+        .@"request.bed.not_tab_separated" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.bed.field_missing" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.bed.invalid_coordinate" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.bed.coordinate_out_of_range" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),

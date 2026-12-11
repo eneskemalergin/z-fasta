@@ -6,14 +6,23 @@ All notable changes to z-fasta are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
-**Re-index.** `.zfi` is now version 3; an older `.zfi` fails with `index.unsupported_version`, and so does a new one in an older z-fasta, or in a program built with the older package. `.fai` files are unchanged.
+Two changes need action:
+
+- **Index every FASTA again.** A `.zfi` has a new format: an older file stops this version with `index.unsupported_version`, and a new one stops older versions and programs built with the older package. A `.fai` works as before.
+- **Repair files with `;` comment lines again.** Versions 0.4.0 to 0.4.3 wrote the text of these lines into the sequence, and so did earlier versions with `--fix-format-only`.
 
 ### Added
 
-- **`get` reads `chr1:1000` and `chr1:-2000`** as samtools does: from base 1000 to the end, and the first 2000 bases. A record whose whole name has that form, as Ensembl names do, is still found first.
+- **Open-ended regions** (`get`): `chr1:1000` reads from base 1000 to the end, and `chr1:-2000` reads the first 2000 bases. A record whose whole name has one of these forms is found first, so Ensembl names work as before.
 
 ### Changed
 
+- **Error messages**: some mistakes get a message that names the cause, and a hint with the next step.
+  - Without an index, the hint gives the command that makes one.
+  - A region with commas, such as `chr1:1,000-2,000`, stops with `request.commas_in_region`. Before, the code was `request.sequence_not_found`.
+  - A BED row with spaces instead of tabs stops with `request.bed.not_tab_separated`. Before, the code was `request.bed.field_missing`.
+  - A FASTA dated in the future stops with `index.source_mtime_in_future` when it has only a `.fai`. Before, the code was `index.older_than_source`.
+  - A long path keeps its end, so the message shows the file name.
 - **`.zfi` version 3.**
   - **Smaller.** A record takes 16 bytes instead of 24, the names stay in the FASTA, and a side table has one row for each run of equal lines, not one for each line. The index of the human transcripts is 5.4 MB instead of 36.5, of Swiss-Prot 12.1 instead of 28.3, and of human chromosome 1 with one odd line in it 3 KB instead of 99.6 MB.
   - **It holds the letters of the FASTA:** how often each one occurs, how many are lower case, and, for nucleotides, where each run of N is.
@@ -34,8 +43,8 @@ All notable changes to z-fasta are documented here. The format follows [Keep a C
 
 ### Fixed
 
-- **`validate`** names a line that starts with `;` as a comment (`fasta.comment_line`, an error), and no longer counts its letters as sequence or lets them decide between nucleotide and protein. `--fix` wrote the comment's text in front of the bases; it now refuses the file, as it does for text before the first header.
-- **`validate --fix`** says what the copy changed, on the last line of the report and under `copy` in the JSON. A file with CRLF line endings, or with blank lines before the first header, was reported as `no findings` although its copy differed.
+- **Comment lines** (`validate`): a line that starts with `;` is an error of its own, `fasta.comment_line`, and its letters do not count as sequence. `--fix` refuses a file that holds one.
+- **Changes of a repaired copy** (`validate --fix`): the last line of the report, and `copy` in the JSON, say what the copy changed. Before, the report of a file with CRLF line endings, or with blank lines before the first header, said `no findings` although the copy differed.
 
 ## [0.4.3] - 2026-12-09
 

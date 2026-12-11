@@ -234,6 +234,7 @@ const Diagnostics = struct {
 
     fn missing(self: *@This(), name: []const u8) diagnostics.Error {
         @branchHint(.cold);
+        if (self.at.source == .request_snapshot and isRegionWithCommas(name)) return self.fail(.{ .@"request.commas_in_region" = .{ .region = self.failure.retain(name, 32) } }, .resolve, .request_snapshot, null, null);
         return self.fail(.{ .@"request.sequence_not_found" = .{
             .lookup_scope = self.lookup_scope,
             .index_source = self.index_source,
@@ -402,6 +403,20 @@ fn parseOpenRegion(input: []const u8) ?Region {
         .invalid, .out_of_range => return null,
     };
     return .{ .name = input[0..colon], .start = if (has_end) 1 else bound, .end = if (has_end) bound else null, .is_full = false };
+}
+
+fn isRegionWithCommas(input: []const u8) bool {
+    const colon = std.mem.findScalarLast(u8, input, ':') orelse return false;
+    var plain: [64]u8 = undefined;
+    var length: usize = 0;
+    for (input[colon..]) |byte| {
+        if (byte == ',') continue;
+        if (length == plain.len) return false;
+        plain[length] = byte;
+        length += 1;
+    }
+    if (length == input.len - colon) return false;
+    return !parseRegion(plain[0..length]).is_full or parseOpenRegion(plain[0..length]) != null;
 }
 
 fn readRegion(idx: *const LoadedIndex, input: []const u8, failure: *diagnostics.Failure) diagnostics.Error!Region {

@@ -123,10 +123,10 @@ fn parseLine(line: []const u8, diag: BedDiagnostics) diagnostics.Error!ParseResu
         .column_number = 1,
     } }, 0);
 
-    const start_field = fields.next() orelse return diag.fail(.{ .@"request.bed.field_missing" = .{
-        .field = .start,
-        .column_number = 2,
-    } }, trimmed.len);
+    const start_field = fields.next() orelse {
+        if (std.mem.findScalar(u8, trimmed, ' ')) |space| return diag.fail(.{ .@"request.bed.not_tab_separated" = {} }, space);
+        return diag.fail(.{ .@"request.bed.field_missing" = .{ .field = .start, .column_number = 2 } }, trimmed.len);
+    };
     const start_pos = @intFromPtr(start_field.ptr) - @intFromPtr(trimmed.ptr);
     if (start_field.len == 0) return diag.fail(.{ .@"request.bed.field_missing" = .{
         .field = .start,

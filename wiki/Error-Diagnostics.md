@@ -101,7 +101,7 @@ If the option itself is misspelled, z-fasta cannot know which form you wanted, a
 
 - **A field that is `null`** was not known. z-fasta does not guess.
 - **Counts, lengths, and positions are strings**, even small ones, because many JSON readers round integers past 2^53. A byte value or a version is a number.
-- **Names and paths** are objects with `encoding`, `value`, and `truncated`, since either can hold bytes that are not text. `encoding` is `utf8` or `base64`. A truncated value is only the beginning.
+- **Names and paths** are objects with `encoding`, `value`, and `truncated`, since either can hold bytes that are not text. `encoding` is `utf8` or `base64`. A truncated name shows its beginning, and a truncated path its end, where the file name is.
 - **A field can end in `_min`**, as `observed_bytes_min` does when a line is longer than its buffer. It is then a lower bound: z-fasta stopped before it knew the exact number.
 
 A future version may add codes and fields. Pass on the ones you do not know, and do not read them as success.
@@ -117,7 +117,7 @@ request.sequence_not_found
 
 ## Every code
 
-There are 102. Each entry gives the kind (a failure stops the command; a finding is something `validate` or a loader saw in the data), what one occurrence of a finding is counted per, and the fields under `data`. Ten findings are warnings: `fasta.empty_record`, `fasta.long_header`, `fasta.sequence_header_marker`, `header.convention_mismatch`, and the six `format.` codes. Everything else is an error.
+There are 105. Each entry gives the kind (a failure stops the command; a finding is something `validate` or a loader saw in the data), what one occurrence of a finding is counted per, and the fields under `data`. Ten findings are warnings: `fasta.empty_record`, `fasta.long_header`, `fasta.sequence_header_marker`, `header.convention_mismatch`, and the six `format.` codes. Everything else is an error.
 
 - `usage`
   - `usage.command_required`: failure; no fields.
@@ -199,6 +199,7 @@ There are 102. Each entry gives the kind (a failure stops the command; a finding
   - `index.fai.integer_out_of_range`: finding per field; fields `field`, `max_value`, `value`.
   - `index.side_table_invalid`: finding per record; fields `entry`.
   - `index.older_than_source`: finding per file; fields `index_mtime_ns`, `source_mtime_ns`.
+  - `index.source_mtime_in_future`: finding per file; fields `source_mtime_ns`, `clock_ns`.
   - `index.source_size_mismatch`: finding per file; fields `stored_bytes`, `actual_bytes`.
   - `index.source_mtime_mismatch`: finding per file; fields `stored_mtime_ns`, `actual_mtime_ns`.
 - `pair`
@@ -215,6 +216,7 @@ There are 102. Each entry gives the kind (a failure stops the command; a finding
 - `request`
   - `request.no_regions`: failure; fields `request_source`.
   - `request.sequence_not_found`: failure; fields `lookup_scope`, `index_source`, `identifier`.
+  - `request.commas_in_region`: failure; fields `region`.
   - `request.start_before_one`: failure; fields `start`, `coordinate_system`.
   - `request.start_after_sequence`: failure; fields `start`, `sequence_length`.
   - `request.end_before_start`: failure; fields `start`, `end`.
@@ -222,6 +224,7 @@ There are 102. Each entry gives the kind (a failure stops the command; a finding
   - `request.ordinal_out_of_range`: failure; fields `ordinal`, `record_count`.
   - `request.output_buffer_too_small`: failure; fields `required_bytes`, `available_bytes`.
   - `request.identifier_too_long`: failure; fields `identifier_bytes`, `limit_bytes`.
+  - `request.bed.not_tab_separated`: failure; no fields.
   - `request.bed.field_missing`: failure; fields `field`, `column_number`.
   - `request.bed.invalid_coordinate`: failure; fields `field`, `coordinate_system`, `value`.
   - `request.bed.coordinate_out_of_range`: failure; fields `field`, `max_value`, `coordinate_system`, `value`.

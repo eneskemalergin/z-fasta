@@ -95,12 +95,12 @@ TGTAATC
 
 Columns are separated by tabs. The first three are a name, a start, and an end greater than the start; columns 4 and 5 are ignored. Empty lines, lines that start with `#`, and `track` and `browser` lines are skipped.
 
-Spaces instead of tabs are the usual mistake, because they look the same. The error gives the row, and calls the start missing, since the whole line was read as the name:
+Spaces instead of tabs are the usual mistake, because they look the same. The error gives the row and the place of the first space:
 
 ```console
 $ printf 'chr1 13 20\n' | z-fasta get example.fa --bed -
-error [request.bed.field_missing] get: "stdin":1 column=11 offset=10 request=1: A required BED field is missing or empty. field=start column_number=2
-hint: Correct the reported request or select the intended index.
+error [request.bed.not_tab_separated] get: "stdin":1 column=5 offset=4 request=1: BED row has spaces where it needs tabs.
+hint: Separate the fields of each row with one tab.
 ```
 
 An end past the record is cut to the record's length, and a start past it is an error, the same as [on the command line](Coordinates-and-Sequence-Names#open-and-overlong-ends).

@@ -115,13 +115,15 @@ GTAC
 CGTACGT
 ```
 
-The numbers must be plain digits. `chr1:1,000-2,000` and `chr1:+5-9` are not regions, so z-fasta searches for a record with that name, and says it found none:
+The numbers must be plain digits. samtools accepts commas in them, and z-fasta says to leave them out:
 
 ```console
 $ z-fasta get example.fa chr1:1,0-2,0
-error [request.sequence_not_found] get: "positional requests" request=1: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier="chr1:1,0-2,0"
-hint: Correct the reported request or select the intended index.
+error [request.commas_in_region] get: "positional requests" request=1: Region has commas in its numbers. region="chr1:1,0-2,0"
+hint: Write the numbers without commas, as in chr1:1000-2000.
 ```
+
+Anything else after the colon, as in `chr1:+5-9`, makes the whole word a name, and `get` says that it found no such record.
 
 ## Names that end like a region
 

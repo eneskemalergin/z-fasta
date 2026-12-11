@@ -164,8 +164,8 @@ pub fn writeJson(writer: *std.Io.Writer, failure: *const diagnostics.Failure, op
         if (failure.sources.get(id)) |source| {
             try field(&json, "kind", @tagName(source.kind));
             try json.objectField("label");
-            var label_buffer: [SOURCE_PREFIX_BYTES]u8 = undefined;
-            const label = sourcePrefix(failure, id, &label_buffer);
+            var label_buffer: [SOURCE_LABEL_BYTES]u8 = undefined;
+            const label = sourceLabel(failure, id, &label_buffer);
             try writeOpaque(&json, label.bytes, label.original, label.lower_bound, label.truncated);
         } else {
             try field(&json, "kind", null);
@@ -213,7 +213,9 @@ pub fn writeText(writer: *std.Io.Writer, failure: *const diagnostics.Failure) st
     try textDiagnostic(writer, failure, primary, "error");
     for (failure.secondaryItems()) |secondary| try textDiagnostic(writer, failure, &secondary, "secondary");
     if (failure.secondary_truncated) try writer.writeAll("Further secondary failures were omitted.\n");
-    try writer.print("hint: {s}\n", .{actionText(diagnostics.metadata(primary.code()).action)});
+    try writer.writeAll("hint: ");
+    try textHint(writer, failure, primary);
+    try writer.writeByte('\n');
 }
 
 pub fn writeValidationText(writer: *std.Io.Writer, failure: *const diagnostics.Failure, validation: *const Validation) std.Io.Writer.Error!void {
@@ -252,25 +254,29 @@ pub fn writeValidationText(writer: *std.Io.Writer, failure: *const diagnostics.F
 }
 
 fn textCopy(writer: *std.Io.Writer, copy: *const Validation.Copy) std.Io.Writer.Error!void {
-    try writer.print("copy wrapped at {d}:", .{copy.wrap_width});
-    var separator: []const u8 = " ";
-    inline for (.{
+    try writer.writeAll("copy wrapped at ");
+    try writer.printInt(copy.wrap_width, 10, .lower, .{});
+    var separator: []const u8 = ": ";
+    for ([_]struct { u64, []const u8, []const u8 }{
         .{ copy.records_rewrapped, "record", "rewrapped" },
         .{ copy.crlf_lines_changed, "line", "changed from CRLF to LF" },
         .{ copy.blank_lines_removed, "blank line", "removed" },
         .{ copy.lines_stripped_of_whitespace, "line", "stripped of whitespace" },
-    }) |change| if (change[0] != 0) {
-        try writer.print("{s}{d} {s}{s} {s}", .{ separator, change[0], change[1], plural(change[0]), change[2] });
+    }) |change| {
+        const count, const what, const done = change;
+        if (count == 0) continue;
+        try writer.writeAll(separator);
+        try writer.printInt(count, 10, .lower, .{});
+        for ([_][]const u8{ " ", what, plural(count), " ", done }) |word| try writer.writeAll(word);
         separator = ", ";
-    };
-    inline for (.{
-        .{ copy.byte_order_mark_removed, "byte-order mark removed" },
-        .{ copy.final_newline_added, "final newline added" },
-    }) |change| if (change[0]) {
-        try writer.print("{s}{s}", .{ separator, change[1] });
+    }
+    for ([_]bool{ copy.byte_order_mark_removed, copy.final_newline_added }, [_][]const u8{ "byte-order mark removed", "final newline added" }) |happened, change| {
+        if (!happened) continue;
+        try writer.writeAll(separator);
+        try writer.writeAll(change);
         separator = ", ";
-    };
-    try writer.writeAll(if (separator.len == 1) " no changes\n" else "\n");
+    }
+    try writer.writeAll(if (separator[0] == ':') ": no changes\n" else "\n");
 }
 
 fn escapedLen(byte: u8) usize {
@@ -292,7 +298,8 @@ pub fn writeEscapedBytes(writer: *std.Io.Writer, bytes: []const u8) std.Io.Write
     };
 }
 
-const SOURCE_PREFIX_BYTES = 48;
+const SOURCE_LABEL_BYTES = 48;
+const COMMAND_PATH_BYTES = 512;
 const CAUSE_PREFIX_BYTES = 32;
 
 fn field(json: *std.json.Stringify, name: []const u8, value: anytype) std.Io.Writer.Error!void {
@@ -571,7 +578,7 @@ fn jsonDetails(json: *std.json.Stringify, failure: *const diagnostics.Failure, d
 
 const Label = struct { bytes: []const u8, original: u128, lower_bound: bool, truncated: bool };
 
-fn sourcePrefix(failure: *const diagnostics.Failure, id: diagnostics.SourceId, buffer: *[SOURCE_PREFIX_BYTES]u8) Label {
+fn sourceLabel(failure: *const diagnostics.Failure, id: diagnostics.SourceId, buffer: *[SOURCE_LABEL_BYTES]u8) Label {
     const source = failure.sources.get(id).?;
     const bytes = failure.sourceLabel(id).?;
     const original: u128 = switch (source.label) {
@@ -584,13 +591,13 @@ fn sourcePrefix(failure: *const diagnostics.Failure, id: diagnostics.SourceId, b
         .zfi => ".zfi",
         .fai => ".fai",
     };
-    var count: usize = @min(bytes.len, buffer.len);
-    @memcpy(buffer[0..count], bytes[0..count]);
-    if (!lower_bound and count == original) {
-        const appended = @min(suffix.len, buffer.len - count);
-        @memcpy(buffer[count..][0..appended], suffix[0..appended]);
-        count += appended;
-    }
+    const shown_suffix = if (lower_bound) "" else suffix;
+    var start = bytes.len -| (buffer.len - shown_suffix.len);
+    if (start != 0) while (start < bytes.len and bytes[start] & 0xC0 == 0x80) : (start += 1) {};
+    const end = bytes[start..];
+    const count = end.len + shown_suffix.len;
+    @memcpy(buffer[0..end.len], end);
+    @memcpy(buffer[end.len..][0..shown_suffix.len], shown_suffix);
     const total = original + suffix.len;
     return .{ .bytes = buffer[0..count], .original = total, .lower_bound = lower_bound, .truncated = lower_bound or count != total };
 }
@@ -623,7 +630,7 @@ fn sourceMask(failure: *const diagnostics.Failure) u16 {
 
 fn actionSource(diagnostic: *const diagnostics.Diagnostic) ?diagnostics.SourceId {
     return switch (diagnostics.metadata(diagnostic.code()).action) {
-        .rebuild_index => .fasta,
+        .make_index, .rebuild_index => .fasta,
         else => diagnostic.at.source,
     };
 }
@@ -647,6 +654,16 @@ fn escapedPrefix(bytes: []const u8, width: usize) []const u8 {
         escaped_bytes += cost;
     }
     return bytes;
+}
+
+fn escapedSuffix(bytes: []const u8, width: usize) []const u8 {
+    var escaped_bytes: usize = 0;
+    var start = bytes.len;
+    while (start != 0) : (start -= 1) {
+        escaped_bytes += escapedLen(bytes[start - 1]);
+        if (escaped_bytes > width) break;
+    }
+    return bytes[start..];
 }
 
 fn textValue(writer: *std.Io.Writer, failure: *const diagnostics.Failure, value: anytype) std.Io.Writer.Error!void {
@@ -725,10 +742,12 @@ fn textValue(writer: *std.Io.Writer, failure: *const diagnostics.Failure, value:
 fn textReference(writer: *std.Io.Writer, failure: *const diagnostics.Failure, reference: diagnostics.Reference) std.Io.Writer.Error!void {
     if (reference.source) |id| {
         if (failure.sources.get(id) != null) {
-            var buffer: [SOURCE_PREFIX_BYTES]u8 = undefined;
-            const label = sourcePrefix(failure, id, &buffer);
-            const shown = escapedPrefix(label.bytes, 2 * SOURCE_PREFIX_BYTES);
-            try textOpaque(writer, shown, label.original, label.lower_bound, label.truncated or shown.len != label.bytes.len);
+            var buffer: [SOURCE_LABEL_BYTES]u8 = undefined;
+            const label = sourceLabel(failure, id, &buffer);
+            const shown = escapedSuffix(label.bytes, 2 * SOURCE_LABEL_BYTES);
+            const shortened = label.truncated or shown.len != label.bytes.len;
+            if (shortened) try writer.writeAll("...");
+            try textOpaque(writer, shown, label.original, label.lower_bound, shortened);
         } else try writer.writeAll(@tagName(id));
     }
     if (reference.location.line) |line| try writer.print(":{d}", .{line});
@@ -815,6 +834,34 @@ fn textDetails(writer: *std.Io.Writer, failure: *const diagnostics.Failure, deta
     }
 }
 
+fn textHint(writer: *std.Io.Writer, failure: *const diagnostics.Failure, primary: *const diagnostics.Diagnostic) std.Io.Writer.Error!void {
+    try writer.writeAll(switch (primary.details) {
+        .@"index.not_found" => "Make one with: z-fasta index ",
+        .@"index.source_mtime_in_future" => "Use a .zfi, which works with any date: z-fasta index ",
+        .@"request.commas_in_region" => return writer.writeAll("Write the numbers without commas, as in chr1:1000-2000."),
+        .@"request.bed.not_tab_separated" => return writer.writeAll("Separate the fields of each row with one tab."),
+        .@"repair.blocked" => |facts| if (facts.blocker == .comment_line) "Take the comment lines out first: grep -v '^;' " else return writer.writeAll(actionText(.resolve_blocker)),
+        else => |details| return writer.writeAll(actionText(diagnostics.metadata(details).action)),
+    });
+    const path = commandPath(failure, .fasta) orelse return writer.writeAll("FASTA");
+    const is_plain = for (path) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "_./+=:@%,-", byte) == null) break false;
+    } else true;
+    if (is_plain) return writer.writeAll(path);
+    try writer.writeByte('\'');
+    for (path) |byte| if (byte == '\'') try writer.writeAll("'\\''") else try writer.writeByte(byte);
+    try writer.writeByte('\'');
+}
+
+fn commandPath(failure: *const diagnostics.Failure, id: diagnostics.SourceId) ?[]const u8 {
+    const source = failure.sources.get(id) orelse return null;
+    if (source.kind != .path or source.label != .borrowed) return null;
+    const path = source.label.borrowed;
+    if (path.len == 0 or path.len > COMMAND_PATH_BYTES) return null;
+    for (path) |byte| if (byte < ' ' or byte > '~') return null;
+    return path;
+}
+
 fn actionText(action: diagnostics.Action) []const u8 {
     return switch (action) {
         .correct_arguments => "Correct the command arguments; use --help for accepted options.",
@@ -825,6 +872,7 @@ fn actionText(action: diagnostics.Action) []const u8 {
         .check_source => "Confirm the intended input has finished changing before retrying.",
         .correct_data => "Inspect the reported data and the selected rule.",
         .select_index_format => "Use ZFI for sequence layout that FAI cannot represent.",
+        .make_index => "Make an index with z-fasta index.",
         .rebuild_index => "Rebuild the index after confirming the intended FASTA input.",
         .correct_request => "Correct the reported request or select the intended index.",
         .select_transform => "Select a transform appropriate for the sampled sequence type.",
@@ -907,6 +955,7 @@ fn message(code: diagnostics.Code) []const u8 {
         .@"index.fai.integer_out_of_range" => "FAI integer exceeds its accepted range.",
         .@"index.side_table_invalid" => "Side-table entry does not fit the record or the FASTA.",
         .@"index.older_than_source" => "Index modification time is earlier than the FASTA time.",
+        .@"index.source_mtime_in_future" => "FASTA is dated in the future, so every new FAI counts as older than it.",
         .@"index.source_size_mismatch" => "Index source size differs from the FASTA size.",
         .@"index.source_mtime_mismatch" => "Index source timestamp differs from the FASTA time.",
         .@"pair.header_mismatch" => "FASTA does not have the indexed record's header at its place.",
@@ -921,6 +970,7 @@ fn message(code: diagnostics.Code) []const u8 {
         .@"pair.side_table_mismatch" => "Indexed side table differs from the FASTA's lines.",
         .@"request.no_regions" => "No executable requests were found.",
         .@"request.sequence_not_found" => "Sequence was not found in the selected lookup.",
+        .@"request.commas_in_region" => "Region has commas in its numbers.",
         .@"request.start_before_one" => "Inclusive request start must be at least one.",
         .@"request.start_after_sequence" => "Request start exceeds the indexed sequence length.",
         .@"request.end_before_start" => "Request end is before its start.",
@@ -928,6 +978,7 @@ fn message(code: diagnostics.Code) []const u8 {
         .@"request.ordinal_out_of_range" => "Record ordinal is outside the open index.",
         .@"request.output_buffer_too_small" => "Output requires more bytes than the destination holds.",
         .@"request.identifier_too_long" => "Request identifier exceeds its byte limit.",
+        .@"request.bed.not_tab_separated" => "BED row has spaces where it needs tabs.",
         .@"request.bed.field_missing" => "A required BED field is missing or empty.",
         .@"request.bed.invalid_coordinate" => "BED coordinate must contain unsigned decimal digits.",
         .@"request.bed.coordinate_out_of_range" => "BED coordinate exceeds its accepted range.",

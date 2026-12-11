@@ -148,6 +148,75 @@ test "[unit] - [reporting]: text escapes names and supplies observed size facts"
     try testing.expectEqualStrings("error [index.source_size_mismatch] get: \"a\\x0a\\xff\\\"\\\\\" offset=8: Index source size differs from the FASTA size. stored_bytes=35 actual_bytes=36\nhint: Rebuild the index after confirming the intended FASTA input.\n", writer.buffered());
 }
 
+test "[edge] - [reporting]: a long path keeps its end, in whole characters" {
+    const directory = "/a/folder/with/a/long/name/caf\u{e9}/";
+    const Case = struct { path: []const u8, text: []const u8, json: []const u8 };
+    const cases = [_]Case{
+        .{ .path = "x" ** 44, .text = "\"" ++ "x" ** 44 ++ ".zfi\"", .json = "x" ** 44 ++ ".zfi" },
+        .{ .path = "y" ++ "x" ** 44, .text = "...\"" ++ "x" ** 44 ++ ".zfi\" (49 bytes)", .json = "x" ** 44 ++ ".zfi" },
+        .{ .path = directory ++ "z" ** 38 ++ ".fa", .text = "...\"\\xc3\\xa9/" ++ "z" ** 38 ++ ".fa.zfi\" (78 bytes)", .json = "\u{e9}/" ++ "z" ** 38 ++ ".fa.zfi" },
+        .{ .path = directory ++ "z" ** 39 ++ ".fa", .text = "...\"/" ++ "z" ** 39 ++ ".fa.zfi\" (79 bytes)", .json = "/" ++ "z" ** 39 ++ ".fa.zfi" },
+        .{ .path = "\x01" ** 40, .text = "...\"" ++ "\\x01" ** 23 ++ ".zfi\" (44 bytes)", .json = "\x01" ** 40 ++ ".zfi" },
+    };
+    for (cases) |case| {
+        var failure: diagnostics.Failure = undefined;
+        failure.reset(.get);
+        failure.sources.set(.zfi, .{ .kind = .path, .label = .{ .borrowed = case.path }, .suffix = .zfi });
+        failure.deferFailure(.{ .details = .{ .@"index.no_records" = .{ .format = .zfi } }, .stage = .parse, .at = .{ .source = .zfi } });
+        var buffer: [reporting.JSON_BYTES_LIMIT]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try reporting.writeText(&writer, &failure);
+        const start = "error [index.no_records] get: ";
+        try testing.expectEqualStrings(case.text, writer.buffered()[start.len..][0..case.text.len]);
+        writer.end = 0;
+        try reporting.writeJson(&writer, &failure, .{});
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, writer.buffered(), .{});
+        defer parsed.deinit();
+        const label = object(object(parsed.value, "sources").array.items[1], "label");
+        try testing.expectEqualStrings(case.json, object(label, "value").string);
+        try testing.expectEqual(case.path.len + 4 != case.json.len, object(label, "truncated").bool);
+    }
+    var failure: diagnostics.Failure = undefined;
+    failure.reset(.index);
+    diagnostics.registerTemporaryPath(&failure, .name_spool, "/first" ++ "/t" ** 60 ++ "/last", "spool.tmp");
+    try testing.expectEqualStrings("t" ++ "/t" ** 24 ++ "/last/spool.tmp", failure.sourceLabel(.name_spool).?);
+}
+
+test "[unit] - [reporting]: a hint shows the command with the path as the shell needs it" {
+    const Case = struct { path: []const u8, kind: diagnostics.SourceKind = .path, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .path = "dir/genome-1.fa", .shown = "dir/genome-1.fa" },
+        .{ .path = "my genome.fa", .shown = "'my genome.fa'" },
+        .{ .path = "it's;rm.fa", .shown = "'it'\\''s;rm.fa'" },
+        .{ .path = "$HOME/`x`.fa", .shown = "'$HOME/`x`.fa'" },
+        .{ .path = "caf\u{e9}.fa", .shown = "FASTA" },
+        .{ .path = "a\nb.fa", .shown = "FASTA" },
+        .{ .path = "x" ** 512, .shown = "x" ** 512 },
+        .{ .path = "x" ** 513, .shown = "FASTA" },
+        .{ .path = "'" ** 512, .shown = "'" ++ "'\\''" ** 512 ++ "'" },
+        .{ .path = "", .shown = "FASTA" },
+        .{ .path = "stdin", .kind = .stream, .shown = "FASTA" },
+    };
+    for (cases) |case| {
+        inline for (.{
+            .{ diagnostics.Details{ .@"index.not_found" = .{ .zfi_source = .zfi, .fai_source = .fai } }, "Make one with: z-fasta index " },
+            .{ diagnostics.Details{ .@"index.source_mtime_in_future" = .{ .source_mtime_ns = 2, .clock_ns = 1 } }, "Use a .zfi, which works with any date: z-fasta index " },
+            .{ diagnostics.Details{ .@"repair.blocked" = .{ .blocker = .{ .comment_line = {} }, .repair_policy = .preserve_symbols } }, "Take the comment lines out first: grep -v '^;' " },
+        }) |hint| {
+            var failure: diagnostics.Failure = undefined;
+            failure.reset(.get);
+            failure.sources.set(.fasta, .{ .kind = case.kind, .label = .{ .borrowed = case.path } });
+            failure.deferFailure(.{ .details = hint[0], .stage = .open });
+            var buffer: [reporting.TEXT_BYTES_LIMIT]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&buffer);
+            try reporting.writeText(&writer, &failure);
+            const line = writer.buffered()[std.mem.find(u8, writer.buffered(), "\nhint: ").? + "\nhint: ".len ..];
+            try testing.expect(std.mem.startsWith(u8, line, hint[1]));
+            try testing.expectEqualStrings(case.shown, line[hint[1].len .. line.len - 1]);
+        }
+    }
+}
+
 test "[unit] - [reporting]: requested metrics stay strings and acceptance is supplied by the caller" {
     var failure: diagnostics.Failure = undefined;
     failure.reset(.get);

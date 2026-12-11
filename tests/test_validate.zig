@@ -1225,6 +1225,9 @@ test "[cli] - [validate fix]: refuses blocked rewrites and keeps the destination
         try support.expectDiagnostic(allocator, result.stderr, .@"repair.blocked");
         try std.testing.expectEqualStrings("previous destination\n", try readTestFile(allocator, output));
         try std.testing.expectEqualStrings(data, try readTestFile(allocator, input));
+        const hint = if (std.mem.find(u8, data, "\n;") == null) "Resolve the reported rewrite blocker before publishing output." else try std.fmt.allocPrint(allocator, "Take the comment lines out first: grep -v '^;' {s}", .{input});
+        const text = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ ZFASTA_BIN, "validate", "--fix", "-o", output, input } });
+        try std.testing.expect(std.mem.endsWith(u8, text.stderr, try std.fmt.allocPrint(allocator, "\nhint: {s}\n", .{hint})));
     }
 }
 

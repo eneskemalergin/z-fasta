@@ -63,6 +63,7 @@ $ z-fasta validate --fix -o even.fa uneven.fa
 WARNINGS uneven.fa: 0 errors in 0 codes, 1 warning in 1 code; 0 of 1 record with errors, 1 with warnings
 warning [format.inconsistent_wrapping] 1 record; first at line 3 column 1, record 1 "chr1": Sequence line width differs from the record's wrap width. expected_width=6 actual_width=10
 complete: examined 41 bytes, 4 lines, 1 record, 19 symbols; nucleotide alphabet chosen from 19 symbols
+copy wrapped at 60: 1 record rewrapped
 $ z-fasta index --emit-fai even.fa
 chr1	19	19	19	20
 ```

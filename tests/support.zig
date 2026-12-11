@@ -141,7 +141,7 @@ pub fn expectUnknownOptionRejected(
 
 pub fn textLabel(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     if (path.len <= 48) return std.fmt.allocPrint(allocator, "\"{s}\"", .{path});
-    return std.fmt.allocPrint(allocator, "\"{s}\" ({d} bytes)", .{ path[0..48], path.len });
+    return std.fmt.allocPrint(allocator, "...\"{s}\" ({d} bytes)", .{ path[path.len - 48 ..], path.len });
 }
 
 pub fn uniqueArtifactPath(allocator: std.mem.Allocator, stem: []const u8, ext: []const u8) ![]u8 {

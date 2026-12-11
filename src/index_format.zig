@@ -1323,7 +1323,7 @@ const Diagnostics = struct {
         return switch (std.meta.activeTag(details)) {
             .@"fasta.no_records" => .stat,
             .@"index.not_found" => .open,
-            .@"index.older_than_source", .@"index.source_size_mismatch", .@"index.source_mtime_mismatch", .@"pair.header_mismatch" => .check_identity,
+            .@"index.older_than_source", .@"index.source_mtime_in_future", .@"index.source_size_mismatch", .@"index.source_mtime_mismatch", .@"pair.header_mismatch" => .check_identity,
             else => .parse,
         };
     }
@@ -1531,6 +1531,11 @@ fn tryLoadFai(
     if (fai_stat.kind != .file) return context.notRegularFile(fai_stat.kind, .open);
 
     if (fai_stat.mtime.nanoseconds < fasta_stat.mtime.nanoseconds) {
+        const clock_ns = std.Io.Clock.Timestamp.now(io, .real).raw.nanoseconds;
+        if (fasta_stat.mtime.nanoseconds > clock_ns) {
+            context.at.source = .fasta;
+            return context.fail(.{ .@"index.source_mtime_in_future" = .{ .source_mtime_ns = fasta_stat.mtime.nanoseconds, .clock_ns = clock_ns } });
+        }
         return context.fail(.{ .@"index.older_than_source" = .{ .index_mtime_ns = fai_stat.mtime.nanoseconds, .source_mtime_ns = fasta_stat.mtime.nanoseconds } });
     }
 
