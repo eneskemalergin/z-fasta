@@ -67,7 +67,7 @@ Options may come before or after the FASTA. `-` reads standard input as the FAST
 ## Every command
 
 - `--error-format=text` (default) or `--error-format=json` sets how a failure is written to standard error. The `=` is required. [Error diagnostics](Error-Diagnostics) describes both.
-- `-h`, `--help` prints the built-in help.
+- `-h`, `--help` prints the built-in help, and after a command, as in `z-fasta get --help`, the help of that command.
 - `-V`, `--version` prints the version, and works only without a command or after `index`.
 
 ## Exit status

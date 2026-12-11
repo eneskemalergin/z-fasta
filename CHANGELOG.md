@@ -14,6 +14,7 @@ Two changes need action:
 ### Added
 
 - **Open-ended regions** (`get`): `chr1:1000` reads from base 1000 to the end, and `chr1:-2000` reads the first 2000 bases. A record whose whole name has one of these forms is found first, so Ensembl names work as before.
+- **Help for one command** (`--help`): `z-fasta get --help` prints the help of `get` alone, and the other commands do the same. `z-fasta --help` still prints everything.
 
 ### Changed
 

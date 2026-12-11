@@ -40,7 +40,7 @@ const REVERSE_ONLY_FLAG = "--reverse-only";
 const ANNOTATE_RC_FLAG = "--annotate-rc";
 const MAX_POSITIONAL_REGIONS = 1024;
 
-const USAGE =
+const OVERVIEW =
     \\usage: z-fasta <command> [options]
     \\
     \\Commands:
@@ -49,17 +49,40 @@ const USAGE =
     \\  stats    Show statistics for a FASTA file
     \\  validate Check FASTA structure, alphabets, headers, and fix safe format issues
     \\
+;
+
+const GENERAL_OPTIONS =
     \\General options:
-    \\  -h, --help     Show this help message
+    \\  -h, --help     Show this help, or that of one command: z-fasta get --help
     \\  -V, --version  Print version
     \\  --error-format=text|json  Select stderr diagnostics (default: text)
     \\
-    \\Index options:
+;
+
+const COMMAND_OPTIONS =
+    \\Options of every command:
+    \\  -h, --help                Show this help
+    \\  --error-format=text|json  Select stderr diagnostics (default: text)
+    \\
+;
+
+const INDEX_USAGE =
+    \\Index usage:
+    \\  z-fasta index [options] <file.fasta>
     \\  --emit-fai   Output FAI to stdout when every record has fixed line geometry;
     \\               otherwise fails and directs you to default .zfi indexing
     \\  Every record with bases is indexed, duplicate names included; get resolves
     \\  a duplicate name to its first record.
     \\
+;
+
+const INDEX_EXAMPLES =
+    \\  z-fasta index genome.fa                  Create .zfi binary index
+    \\  z-fasta index --emit-fai genome.fa       Output FAI to stdout
+    \\
+;
+
+const GET_USAGE =
     \\Get usage:
     \\  z-fasta get <file.fasta> [options] <region> [region ...]
     \\  z-fasta get <file.fasta> [options] --names file.txt|-
@@ -75,6 +98,31 @@ const USAGE =
     \\  --summary       Print region count, total bases, and elapsed time to stderr
     \\  Positional regions: max 1024 per invocation. Names and BED input stream.
     \\
+;
+
+const GET_EXAMPLES =
+    \\  z-fasta get genome.fa chr1:1000-2000     Extract region
+    \\  z-fasta get genome.fa chr1               Extract full sequence
+    \\  z-fasta get genome.fa chr1:1000-2000 --rc
+    \\  z-fasta get genome.fa --bed regions.bed  Extract BED regions
+    \\  z-fasta get genome.fa --names ids.txt    Extract whole sequences from a file
+    \\  z-fasta get genome.fa --bed regions.bed --strand-aware --summary
+    \\
+;
+
+const STATS_USAGE =
+    \\Stats usage:
+    \\  z-fasta stats <file.fasta>
+    \\  Reads the index beside the file, .zfi first; z-fasta index makes one.
+    \\
+;
+
+const STATS_EXAMPLES =
+    \\  z-fasta stats genome.fa                  Show stats with composition
+    \\
+;
+
+const VALIDATE_USAGE =
     \\Validate usage:
     \\  z-fasta validate [options] <file.fasta|->
     \\  --strict                 Treat warnings as errors
@@ -89,20 +137,20 @@ const USAGE =
     \\  --index[=PATH]           Compare with PATH (.zfi or .fai), or the index get would load
     \\  Counts every finding exactly and reports each code's first occurrence.
     \\
-    \\Examples:
-    \\  z-fasta index genome.fa                  Create .zfi binary index
-    \\  z-fasta index --emit-fai genome.fa       Output FAI to stdout
-    \\  z-fasta get genome.fa chr1:1000-2000     Extract region
-    \\  z-fasta get genome.fa chr1               Extract full sequence
-    \\  z-fasta get genome.fa chr1:1000-2000 --rc
-    \\  z-fasta get genome.fa --bed regions.bed  Extract BED regions
-    \\  z-fasta get genome.fa --names ids.txt    Extract whole sequences from a file
-    \\  z-fasta get genome.fa --bed regions.bed --strand-aware --summary
-    \\  z-fasta stats genome.fa                  Show stats with composition
+;
+
+const VALIDATE_EXAMPLES =
     \\  z-fasta validate genome.fa               Check FASTA validity
     \\  z-fasta validate --json genome.fa
     \\
 ;
+
+const HELP = OVERVIEW ++ "\n" ++ GENERAL_OPTIONS ++ "\n" ++ INDEX_USAGE ++ "\n" ++ GET_USAGE ++ "\n" ++ STATS_USAGE ++ "\n" ++ VALIDATE_USAGE ++
+    "\nExamples:\n" ++ INDEX_EXAMPLES ++ GET_EXAMPLES ++ STATS_EXAMPLES ++ VALIDATE_EXAMPLES;
+
+fn commandHelp(comptime usage: []const u8, comptime examples: []const u8) []const u8 {
+    return comptime usage ++ "\nExamples:\n" ++ examples ++ "\n" ++ COMMAND_OPTIONS;
+}
 
 const ParseTransformFlagsError = error{ConflictingTransformFlags};
 
@@ -279,7 +327,7 @@ fn runCli(init: std.process.Init.Minimal) u8 {
     const terminal_command = if (command) |cmd| std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V") else false;
     if (command) |cmd| {
         if (format == .text and terminal_command) {
-            const bytes = if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) USAGE else "z-fasta " ++ VERSION ++ "\n";
+            const bytes = if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) HELP else "z-fasta " ++ VERSION ++ "\n";
             const write_failure = writeStdoutDirect(bytes) orelse return 0;
             if (brokenPipe(write_failure.cause)) return BROKEN_PIPE_STATUS;
             var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
@@ -321,7 +369,7 @@ fn brokenPipe(cause: ?diagnostics.Cause) bool {
 
 fn dispatch(cli: *Cli, environ: std.process.Environ, command: ?[]const u8) diagnostics.Error!u8 {
     const cmd = command orelse return cli.fail(.{ .@"usage.command_required" = {} });
-    if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) return cli.stdout(USAGE);
+    if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) return cli.stdout(HELP);
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) return cli.stdout("z-fasta " ++ VERSION ++ "\n");
     return switch (cli.failure.operation) {
         .index => runIndex(cli, environ),
@@ -336,7 +384,7 @@ fn runIndex(cli: *Cli, environ: std.process.Environ) diagnostics.Error!u8 {
     var emit_fai = false;
     var path: ?[]const u8 = null;
     while (cli.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return cli.stdout(USAGE);
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return cli.stdout(commandHelp(INDEX_USAGE, INDEX_EXAMPLES));
         if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V")) return cli.stdout("z-fasta " ++ VERSION ++ "\n");
         if (std.mem.eql(u8, arg, "--emit-fai")) emit_fai = true else {
             try cli.positional(arg);
@@ -363,7 +411,7 @@ fn runGetCmd(cli: *Cli) diagnostics.Error!u8 {
     var regions: std.ArrayList([]const u8) = .empty;
     defer regions.deinit(command_allocator);
     while (cli.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return cli.stdout(USAGE);
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return cli.stdout(commandHelp(GET_USAGE, GET_EXAMPLES));
         if (std.mem.eql(u8, arg, "--bed")) {
             if (bed_path != null) return cli.fail(.{ .@"usage.repeated_option" = .{ .option = .bed } });
             bed_path = try cli.value(.bed, .path);
@@ -406,7 +454,7 @@ fn runGetCmd(cli: *Cli) diagnostics.Error!u8 {
 fn runStatsCmd(cli: *Cli) diagnostics.Error!u8 {
     var path: ?[]const u8 = null;
     while (cli.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return cli.stdout(USAGE);
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return cli.stdout(commandHelp(STATS_USAGE, STATS_EXAMPLES));
         try cli.positional(arg);
         if (path != null) return cli.fail(.{ .@"usage.extra_argument" = .{ .argument = .fasta_path, .allowed_count = 1 } });
         path = arg;
@@ -421,7 +469,7 @@ fn runValidateCmd(cli: *Cli) diagnostics.Error!u8 {
     var options = validator.Options{ .producer_version = VERSION };
     var saw_width = false;
     while (cli.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return cli.stdout(USAGE);
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return cli.stdout(commandHelp(VALIDATE_USAGE, VALIDATE_EXAMPLES));
         if (std.mem.eql(u8, arg, "--strict")) options.strict = true else if (std.mem.eql(u8, arg, "--json")) options.json = true else if (std.mem.eql(u8, arg, "--fix")) options.fix = true else if (std.mem.eql(u8, arg, "--index") or std.mem.startsWith(u8, arg, "--index=")) {
             if (options.index != null) return cli.fail(.{ .@"usage.repeated_option" = .{ .option = .index } });
             options.index = try indexSelection(cli, arg);

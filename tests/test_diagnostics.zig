@@ -20,11 +20,12 @@ const HELP_STDOUT =
     \\  validate Check FASTA structure, alphabets, headers, and fix safe format issues
     \\
     \\General options:
-    \\  -h, --help     Show this help message
+    \\  -h, --help     Show this help, or that of one command: z-fasta get --help
     \\  -V, --version  Print version
     \\  --error-format=text|json  Select stderr diagnostics (default: text)
     \\
-    \\Index options:
+    \\Index usage:
+    \\  z-fasta index [options] <file.fasta>
     \\  --emit-fai   Output FAI to stdout when every record has fixed line geometry;
     \\               otherwise fails and directs you to default .zfi indexing
     \\  Every record with bases is indexed, duplicate names included; get resolves
@@ -44,6 +45,10 @@ const HELP_STDOUT =
     \\  --annotate-rc   Annotate the final output orientation when it is transformed
     \\  --summary       Print region count, total bases, and elapsed time to stderr
     \\  Positional regions: max 1024 per invocation. Names and BED input stream.
+    \\
+    \\Stats usage:
+    \\  z-fasta stats <file.fasta>
+    \\  Reads the index beside the file, .zfi first; z-fasta index makes one.
     \\
     \\Validate usage:
     \\  z-fasta validate [options] <file.fasta|->
@@ -74,6 +79,23 @@ const HELP_STDOUT =
     \\
 ;
 const VERSION_STDOUT = "z-fasta " ++ @import("test_options").version ++ "\n";
+
+fn helpSection(title: []const u8) []const u8 {
+    const start = std.mem.find(u8, HELP_STDOUT, title).?;
+    return HELP_STDOUT[start .. std.mem.findPos(u8, HELP_STDOUT, start, "\n\n").? + 1];
+}
+
+fn helpOf(allocator: std.mem.Allocator, command: []const u8, title: []const u8) ![]u8 {
+    var help: std.ArrayList(u8) = .empty;
+    errdefer help.deinit(allocator);
+    try help.print(allocator, "{s}\nExamples:\n", .{helpSection(title)});
+    var examples = std.mem.splitScalar(u8, HELP_STDOUT[std.mem.find(u8, HELP_STDOUT, "Examples:\n").?..], '\n');
+    while (examples.next()) |line| {
+        if (std.mem.startsWith(u8, line, "  z-fasta ") and std.mem.startsWith(u8, line["  z-fasta ".len..], command)) try help.print(allocator, "{s}\n", .{line});
+    }
+    try help.appendSlice(allocator, "\nOptions of every command:\n  -h, --help                Show this help\n  --error-format=text|json  Select stderr diagnostics (default: text)\n");
+    return help.toOwnedSlice(allocator);
+}
 
 fn retainTemporaryLabel(failure: *diagnostics.Failure) void {
     var local_path = [_]u8{ 't', 'e', 'm', 'p', '/', 'a', 0xff };
@@ -501,8 +523,10 @@ test "[cli] - [dispatch]: writes help and rejects missing or unknown commands" {
     }
     try std.testing.expectEqual(@as(usize, 0), help.stderr.len);
     try std.testing.expectEqualStrings(HELP_STDOUT, help.stdout);
-    for ([_][]const u8{ "index", "get", "stats", "validate" }) |command| {
-        try support.expectCliSuccess(allocator, &.{ zfasta_bin, command, "--help" }, HELP_STDOUT);
+    for ([_][]const u8{ "index", "get", "stats", "validate" }, [_][]const u8{ "Index usage:\n", "Get usage:\n", "Stats usage:\n", "Validate usage:\n" }) |command, title| {
+        const expected = try helpOf(allocator, command, title);
+        defer allocator.free(expected);
+        for ([_][]const u8{ "--help", "-h" }) |option| try support.expectCliSuccess(allocator, &.{ zfasta_bin, command, option }, expected);
     }
 
     const cases = [_][]const []const u8{
@@ -569,7 +593,9 @@ test "[cli] - [dispatch]: respects placement, values, repetition and help priori
     defer std.testing.allocator.free(help.stdout);
     defer std.testing.allocator.free(help.stderr);
     try std.testing.expectEqual(@as(u8, 0), help.term.exited);
-    try std.testing.expectEqualStrings(HELP_STDOUT, help.stdout);
+    const expected_help = try helpOf(std.testing.allocator, "get", "Get usage:\n");
+    defer std.testing.allocator.free(expected_help);
+    try std.testing.expectEqualStrings(expected_help, help.stdout);
     try std.testing.expectEqualStrings("", help.stderr);
     for ([_][]const u8{ "--error-format=text", "--error-format=json" }) |format| {
         for ([_][]const u8{ "--help", "-h", "--version", "-V" }) |option| {
