@@ -1822,7 +1822,7 @@ pub fn SourceDedupWith(comptime Diag: type) type {
         pub fn Tables(comptime Offset: type) type {
             return struct {
                 pub const CACHE_FLAG: u64 = @as(u64, 1) << (@bitSizeOf(Offset) - 1);
-                const Key = struct { fingerprint: u32, offset: Offset };
+                const Key = struct { fingerprint: u32, offset: Offset align(@alignOf(u32)) };
                 const BLOCK_ENTRIES = 4096;
                 const GROW_LOOKAHEAD = 16;
                 const Vec = @Vector(16, u8);

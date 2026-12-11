@@ -55,7 +55,7 @@ Sequence passes through buffers of a fixed size, so the length of a chromosome d
 | `validate --index`             |                   23 MiB |                   89 MiB |
 | `index`                        |                    6 MiB |                   20 MiB |
 
-- `validate` remembers every name to find repeats, at about 18 bytes each. From a pipe it keeps the names themselves too. `--max-name-memory` sets a cap ([Validation and repair](Validation-and-Repair#memory)).
+- `validate` remembers every name to find repeats, at about 18 bytes each, or 24 in a file of 2 GB or more. From a pipe it keeps the names themselves too. `--max-name-memory` sets a cap ([Validation and repair](Validation-and-Repair#memory)).
 - `index` keeps the table of names in memory, about 5 bytes per record, and moves the rest to temporary files when it grows. These are on disk unless you say otherwise ([where they go](Indexing#safe-to-run-again)), and the table above does not count them.
 - **An uneven record** costs memory for its lines. With 30 million bases on 500,000 lines of different widths, `index` peaks at 13 MiB, and `get` at 12 MiB when it reads from that record.
 

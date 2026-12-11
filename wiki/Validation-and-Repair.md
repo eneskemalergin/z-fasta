@@ -232,7 +232,7 @@ $ z-fasta validate --json messy.fa | jq -c '.validation.codes[] | [.code, .sever
 
 ## Memory
 
-One part of the check grows with the file: finding repeated names means remembering every name. On a file, `validate` keeps about 18 bytes for each one and reads the name itself back when it has to. Reading from a pipe, it cannot go back, so it keeps the names too. Everything else passes through buffers of a fixed size.
+One part of the check grows with the file: finding repeated names means remembering every name. On a file, `validate` keeps about 18 bytes for each one, or 24 in a file of 2 GB or more, and reads the name itself back when it has to. Reading from a pipe, it cannot go back, so it keeps the names too. Everything else passes through buffers of a fixed size.
 
 `--max-name-memory BYTES` caps that part. When the cap is reached, the search for repeated names stops, every other check still finishes, and the report says it is incomplete. A file needs a cap of at least 1 MiB, since most of that is set aside before the first name; a smaller one, like this, stops the search at once:
 
