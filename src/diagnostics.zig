@@ -424,6 +424,7 @@ pub const Blocker = union(enum) {
     header_control_byte: ControlByte,
     sequence_control_byte: ControlByte,
     sequence_header_marker: void,
+    sequence_comment_marker: void,
 
     pub fn code(self: *const Blocker) Code {
         return switch (self.*) {
@@ -433,6 +434,7 @@ pub const Blocker = union(enum) {
             .header_control_byte => .@"fasta.header_control_byte",
             .sequence_control_byte => .@"fasta.sequence_control_byte",
             .sequence_header_marker => .@"fasta.sequence_header_marker",
+            .sequence_comment_marker => .@"fasta.sequence_comment_marker",
         };
     }
 };
@@ -476,6 +478,7 @@ pub const Details = union(enum(u8)) {
     @"fasta.header_control_byte": ControlByte,
     @"fasta.sequence_control_byte": ControlByte,
     @"fasta.sequence_header_marker": void,
+    @"fasta.sequence_comment_marker": void,
     @"fasta.empty_record": void,
     @"fasta.empty_identifier": void,
     @"fasta.duplicate_identifier": Duplicate,
@@ -854,6 +857,7 @@ fn describeCode(code: Code) Metadata {
         .@"fasta.header_control_byte" => describe(code, .structure, .finding, .byte, .correct_data, error.InvalidFasta),
         .@"fasta.sequence_control_byte" => describe(code, .structure, .finding, .byte, .correct_data, error.InvalidFasta),
         .@"fasta.sequence_header_marker" => warning(code, .structure, .byte),
+        .@"fasta.sequence_comment_marker" => warning(code, .structure, .byte),
         .@"fasta.empty_record" => warning(code, .structure, .record),
         .@"fasta.empty_identifier" => describe(code, .identifiers, .finding, .record, .correct_data, error.InvalidFasta),
         .@"fasta.duplicate_identifier" => describe(code, .identifiers, .finding, .record, .correct_data, error.InvalidFasta),

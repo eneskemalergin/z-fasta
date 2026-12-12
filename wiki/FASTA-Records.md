@@ -66,7 +66,7 @@ ACgtA?-N
 
 `index` and `get` do not judge a symbol: the `?` above is in the output because it is in the file. Judging is what [`validate`](Validation-and-Repair) is for. A `>` in the middle of a sequence line is a symbol too, and only a `>` at the start of a line begins a header.
 
-Some old files hold comments, on lines that start with `;`. `index`, `get`, and `stats` read such a line as sequence, letters and all, as seqtk and SeqKit do, while samtools refuses the file. `validate` reports each one as an error, so take them out first: `grep -v '^;' old.fa > clean.fa`.
+Some old files hold comments, on lines that start with `;`. `index`, `get`, and `stats` read such a line as sequence, letters and all, as seqtk and SeqKit do, while samtools refuses the file unless the line is as long as its neighbors. `validate` reports each one as an error, so take them out first: `grep -v '^;' old.fa > clean.fa`.
 
 ## Lines
 

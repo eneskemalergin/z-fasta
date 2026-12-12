@@ -43,10 +43,10 @@ fn reportBytes(allocator: std.mem.Allocator, data: []const u8, rules: validator.
 }
 
 fn repairBytes(allocator: std.mem.Allocator, data: []const u8, width: u64) ![]u8 {
-    return (try repairCopy(allocator, data, width)).bytes;
+    return (try repairCopy(allocator, data, .{}, width)).bytes;
 }
 
-fn repairCopy(allocator: std.mem.Allocator, data: []const u8, width: u64) !struct { bytes: []u8, changes: reporting.Validation.Copy } {
+fn repairCopy(allocator: std.mem.Allocator, data: []const u8, rules: validator.Rules, width: u64) !struct { bytes: []u8, changes: reporting.Validation.Copy } {
     const report = try allocator.create(validator.Report);
     defer allocator.destroy(report);
     const buffer = try allocator.alloc(u8, 4096);
@@ -56,7 +56,7 @@ fn repairCopy(allocator: std.mem.Allocator, data: []const u8, width: u64) !struc
     errdefer output.deinit();
     var failure: diagnostics.Failure = undefined;
     errdefer std.testing.expectEqual(null, report.copy) catch @panic("a failed repair described a copy");
-    try validator.repair(allocator, &reader, buffer, null, .{}, width, &output.writer, report, &failure);
+    try validator.repair(allocator, &reader, buffer, null, rules, width, &output.writer, report, &failure);
     return .{ .bytes = try output.toOwnedSlice(), .changes = report.copy.? };
 }
 
@@ -154,7 +154,7 @@ fn expectSameFindings(a: *const validator.Report, b: *const validator.Report) !v
 
 fn largeInput(allocator: std.mem.Allocator, random: std.Random, protein: bool) ![]u8 {
     const alphabet = if (protein) "ACDEFGHIKLMNPQRSTVWY" else "ACGTNacgtn";
-    const odd = "RYKMSWBDHVU?@1.*-\x00\x01\x7f\xff \t\r";
+    const odd = "RYKMSWBDHVU?@1.*->\x00\x01\x7f\xff \t\r";
     const eol: []const u8 = if (random.boolean()) "\n" else "\r\n";
     const width = random.intRangeAtMost(usize, 50, 80);
     var out: std.ArrayList(u8) = .empty;
@@ -221,7 +221,7 @@ fn checkValidatorProperties(data: []const u8) !void {
     try std.testing.expectEqual(reporting.Validation.Completion.complete, report.completion);
     try std.testing.expectEqual(@as(u64, data.len), report.examined.bytes);
     try std.testing.expectEqual(report.examined.records, report.examined.records_completed);
-    const fixed = repairCopy(allocator, data, 7) catch |err| switch (err) {
+    const fixed = repairCopy(allocator, data, .{}, 7) catch |err| switch (err) {
         error.RepairRefused => return,
         else => return err,
     };
@@ -233,7 +233,7 @@ fn checkValidatorProperties(data: []const u8) !void {
     for (again.findings) |finding| {
         if (finding.occurrences != 0) try std.testing.expect(diagnostics.metadata(finding.code).category != .format);
     }
-    const twice = try repairCopy(allocator, fixed.bytes, 7);
+    const twice = try repairCopy(allocator, fixed.bytes, .{}, 7);
     defer allocator.free(twice.bytes);
     try std.testing.expectEqualStrings(fixed.bytes, twice.bytes);
     try std.testing.expectEqual(reporting.Validation.Copy{ .wrap_width = 7 }, twice.changes);
@@ -938,16 +938,17 @@ test "[property] - [validate fix]: the report names every change of the copy, an
         defer allocator.free(messy);
         for (messy, 0..) |*byte, i| {
             const lone_cr = byte.* == '\r' and (i + 1 == messy.len or messy[i + 1] != '\n');
-            if (lone_cr or byte.* == ';' or (byte.* < ' ' and std.mem.findScalar(u8, "\r\n\t", byte.*) == null)) byte.* = 'A';
+            const marks_nothing = byte.* == ';' or (byte.* == '>' and i != 0 and messy[i - 1] != '\n');
+            if (lone_cr or marks_nothing or (byte.* < ' ' and std.mem.findScalar(u8, "\r\n\t", byte.*) == null)) byte.* = 'A';
         }
         const lead = ([_][]const u8{ "", "\xEF\xBB\xBF", "\n \t\r\n", "\xEF\xBB\xBF\r\n" })[random.uintLessThan(usize, 4)];
         const data = try std.mem.concat(allocator, u8, &.{ lead, messy });
         defer allocator.free(data);
         const width = ([_]u64{ 1, 7, 60, 61, 80, 1000 })[random.uintLessThan(usize, 6)];
-        const fixed = try repairCopy(allocator, data, width);
+        const fixed = try repairCopy(allocator, data, .{}, width);
         defer allocator.free(fixed.bytes);
         try std.testing.expectEqual(try differencesOf(allocator, data, fixed.bytes, width), fixed.changes);
-        const twice = try repairCopy(allocator, fixed.bytes, width);
+        const twice = try repairCopy(allocator, fixed.bytes, .{}, width);
         defer allocator.free(twice.bytes);
         try std.testing.expectEqualStrings(fixed.bytes, twice.bytes);
         try std.testing.expectEqual(reporting.Validation.Copy{ .wrap_width = width }, twice.changes);
@@ -1171,31 +1172,58 @@ test "[cli] - [validate fix]: writes the repaired copy and reports the input" {
     try std.testing.expect(report.get("validation").?.object.get("copy").? == .null);
 }
 
-test "[unit] - [validate repair]: a '>' inside a sequence line is reported and blocks repair" {
+test "[unit] - [validate repair]: a '>' or ';' inside a sequence line is reported and blocks repair" {
     const allocator = std.testing.allocator;
-    const long = "ACGT" ** 40 ++ ">" ++ "ACGT" ** 40;
-    const data = ">a\nAB>CD\n" ++ long ++ "\n>b\n >X\n";
-    for ([_]validator.Rules{ .{}, .{ .alphabet = .any }, .{ .custom_alphabet = "ABCDGTX>" } }) |rules| {
-        const report = try reportBytes(allocator, data, rules);
-        defer allocator.destroy(report);
-        const marker = report.finding(.@"fasta.sequence_header_marker");
-        try std.testing.expectEqual(@as(u64, 3), marker.occurrences);
-        try std.testing.expectEqual(@as(u64, 2), marker.records);
-        try std.testing.expectEqual(@as(?u64, 5), marker.first.?.at.location.offset);
-    }
+    const Case = struct { mark: u8, code: diagnostics.Code };
+    const cases = [_]Case{ .{ .mark = '>', .code = .@"fasta.sequence_header_marker" }, .{ .mark = ';', .code = .@"fasta.sequence_comment_marker" } };
+    const all_rules = [_]validator.Rules{ .{}, .{ .alphabet = .protein }, .{ .alphabet = .any }, .{ .custom_alphabet = "ACGT>" } };
+    inline for (cases) |case| {
+        errdefer std.debug.print("mark {c}\n", .{case.mark});
+        const scattered = try std.mem.replaceOwned(u8, allocator, ">a\nAC#CD\n" ++ "ACGT" ** 40 ++ "#" ++ "ACGT" ** 40 ++ "\n>b\n #X\n", "#", &.{case.mark});
+        defer allocator.free(scattered);
+        for (all_rules) |rules| {
+            const report = try reportBytes(allocator, scattered, rules);
+            defer allocator.destroy(report);
+            const found = report.finding(case.code);
+            try std.testing.expectEqual(@as(u64, 3), found.occurrences);
+            try std.testing.expectEqual(@as(u64, 2), found.records);
+            try std.testing.expectEqual(@as(?u64, 5), found.first.?.at.location.offset);
 
+            for ([_][]const u8{ "ACGTACGTAC\n", "ACGTACGTAC\r\n" }) |line| {
+                for ([_]usize{ 0, 1, 2, 7, 11 }) |at_line| for ([_]usize{ 1, 9 }) |column| {
+                    errdefer std.debug.print("rules {s} line {d} column {d}\n", .{ @tagName(rules.alphabet), at_line, column });
+                    var data: std.ArrayList(u8) = .empty;
+                    defer data.deinit(allocator);
+                    try data.appendSlice(allocator, ">a\n");
+                    for (0..12) |_| try data.appendSlice(allocator, line);
+                    const offset = 3 + at_line * line.len + column;
+                    data.items[offset] = case.mark;
+                    const even = try reportBytes(allocator, data.items, rules);
+                    defer allocator.destroy(even);
+                    try std.testing.expectEqual(@as(u64, 1), even.finding(case.code).occurrences);
+                    try expectBlockedRepair(data.items, rules, case.code, offset);
+                };
+            }
+        }
+    }
+    const declared = try repairCopy(allocator, ">a\nAC;GT\n", .{ .custom_alphabet = "ACGT;" }, 2);
+    defer allocator.free(declared.bytes);
+    try std.testing.expectEqualStrings(">a\nAC\n;G\nT\n", declared.bytes);
+}
+
+fn expectBlockedRepair(data: []const u8, rules: validator.Rules, code: diagnostics.Code, offset: usize) !void {
+    const allocator = std.testing.allocator;
     const report = try allocator.create(validator.Report);
     defer allocator.destroy(report);
-    const buffer = try allocator.alloc(u8, 4096);
-    defer allocator.free(buffer);
-    var reader = std.Io.Reader.fixed(">a\nAB>CD\n");
+    var buffer: [4096]u8 = undefined;
+    var reader = std.Io.Reader.fixed(data);
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
     var failure: diagnostics.Failure = undefined;
-    try std.testing.expectError(error.RepairRefused, validator.repair(allocator, &reader, buffer, null, .{ .alphabet = .any }, 2, &output.writer, report, &failure));
-    const blocked = failure.primary().?.details.@"repair.blocked";
-    try std.testing.expectEqual(diagnostics.Code.@"fasta.sequence_header_marker", blocked.blocker.code());
-    try std.testing.expectEqual(@as(?u64, 5), failure.primary().?.at.location.offset);
+    try std.testing.expectError(error.RepairRefused, validator.repair(allocator, &reader, &buffer, null, rules, 7, &output.writer, report, &failure));
+    const primary = failure.primary().?;
+    try std.testing.expectEqual(code, primary.details.@"repair.blocked".blocker.code());
+    try std.testing.expectEqual(@as(?u64, offset), primary.at.location.offset);
 }
 
 test "[cli] - [validate fix]: refuses blocked rewrites and keeps the destination" {

@@ -9,7 +9,10 @@ All notable changes to z-fasta are documented here. The format follows [Keep a C
 Two changes need action:
 
 - **Index every FASTA again.** A `.zfi` has a new format: an older file stops this version with `index.unsupported_version`, and a new one stops older versions and programs built with the older package. A `.fai` works as before.
-- **Repair files with `;` comment lines again.** Versions 0.4.0 to 0.4.3 wrote the text of these lines into the sequence, and so did earlier versions with `--fix-format-only`.
+- **Repair these files again, from the original.** Versions 0.4.0 to 0.4.3 could write a wrong copy of them.
+  - A file with `;` comment lines: their text went into the sequence. Earlier versions did this with `--fix-format-only`.
+  - A file with a `;` inside a sequence line: it could land at the start of a line, which makes that line a comment.
+  - A file with a `>` inside a sequence line, repaired with `--type any`: it could land at the start of a line and split the record.
 
 ### Added
 
@@ -48,6 +51,9 @@ Two changes need action:
 ### Fixed
 
 - **Comment lines** (`validate`): a line that starts with `;` is an error of its own, `fasta.comment_line`, and its letters do not count as sequence. `--fix` refuses a file that holds one.
+- **Marks inside a sequence line** (`validate`):
+  - A `;` there gets a warning, `fasta.sequence_comment_marker`, and `--fix` refuses the file, as it does for a `>`.
+  - With `--type any`, a `>` is found on every line. Before, it could go unnoticed after the first line of a record.
 - **Changes of a repaired copy** (`validate --fix`): the last line of the report, and `copy` in the JSON, say what the copy changed. Before, the report of a file with CRLF line endings, or with blank lines before the first header, said `no findings` although the copy differed.
 - **Temporary files** (`index`):
   - They go to `/var/tmp` before `/tmp`, which many Linux systems keep in memory. Before, a run could be stopped for lack of memory although `index` itself needed little.

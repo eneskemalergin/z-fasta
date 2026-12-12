@@ -191,6 +191,7 @@ const REPORT_CODES = [_]diagnostics.Code{
     .@"fasta.header_control_byte",
     .@"fasta.sequence_control_byte",
     .@"fasta.sequence_header_marker",
+    .@"fasta.sequence_comment_marker",
     .@"fasta.empty_record",
     .@"fasta.empty_identifier",
     .@"fasta.duplicate_identifier",
@@ -326,6 +327,7 @@ fn fixBlocker(report: *const Report) ?FixBlocker {
     if (report.finding(.@"fasta.header_control_byte").first) |first| keepEarliest(&best, .{ .header_control_byte = first.details.@"fasta.header_control_byte" }, first.at);
     if (report.finding(.@"fasta.sequence_control_byte").first) |first| keepEarliest(&best, .{ .sequence_control_byte = first.details.@"fasta.sequence_control_byte" }, first.at);
     if (report.finding(.@"fasta.sequence_header_marker").first) |first| keepEarliest(&best, .{ .sequence_header_marker = {} }, first.at);
+    if (report.finding(.@"fasta.sequence_comment_marker").first) |first| keepEarliest(&best, .{ .sequence_comment_marker = {} }, first.at);
     return best;
 }
 
@@ -795,11 +797,12 @@ const Scan = struct {
             .protein => .{ buildAlphabet(fasta.PROTEIN_SYMBOLS), buildAlphabet(fasta.PROTEIN_SYMBOLS) },
             .any => .{ @splat(true), @splat(true) },
         };
+        const semicolon_is_symbol = if (rules.custom_alphabet) |custom| std.mem.findScalar(u8, custom, ';') != null else false;
         var classes: [256]u8 = undefined;
         for (&classes, 0..) |*class, index| {
             const byte: u8 = @intCast(index);
             class.* = if (byte == ' ' or byte == '\t') WHITESPACE else if (byte < ' ') CONTROL else @as(u8, @intFromBool(!alphabets[0][index])) | @as(u8, @intFromBool(!alphabets[1][index])) << 1;
-            if (byte == '>') class.* |= MARKER;
+            if (byte == '>' or (byte == ';' and !semicolon_is_symbol)) class.* |= MARKER;
         }
         var self = Scan{
             .allocator = allocator,
@@ -818,7 +821,7 @@ const Scan = struct {
             },
             .names = .stopped,
             .budget = if (rules.max_name_bytes) |limit| .{ .child = allocator, .limit = limit } else null,
-            .semicolon_is_symbol = if (rules.custom_alphabet) |custom| std.mem.findScalar(u8, custom, ';') != null else false,
+            .semicolon_is_symbol = semicolon_is_symbol,
         };
         if (rules.custom_alphabet != null or rules.alphabet != .auto) self.chooseAlphabet(0);
         return self;
@@ -983,7 +986,7 @@ const Scan = struct {
             .plain_dna => fasta.countDenseLines(fasta.PlainDna, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
             .plain_rna => fasta.countDenseLines(fasta.PlainRna, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
             .protein => fasta.countDenseLines(fasta.ProteinSymbols, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
-            .any => linesBeforeComment(fasta.countDenseLines(fasta.Bases, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines), data[i..], @intCast(line_bytes)),
+            .any => fasta.countDenseLines(fasta.UnmarkedBases, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
         };
         self.dense_block_lines = run.block_lines;
         return run.lines;
@@ -1072,7 +1075,7 @@ const Scan = struct {
             .plain_dna => !fasta.PlainDna.anyOutside(fasta.DENSE_VECTOR_LEN, bytes),
             .plain_rna => !fasta.PlainRna.anyOutside(fasta.DENSE_VECTOR_LEN, bytes),
             .protein => !fasta.ProteinSymbols.anyOutside(fasta.DENSE_VECTOR_LEN, bytes),
-            .any => !fasta.Bases.anyOutside(fasta.DENSE_VECTOR_LEN, bytes) and std.mem.findScalar(u8, bytes, '>') == null,
+            .any => !fasta.UnmarkedBases.anyOutside(fasta.DENSE_VECTOR_LEN, bytes),
         };
         if (all_fast) {
             self.line.symbols += bytes.len;
@@ -1112,7 +1115,8 @@ const Scan = struct {
     fn countMarkers(self: *Scan, bytes: []const u8, at: u64) void {
         @branchHint(.cold);
         for (bytes, 0..) |byte, index| {
-            if (byte == '>') self.count(.{ .@"fasta.sequence_header_marker" = {} }, self.recordAt(at + index));
+            if (self.classes[byte] & MARKER == 0) continue;
+            self.count(if (byte == '>') .{ .@"fasta.sequence_header_marker" = {} } else .{ .@"fasta.sequence_comment_marker" = {} }, self.recordAt(at + index));
         }
     }
 
@@ -1505,11 +1509,6 @@ const Scan = struct {
         return self.failure.fail(.{ .details = .{ .@"io.write_failed" = {} }, .stage = .write, .at = .{ .source = .output }, .cause = .{ .zig = cause } });
     }
 };
-
-fn linesBeforeComment(run: fasta.DenseRun, data: []const u8, line_bytes: usize) fasta.DenseRun {
-    for (0..run.lines) |line| if (data[line * line_bytes] == ';') return .{ .lines = line, .block_lines = run.block_lines };
-    return run;
-}
 
 const FIRST_DEFINITION_BUFFER_BYTES = 64 * 1024;
 

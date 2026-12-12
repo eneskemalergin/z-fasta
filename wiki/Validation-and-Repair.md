@@ -85,6 +85,7 @@ An error means that a command, or another tool, will refuse the file or read it 
 | `fasta.empty_record`              | a header with no symbols after it                    |
 | `fasta.long_header`               | more than 1,024 bytes after the `>`                  |
 | `fasta.sequence_header_marker`    | a `>` in the middle of a sequence line               |
+| `fasta.sequence_comment_marker`   | a `;` in the middle of a sequence line               |
 | `header.convention_mismatch`      | a header that does not fit `--schema`                |
 | `format.inconsistent_wrapping`    | sequence lines of different widths in one record     |
 | `format.sequence_whitespace`      | spaces or tabs in a sequence line                    |
@@ -109,7 +110,7 @@ complete: examined 9 bytes, 2 lines, 1 record, 4 symbols; dna alphabet
 - `--type dna` accepts the IUPAC codes without `U`, and `--type rna` the same codes with `U` in place of `T`. The automatic nucleotide alphabet accepts both letters.
 - `--type protein` accepts the 26 letters, `*` for a stop, and `-` for a gap.
 - `--type any` accepts every symbol and still checks everything else.
-- `--custom-alphabet` takes the exact bytes to accept, and here case matters. A line that starts with `;` is a comment unless this alphabet holds `;`. An aligned DNA file is the usual reason. A gap is not a nucleotide code, so a few of them are reported as errors, and many of them make the file pass for protein:
+- `--custom-alphabet` takes the exact bytes to accept, and here case matters. With `;` among them, it is a symbol and never starts a comment. An aligned DNA file is the usual reason. A gap is not a nucleotide code, so a few of them are reported as errors, and many of them make the file pass for protein:
 
 ```console
 $ printf '>a\nACG--T\n>b\nACGTTT\n' | z-fasta validate --custom-alphabet ACGTN- -
@@ -188,7 +189,7 @@ The copy goes to the file named by `-o`, which cannot be the input, whether by a
 - text before the first header, which belongs to no record
 - a `;` comment line, whose text is no sequence and has no place in the copy
 - a control byte in a header or a sequence line
-- a `>` in the middle of a sequence line, which new wrapping could turn into a header
+- a `>` or a `;` in the middle of a sequence line, which new wrapping could turn into a header or a comment
 - no records at all
 
 ```console

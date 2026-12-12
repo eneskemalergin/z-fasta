@@ -80,6 +80,20 @@ pub const Bases = struct {
     }
 };
 
+pub const UnmarkedBases = struct {
+    pub fn countOutside(comptime vector_len: usize, data: []const u8) usize {
+        return countOutsideWith(vector_len, data, isUnmarked);
+    }
+
+    pub fn anyOutside(comptime vector_len: usize, data: []const u8) bool {
+        return anyOutsideWith(vector_len, data, isUnmarked);
+    }
+
+    fn isUnmarked(comptime Vec: type, bytes: Vec) @Vector(@typeInfo(Vec).vector.len, bool) {
+        return (bytes > @as(Vec, @splat(' '))) & (bytes != @as(Vec, @splat('>'))) & (bytes != @as(Vec, @splat(';')));
+    }
+};
+
 pub const NUCLEOTIDE_SYMBOLS = "ACGTUNRYWSMKHBVDacgtunrywsmkhbvd";
 pub const DNA_SYMBOLS = "ACGTNRYWSMKHBVDacgtnrywsmkhbvd";
 pub const RNA_SYMBOLS = "ACGUNRYWSMKHBVDacgunrywsmkhbvd";

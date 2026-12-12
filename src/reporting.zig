@@ -919,6 +919,7 @@ fn message(code: diagnostics.Code) []const u8 {
         .@"fasta.comment_line" => "Line is a ';' comment, which most tools refuse or read as sequence.",
         .@"fasta.header_control_byte" => "Header contains a prohibited control byte.",
         .@"fasta.sequence_header_marker" => "Sequence line contains '>', which starts a header at a line start.",
+        .@"fasta.sequence_comment_marker" => "Sequence line contains ';', which starts a comment at a line start.",
         .@"fasta.sequence_control_byte" => "Sequence contains a prohibited control byte.",
         .@"fasta.empty_record" => "FASTA record contains no sequence symbols.",
         .@"fasta.empty_identifier" => "Header has an empty identifier.",

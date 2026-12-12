@@ -117,7 +117,7 @@ request.sequence_not_found
 
 ## Every code
 
-There are 105. Each entry gives the kind (a failure stops the command; a finding is something `validate` or a loader saw in the data), what one occurrence of a finding is counted per, and the fields under `data`. Ten findings are warnings: `fasta.empty_record`, `fasta.long_header`, `fasta.sequence_header_marker`, `header.convention_mismatch`, and the six `format.` codes. Everything else is an error.
+There are 106. Each entry gives the kind (a failure stops the command; a finding is something `validate` or a loader saw in the data), what one occurrence of a finding is counted per, and the fields under `data`. Eleven findings are warnings: `fasta.empty_record`, `fasta.long_header`, `fasta.sequence_header_marker`, `fasta.sequence_comment_marker`, `header.convention_mismatch`, and the six `format.` codes. Everything else is an error.
 
 - `usage`
   - `usage.command_required`: failure; no fields.
@@ -160,6 +160,7 @@ There are 105. Each entry gives the kind (a failure stops the command; a finding
   - `fasta.header_control_byte`: finding per byte; fields `byte`, `grammar`.
   - `fasta.sequence_control_byte`: finding per byte; fields `byte`, `grammar`.
   - `fasta.sequence_header_marker`: finding per byte; no fields.
+  - `fasta.sequence_comment_marker`: finding per byte; no fields.
   - `fasta.empty_record`: finding per record; no fields.
   - `fasta.empty_identifier`: finding per record; no fields.
   - `fasta.duplicate_identifier`: finding per record; fields `identifier`.
