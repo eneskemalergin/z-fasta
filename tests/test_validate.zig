@@ -211,33 +211,69 @@ const FailingSource = struct {
 
 fn fuzzValidator(_: void, smith: *std.testing.Smith) !void {
     var storage: [512]u8 = undefined;
-    try checkValidatorProperties(storage[0..smith.slice(&storage)]);
+    const data = storage[0..smith.slice(&storage)];
+    const rules = validator.Rules{ .alphabet = smith.value(validator.Alphabet) };
+    const width = smith.valueRangeAtMost(u8, 1, 80);
+    try checkValidatorProperties(data, rules, width, smith.valueRangeAtMost(u8, 1, 64));
 }
 
-fn checkValidatorProperties(data: []const u8) !void {
+fn checkValidatorProperties(data: []const u8, rules: validator.Rules, width: u64, split: usize) !void {
     const allocator = std.testing.allocator;
-    const report = try reportBytes(allocator, data, .{});
+    const report = reportWith(allocator, data, 1024, rules) catch |err| return support.expectCompressed(data, err);
     defer allocator.destroy(report);
+    const in_parts = try reportWith(allocator, data, split, rules);
+    defer allocator.destroy(in_parts);
+    try expectSameFindings(report, in_parts);
     try std.testing.expectEqual(reporting.Validation.Completion.complete, report.completion);
     try std.testing.expectEqual(@as(u64, data.len), report.examined.bytes);
     try std.testing.expectEqual(report.examined.records, report.examined.records_completed);
-    const fixed = repairCopy(allocator, data, .{}, 7) catch |err| switch (err) {
+    const fixed = repairCopy(allocator, data, rules, width) catch |err| switch (err) {
         error.RepairRefused => return,
         else => return err,
     };
     defer allocator.free(fixed.bytes);
-    try std.testing.expectEqual(try differencesOf(allocator, data, fixed.bytes, 7), fixed.changes);
-    try std.testing.expectEqual(std.mem.eql(u8, data, fixed.bytes), std.meta.eql(fixed.changes, .{ .wrap_width = 7 }));
-    const again = try reportBytes(allocator, fixed.bytes, .{});
+    try expectSameContent(data, fixed.bytes);
+    try std.testing.expectEqual(try differencesOf(allocator, data, fixed.bytes, width), fixed.changes);
+    try std.testing.expectEqual(std.mem.eql(u8, data, fixed.bytes), std.meta.eql(fixed.changes, .{ .wrap_width = width }));
+    const again = try reportWith(allocator, fixed.bytes, 1024, rules);
     defer allocator.destroy(again);
     for (again.findings) |finding| {
         if (finding.occurrences != 0) try std.testing.expect(diagnostics.metadata(finding.code).category != .format);
     }
-    const twice = try repairCopy(allocator, fixed.bytes, .{}, 7);
+    const twice = try repairCopy(allocator, fixed.bytes, rules, width);
     defer allocator.free(twice.bytes);
     try std.testing.expectEqualStrings(fixed.bytes, twice.bytes);
-    try std.testing.expectEqual(reporting.Validation.Copy{ .wrap_width = 7 }, twice.changes);
+    try std.testing.expectEqual(reporting.Validation.Copy{ .wrap_width = width }, twice.changes);
 }
+
+fn expectSameContent(input: []const u8, copy: []const u8) !void {
+    var before = Content{ .rest = if (std.mem.startsWith(u8, input, "\xEF\xBB\xBF")) input[3..] else input };
+    var after = Content{ .rest = copy };
+    while (before.next()) |piece| try std.testing.expectEqualDeep(@as(?Content.Piece, piece), after.next());
+    try std.testing.expectEqual(null, after.next());
+}
+
+const Content = struct {
+    const Piece = union(enum) { header: []const u8, symbol: u8 };
+    rest: []const u8,
+    at_line_start: bool = true,
+
+    fn next(self: *Content) ?Piece {
+        while (self.rest.len != 0) {
+            const byte = self.rest[0];
+            if (self.at_line_start and byte == '>') {
+                const end = std.mem.findScalar(u8, self.rest, '\n') orelse self.rest.len;
+                const line = self.rest[0..end];
+                self.rest = self.rest[end..];
+                return .{ .header = std.mem.trimEnd(u8, line, "\r") };
+            }
+            self.rest = self.rest[1..];
+            self.at_line_start = byte == '\n';
+            if (byte > ' ') return .{ .symbol = byte };
+        }
+        return null;
+    }
+};
 
 fn checkReportAllocations(allocator: std.mem.Allocator, data: []const u8) !void {
     const report = try std.testing.allocator.create(validator.Report);
@@ -683,7 +719,13 @@ test "[failure] - [validate report]: running out of memory interrupts the report
 }
 
 test "[fuzz] - [validate scan]: completes on any bytes and repairs idempotently" {
-    try std.testing.fuzz({}, fuzzValidator, .{});
+    try std.testing.fuzz({}, fuzzValidator, .{ .corpus = &.{
+        support.fuzzSeed(">a b\nACGTAC\nACG>AC\nACGTAC\n", &.{ @intFromEnum(validator.Alphabet.any), 3, 64 }),
+        support.fuzzSeed(">a b\nACGTAC\nACG;AC\nACGTAC\n", &.{ @intFromEnum(validator.Alphabet.any), 3, 64 }),
+        support.fuzzSeed("\xEF\xBB\xBF\r\n>a b\r\nAC GT\r\n\r\nACG\r\n>a\r\n>c\r\nMKV*-", &.{ @intFromEnum(validator.Alphabet.auto), 3, 5 }),
+        support.fuzzSeed(";note\n>a\nACGT\n;note\n", &.{ @intFromEnum(validator.Alphabet.dna), 60, 1 }),
+        support.fuzzSeed("\x1f\x8b\x08", &.{ @intFromEnum(validator.Alphabet.auto), 60, 1 }),
+    } });
 }
 
 test "[property] - [validate headers]: a control byte is found at every place of a header, and a tab is none" {
@@ -925,7 +967,7 @@ test "[property] - [validate fix]: repairs once and keeps duplicates and invalid
         ">mixed\r\nAAAACCCCGGGG\nTTTTAA\r\nAACCCCGGGGTT\nTT",
         "\xEF\xBB\xBF>e\n>f\n\nACGT\n",
     };
-    for (inputs) |data| try checkValidatorProperties(data);
+    for (inputs) |data| try checkValidatorProperties(data, .{}, 7, 3);
 }
 
 test "[property] - [validate fix]: the report names every change of the copy, and none when the bytes are the same" {

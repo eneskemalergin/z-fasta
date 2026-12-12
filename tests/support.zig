@@ -286,3 +286,16 @@ pub fn readRequiredFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     if (bytes_read != data.len) return error.UnexpectedEndOfFile;
     return data;
 }
+
+pub fn fuzzSeed(comptime data: []const u8, comptime choices: []const u64) []const u8 {
+    return comptime seed: {
+        var bytes: []const u8 = std.mem.asBytes(&std.mem.nativeToLittle(u32, data.len)) ++ data;
+        for (choices) |choice| bytes = bytes ++ std.mem.asBytes(&std.mem.nativeToLittle(u64, choice));
+        break :seed bytes;
+    };
+}
+
+pub fn expectCompressed(data: []const u8, err: anyerror) !void {
+    try std.testing.expectEqual(error.InvalidFasta, err);
+    try std.testing.expect(diagnostics.compressedInput(data) != null);
+}

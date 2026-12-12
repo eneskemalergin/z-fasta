@@ -154,9 +154,14 @@ fn scanFaiForAllocationCheck(allocator: std.mem.Allocator, data: []const u8) !vo
 fn fuzzFastaScanner(_: void, smith: *std.testing.Smith) !void {
     var storage: [512]u8 = undefined;
     const data = storage[0..smith.slice(&storage)];
+    const split = smith.valueRangeAtMost(u8, 1, 64);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    for (try scanRecords(arena.allocator(), data)) |record| {
+    var read_buf: [1024]u8 = undefined;
+    var failure: diagnostics.Failure = undefined;
+    const records = scanRecordsWith(arena.allocator(), data, &read_buf, &failure, null) catch |err| return support.expectCompressed(data, err);
+    try std.testing.expectEqualDeep(records, try scanRecordsWith(arena.allocator(), data, read_buf[0..split], &failure, null));
+    for (records) |record| {
         try std.testing.expect(record.seq_offset < data.len);
         try std.testing.expect(record.seq_len <= data.len - record.seq_offset);
         try std.testing.expect(record.line_bases > 0);
@@ -747,13 +752,20 @@ test "[failure] - [fasta scanner]: every allocation failure releases partial sca
     );
 }
 
+test "[unit] - [fasta scanner]: a fuzz seed arrives as it was written" {
+    var smith = std.testing.Smith{ .in = support.fuzzSeed(">a\nACGT\n", &.{ 7, 64 }) };
+    var storage: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(">a\nACGT\n", storage[0..smith.slice(&storage)]);
+    for ([_]u8{ 7, 64, 1 }) |choice| try std.testing.expectEqual(choice, smith.valueRangeAtMost(u8, 1, 80));
+}
+
 test "[fuzz] - [fasta scanner]: returns bounded records for arbitrary bytes" {
     try std.testing.fuzz({}, fuzzFastaScanner, .{ .corpus = &.{
-        "",
-        ">a\nA\n",
-        ">a description\r\nAC\r\nGT",
-        ">a\nAAA\nCC\nGGGG\n",
-        ">bad\xffname\nA\x00C\n",
+        support.fuzzSeed(">a\nA\n", &.{1}),
+        support.fuzzSeed(">a description\r\nAC\r\nGT", &.{3}),
+        support.fuzzSeed(">a\nAAA\nCC\nGGGG\n", &.{4}),
+        support.fuzzSeed(">bad\xffname\nA\x00C\n", &.{64}),
+        support.fuzzSeed("\x1f\x8b\x08", &.{1}),
     } });
 }
 
