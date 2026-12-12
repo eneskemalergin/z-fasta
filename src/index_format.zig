@@ -461,6 +461,7 @@ pub const LoadedIndex = struct {
     fai_map: ?std.Io.File.MemoryMap = null,
     fai_data: ?platform.MappedBytes = null,
     fai_lines: []const FaiLine = &.{},
+    fai_names: FaiNames = .{},
     checked_records: []usize = &.{},
     name_map: ?std.StringHashMapUnmanaged(u32) = null,
     name_slices: []const []const u8 = &.{},
@@ -541,6 +542,7 @@ pub const LoadedIndex = struct {
 
     pub fn lookupName(self: *const LoadedIndex, name: []const u8) ?usize {
         if (self.name_map) |name_map| return name_map.get(name) orelse return null;
+        if (self.fai_lines.len != 0) return self.fai_names.find(name, self.fai_lines, self.fai_data.?);
         if (self.name_slices.len != 0) {
             for (self.name_slices, 0..) |candidate, i| if (std.mem.eql(u8, candidate, name)) return i;
             return null;
@@ -555,7 +557,7 @@ pub const LoadedIndex = struct {
         const data = self.fai_data.?;
         const line = self.fai_lines[rec_idx];
         const rest = data[line.offset..];
-        context.at = .{ .source = .fai, .record = rec_idx + 1, .location = .{ .offset = line.offset, .line = line.row, .column = 1 } };
+        context.at = .{ .source = .fai, .record = rec_idx + 1, .location = .{ .offset = line.offset, .line = line.row(rec_idx), .column = 1 } };
         const fields = try parseFaiIndexLine(rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len], context);
         const rec = IndexRecord{ .name_offset = line.offset, .name_len = fields.name_len, .seq_offset = fields.seq_offset, .seq_len = fields.seq_len, .line_bases = fields.line_bases, .line_bytes = fields.line_bytes };
         const word = &self.checked_records[rec_idx / @bitSizeOf(usize)];
@@ -1586,9 +1588,9 @@ fn tryLoadFai(
             .fasta_file = fasta_file,
             .fai_map = fai_map,
             .records = .{ .on_demand = lazy.lines.len },
-            .name_map = lazy.map,
             .fai_data = fai_data,
             .fai_lines = lazy.lines,
+            .fai_names = lazy.names,
             .checked_records = lazy.checked,
             .fasta_size = fasta_stat.size,
             .source = .fai,
@@ -1619,37 +1621,60 @@ fn tryLoadFai(
     };
 }
 
-const FaiLine = struct { offset: u64, row: u64 };
+const FaiLine = packed struct(u64) {
+    offset: u40,
+    blank_rows: u24,
+
+    fn row(self: FaiLine, ordinal: usize) ?u64 {
+        return if (self.blank_rows == std.math.maxInt(u24)) null else ordinal + 1 + self.blank_rows;
+    }
+};
+
+const FaiNames = struct {
+    slots: []const u32 = &.{},
+    row_count: u64 = 0,
+
+    fn find(self: FaiNames, name: []const u8, lines: []const FaiLine, data: []const u8) ?usize {
+        const name_hash = NameTable.hash(name);
+        const wanted = NameTable.fingerprint(name_hash, NameTable.ordinalBits(self.row_count));
+        var slot: usize = @intCast(NameTable.home(name_hash, self.slots.len));
+        while (NameTable.entryOf(self.slots[slot], self.row_count) catch unreachable) |entry| : (slot = if (slot + 1 == self.slots.len) 0 else slot + 1) {
+            if (entry.fingerprint == wanted and std.mem.eql(u8, faiLineName(data[lines[entry.ordinal].offset..]), name)) return entry.ordinal;
+        }
+        return null;
+    }
+};
 
 fn faiLineName(line: []const u8) []const u8 {
     for (line, 0..) |byte, i| if (byte == '\t' or byte == '\n') return line[0..i];
     return line;
 }
 
-fn loadFaiLazy(allocator: std.mem.Allocator, data: []const u8, context: *Diagnostics) diagnostics.Error!struct { lines: []const FaiLine, map: std.StringHashMapUnmanaged(u32), checked: []usize } {
+fn loadFaiLazy(allocator: std.mem.Allocator, data: []const u8, context: *Diagnostics) diagnostics.Error!struct { lines: []const FaiLine, names: FaiNames, checked: []usize } {
+    const row_count = std.mem.count(u8, data, "\n") + 1;
+    if (row_count > std.math.maxInt(u32)) return context.capacity(.records, std.math.maxInt(u32), row_count);
+    if (data.len > std.math.maxInt(u40)) return context.capacity(.map_bytes, std.math.maxInt(u40), data.len);
     var lines: std.ArrayList(FaiLine) = .empty;
-    var map: std.StringHashMapUnmanaged(u32) = .empty;
-    const approx = std.mem.count(u8, data, "\n") + 1;
-    lines.ensureTotalCapacityPrecise(allocator, approx) catch return context.allocation(.records, @as(u64, approx) * @sizeOf(FaiLine));
-    map.ensureTotalCapacity(allocator, std.math.cast(u32, approx) orelse return context.capacity(.name_map, std.math.maxInt(u32), approx)) catch return context.allocation(.name_map, null);
+    lines.ensureTotalCapacityPrecise(allocator, row_count) catch return context.allocation(.records, @as(u64, row_count) * @sizeOf(FaiLine));
+    var names = NameTable.Builder.init(allocator, row_count) catch return context.allocation(.name_map, NameTable.slotCount(row_count) * @sizeOf(u32));
     var pos: usize = 0;
-    var row: u64 = 0;
+    var blank_rows: u24 = 0;
     while (pos < data.len) {
-        row += 1;
         const breaks = @call(.always_inline, faiLineBreaks, .{data[pos..]});
         const end = if (breaks) |found| pos + found.end else data.len;
         defer pos = end + 1;
-        if (end == pos) continue;
+        if (end == pos) {
+            blank_rows +|= 1;
+            continue;
+        }
         const name_end = if (breaks) |found| if (found.tab) |tab| pos + tab else end else if (std.mem.findScalar(u8, data[pos..end], '\t')) |tab| pos + tab else end;
-        const ordinal = std.math.cast(u32, lines.items.len) orelse return context.capacity(.records, std.math.maxInt(u32), lines.items.len);
-        const entry = map.getOrPutAssumeCapacity(data[pos..name_end]);
-        if (!entry.found_existing) entry.value_ptr.* = ordinal;
-        lines.appendAssumeCapacity(.{ .offset = pos, .row = row });
+        names.insert(data[pos..name_end]);
+        lines.appendAssumeCapacity(.{ .offset = @intCast(pos), .blank_rows = blank_rows });
     }
     if (lines.items.len == 0) return context.fail(.{ .@"index.no_records" = .{ .format = .fai } });
     const checked = allocator.alloc(usize, (lines.items.len + @bitSizeOf(usize) - 1) / @bitSizeOf(usize)) catch return context.allocation(.records, null);
     @memset(checked, 0);
-    return .{ .lines = lines.items, .map = map, .checked = checked };
+    return .{ .lines = lines.items, .names = .{ .slots = names.finish(), .row_count = row_count }, .checked = checked };
 }
 
 const StreamedFaiMode = union(enum) {

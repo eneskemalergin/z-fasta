@@ -2073,12 +2073,10 @@ test "[unit] - [fai loader]: full lookup borrows mapped names" {
     var idx = try support.loadIndex(std.testing.allocator, io, fasta_path, .on_access);
     defer idx.deinit();
     const mapped_name = (try recordAt(&idx, 0)).getName(idx.fai_data.?);
-    var names = idx.name_map.?.iterator();
-    const map_entry = names.next().?;
 
     try std.testing.expectEqual(@as(usize, 0), idx.name_slices.len);
+    try std.testing.expectEqual(null, idx.name_map);
     try std.testing.expectEqual(mapped_name.ptr, (try nameAt(&idx, 0)).ptr);
-    try std.testing.expectEqual(mapped_name.ptr, map_entry.key_ptr.*.ptr);
 }
 
 test "[integration] - [fai loader]: a requested-names load keeps the FASTA descriptor" {
@@ -3832,6 +3830,87 @@ test "[integration] - [entry stream]: a .fai row longer than the read buffer str
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = name ++ "\t" ++ padding ++ "4\t65537\t4\t5\r\nb\t2\t65545\t2\t3\n" });
     defer std.Io.Dir.cwd().deleteFile(io, fai_path) catch {};
     try expectStreamMatchesMapped(allocator, fasta_path, .{ .fai = fai_path }, try scanRecords(allocator, data));
+}
+
+test "[property] - [fai loader]: a lookup returns the first row with that name, and an error its place" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    for ([_]usize{ 1, 2, 3, 7, 8, 9, 64, 65, 3000 }) |count| {
+        errdefer std.debug.print("seed={d} rows={d}\n", .{ std.testing.random_seed, count });
+        const fasta_path = try writeFastaArtifact(allocator, "fai-names", ">a\nACGT\n");
+        defer std.Io.Dir.cwd().deleteFile(io, fasta_path) catch {};
+        const fai_path = try std.fmt.allocPrint(allocator, "{s}.fai", .{fasta_path});
+        defer std.Io.Dir.cwd().deleteFile(io, fai_path) catch {};
+        const bad = random.uintLessThan(usize, count);
+        var rows: std.ArrayList(u8) = .empty;
+        var names: std.ArrayList([]const u8) = .empty;
+        var bad_place: diagnostics.Location = undefined;
+        for (0..count) |i| {
+            if (random.uintLessThan(u8, 5) == 0) try rows.appendNTimes(allocator, '\n', random.uintLessThan(usize, 3));
+            const name = switch (random.uintLessThan(u8, 5)) {
+                0 => "",
+                1, 2 => try std.fmt.allocPrint(allocator, "dup{d}", .{random.uintLessThan(u8, 9)}),
+                else => try std.fmt.allocPrint(allocator, "row {d}", .{i}),
+            };
+            if (i == bad) bad_place = .{ .offset = rows.items.len + name.len + 1, .line = std.mem.count(u8, rows.items, "\n") + 1, .column = name.len + 2 };
+            try names.append(allocator, name);
+            try rows.print(allocator, "{s}\t{s}\t3\t4\t5{s}", .{ name, if (i == bad) "x" else "4", if (i + 1 == count and random.boolean()) "" else "\n" });
+        }
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = rows.items });
+        var index = try support.loadIndex(std.testing.allocator, io, fasta_path, .on_access);
+        defer index.deinit();
+        try std.testing.expectEqual(count, index.records.len());
+        var failure: diagnostics.Failure = undefined;
+        for (names.items, 0..) |name, i| {
+            const first = for (names.items, 0..) |candidate, at| {
+                if (std.mem.eql(u8, candidate, name)) break at;
+            } else unreachable;
+            failure.reset(.get);
+            try std.testing.expectEqual(first, (try index.findName(name, &failure)).?);
+            try std.testing.expectEqualStrings(name, try index.recordName(i, &failure));
+        }
+        try std.testing.expectEqual(null, try index.findName("row", &failure));
+        failure.reset(.get);
+        try std.testing.expectError(error.InvalidIndex, index.checkedRecord(bad, &failure));
+        const at = failure.primary().?.at;
+        try std.testing.expectEqual(@as(?u64, bad + 1), at.record);
+        try std.testing.expectEqual(bad_place, at.location);
+    }
+}
+
+test "[edge] - [fai loader]: a name with the slot and the fingerprint of another is not taken for it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const rows = 4000;
+    const fingerprint_bits = 32 - 12;
+    const slots = NameTable.slotCount(rows + 1);
+    var seen: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    var number: u32 = 0;
+    const twin = while (true) : (number += 1) {
+        var name: [16]u8 = undefined;
+        const hash = NameTable.hash(try std.fmt.bufPrint(&name, "{d}", .{number}));
+        const slot: u64 = @intCast((@as(u128, hash) * slots) >> 64);
+        const entry = try seen.getOrPut(allocator, (slot << fingerprint_bits) | (hash & ((1 << fingerprint_bits) - 1)));
+        if (entry.found_existing) break entry.value_ptr.*;
+        entry.value_ptr.* = number;
+    };
+    const fasta_path = try writeFastaArtifact(allocator, "fai-twins", ">a\nACGT\n");
+    defer std.Io.Dir.cwd().deleteFile(io, fasta_path) catch {};
+    const fai_path = try std.fmt.allocPrint(allocator, "{s}.fai", .{fasta_path});
+    defer std.Io.Dir.cwd().deleteFile(io, fai_path) catch {};
+    var text: std.ArrayList(u8) = .empty;
+    try text.print(allocator, "{d}\t4\t3\t4\t5\n", .{twin});
+    for (1..rows) |i| try text.print(allocator, "row{d}\t4\t3\t4\t5\n", .{i});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = text.items });
+    var index = try support.loadIndex(std.testing.allocator, io, fasta_path, .on_access);
+    defer index.deinit();
+    var failure: diagnostics.Failure = undefined;
+    try std.testing.expectEqual(0, try index.findName(try std.fmt.allocPrint(allocator, "{d}", .{twin}), &failure));
+    try std.testing.expectEqual(null, try index.findName(try std.fmt.allocPrint(allocator, "{d}", .{number}), &failure));
 }
 
 test "[property] - [zfi name table]: every lookup returns the first record with that name" {

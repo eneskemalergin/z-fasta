@@ -37,6 +37,7 @@ Two changes need action:
 - **Zig package.** `RecordInfo.name` lasts until the next call on the reader, instead of until `deinit`. With a `.zfi`, `record` and `lookup` read the name in the FASTA, and a short record's bases with it. 1,000 lookups take a third to half less time on files with many records, and up to 13% more on the human genome and proteome. Fetching every record in file order takes 43% to 83% less time, but asking only for all the names takes longer.
 - **Diagnostics catalog `0.5.0-1`.** `index.checksum_mismatch`, `index.side_table_invalid`, `pair.header_mismatch`, and `pair.section_mismatch` are new, and `pair.side_table_mismatch` counts rows instead of lines (`indexed_entries`, `observed_entries`, `entry`).
 - **Memory on large files** (`validate`): a file of 2 GB or more needs about a seventh less.
+- **Opening a `.fai`** (`get --names -`, Zig package): on files with many records it needs less than half the memory and is faster.
 - **`index --emit-fai`** is faster on files with many records: about 25% less time on 1 million records and on Swiss-Prot, 14% on the human transcripts.
 
 ### Removed
