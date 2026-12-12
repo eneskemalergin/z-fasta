@@ -202,19 +202,46 @@ test "[unit] - [reporting]: a hint shows the command with the path as the shell 
             .{ diagnostics.Details{ .@"index.not_found" = .{ .zfi_source = .zfi, .fai_source = .fai } }, "Make one with: z-fasta index " },
             .{ diagnostics.Details{ .@"index.source_mtime_in_future" = .{ .source_mtime_ns = 2, .clock_ns = 1 } }, "Use a .zfi, which works with any date: z-fasta index " },
             .{ diagnostics.Details{ .@"repair.blocked" = .{ .blocker = .{ .comment_line = {} }, .repair_policy = .preserve_symbols } }, "Take the comment lines out first: grep -v '^;' " },
+            .{ diagnostics.Details{ .@"index.unsupported_version" = .{ .found_version = 2, .supported_version = 3 } }, "Another version of z-fasta wrote it. Make it again with: z-fasta index " },
+            .{ diagnostics.Details{ .@"index.source_size_mismatch" = .{ .stored_bytes = 1, .actual_bytes = 2 } }, "If this is the right FASTA, make its index again with: z-fasta index " },
         }) |hint| {
             var failure: diagnostics.Failure = undefined;
             failure.reset(.get);
             failure.sources.set(.fasta, .{ .kind = case.kind, .label = .{ .borrowed = case.path } });
+            failure.sources.set(.zfi, .{ .kind = .path, .label = .{ .borrowed = case.path }, .suffix = .zfi });
+            failure.sources.set(.fai, .{ .kind = .path, .label = .{ .borrowed = case.path }, .suffix = .fai });
             failure.deferFailure(.{ .details = hint[0], .stage = .open });
             var buffer: [reporting.TEXT_BYTES_LIMIT]u8 = undefined;
-            var writer = std.Io.Writer.fixed(&buffer);
-            try reporting.writeText(&writer, &failure);
-            const line = writer.buffered()[std.mem.find(u8, writer.buffered(), "\nhint: ").? + "\nhint: ".len ..];
+            const line = try hintOf(&failure, &buffer);
             try testing.expect(std.mem.startsWith(u8, line, hint[1]));
-            try testing.expectEqualStrings(case.shown, line[hint[1].len .. line.len - 1]);
+            try testing.expectEqualStrings(case.shown, line[hint[1].len..]);
         }
     }
+}
+
+test "[unit] - [reporting]: a hint names no command for an index that z-fasta index would not write" {
+    for ([_]diagnostics.SourceId{ .zfi, .fai }) |named| {
+        for ([_]diagnostics.Details{
+            .{ .@"index.unsupported_version" = .{ .found_version = 2, .supported_version = 3 } },
+            .{ .@"index.source_size_mismatch" = .{ .stored_bytes = 1, .actual_bytes = 2 } },
+        }) |details| {
+            var failure: diagnostics.Failure = undefined;
+            failure.reset(.validate);
+            failure.sources.set(.fasta, .{ .kind = .path, .label = .{ .borrowed = "a.fa" } });
+            failure.sources.set(.zfi, .{ .kind = .path, .label = .{ .borrowed = "a.fa" }, .suffix = if (named == .zfi) .none else .zfi });
+            failure.sources.set(.fai, .{ .kind = .path, .label = .{ .borrowed = "a.fa" }, .suffix = if (named == .fai) .none else .fai });
+            failure.deferFailure(.{ .details = details, .stage = .open });
+            var buffer: [reporting.TEXT_BYTES_LIMIT]u8 = undefined;
+            try testing.expectEqualStrings("Rebuild the index after confirming the intended FASTA input.", try hintOf(&failure, &buffer));
+        }
+    }
+}
+
+fn hintOf(failure: *const diagnostics.Failure, buffer: []u8) ![]const u8 {
+    var writer = std.Io.Writer.fixed(buffer);
+    try reporting.writeText(&writer, failure);
+    const text = writer.buffered();
+    return text[std.mem.find(u8, text, "\nhint: ").? + "\nhint: ".len .. text.len - 1];
 }
 
 test "[unit] - [reporting]: requested metrics stay strings and acceptance is supplied by the caller" {

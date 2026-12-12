@@ -136,7 +136,7 @@ $ z-fasta index --emit-fai example.fa > example.fa.fai
 $ echo damaged > example.fa.zfi
 $ z-fasta get example.fa chr1:1-4
 error [index.invalid_magic] get: "example.fa.zfi" offset=0: Index signature does not match the expected magic. expected_magic="ZFI\x03" actual="dama"
-hint: Rebuild the index after confirming the intended FASTA input.
+hint: If this is the right FASTA, make its index again with: z-fasta index example.fa
 $ rm example.fa.zfi
 $ z-fasta get example.fa chr1:1-4
 >chr1:1-4
@@ -156,7 +156,7 @@ wrote example.fa.zfi (2 sequences)
 $ echo ACGT >> example.fa
 $ z-fasta get example.fa chr2
 error [index.source_size_mismatch] get: "example.fa.zfi" offset=8: Index source size differs from the FASTA size. stored_bytes=71 actual_bytes=76
-hint: Rebuild the index after confirming the intended FASTA input.
+hint: If this is the right FASTA, make its index again with: z-fasta index example.fa
 ```
 
 Neither check reads the sequence, so an edit that keeps both the size and the modification time can go unseen. Rebuild the index after any change made in place, or compare the whole file with [`validate --index`](Indexing#check-an-index-against-its-fasta).

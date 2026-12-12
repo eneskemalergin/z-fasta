@@ -22,7 +22,7 @@ Two changes need action:
 ### Changed
 
 - **Error messages**: some mistakes get a message that names the cause, and a hint with the next step.
-  - Without an index, the hint gives the command that makes one.
+  - Without an index, or with one that is outdated, damaged, or from another version, the hint gives the command that makes one.
   - A region with commas, such as `chr1:1,000-2,000`, stops with `request.commas_in_region`. Before, the code was `request.sequence_not_found`.
   - A BED row with spaces instead of tabs stops with `request.bed.not_tab_separated`. Before, the code was `request.bed.field_missing`.
   - A FASTA dated in the future stops with `index.source_mtime_in_future` when it has only a `.fai`. Before, the code was `index.older_than_source`.

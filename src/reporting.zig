@@ -841,7 +841,14 @@ fn textHint(writer: *std.Io.Writer, failure: *const diagnostics.Failure, primary
         .@"request.commas_in_region" => return writer.writeAll("Write the numbers without commas, as in chr1:1000-2000."),
         .@"request.bed.not_tab_separated" => return writer.writeAll("Separate the fields of each row with one tab."),
         .@"repair.blocked" => |facts| if (facts.blocker == .comment_line) "Take the comment lines out first: grep -v '^;' " else return writer.writeAll(actionText(.resolve_blocker)),
-        else => |details| return writer.writeAll(actionText(diagnostics.metadata(details).action)),
+        else => |details| hint: {
+            const action = diagnostics.metadata(details).action;
+            if (action != .rebuild_index or !indexIsBesideFasta(failure)) return writer.writeAll(actionText(action));
+            break :hint if (details == .@"index.unsupported_version")
+                "Another version of z-fasta wrote it. Make it again with: z-fasta index "
+            else
+                "If this is the right FASTA, make its index again with: z-fasta index ";
+        },
     });
     const path = commandPath(failure, .fasta) orelse return writer.writeAll("FASTA");
     const is_plain = for (path) |byte| {
@@ -851,6 +858,14 @@ fn textHint(writer: *std.Io.Writer, failure: *const diagnostics.Failure, primary
     try writer.writeByte('\'');
     for (path) |byte| if (byte == '\'') try writer.writeAll("'\\''") else try writer.writeByte(byte);
     try writer.writeByte('\'');
+}
+
+fn indexIsBesideFasta(failure: *const diagnostics.Failure) bool {
+    for ([_]diagnostics.SourceId{ .zfi, .fai }) |id| {
+        const source = failure.sources.get(id) orelse return false;
+        if (source.suffix == .none) return false;
+    }
+    return true;
 }
 
 fn commandPath(failure: *const diagnostics.Failure, id: diagnostics.SourceId) ?[]const u8 {
