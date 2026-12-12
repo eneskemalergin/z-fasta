@@ -64,6 +64,14 @@ pub fn findNameDelimiter(data: []const u8, start: usize) usize {
     return position;
 }
 
+pub fn hasControlInHeader(data: []const u8) bool {
+    return anyVectorized(DENSE_VECTOR_LEN, data, isControlInHeader);
+}
+
+fn isControlInHeader(comptime Vec: type, bytes: Vec) @Vector(@typeInfo(Vec).vector.len, bool) {
+    return (bytes < @as(Vec, @splat(' '))) & (bytes != @as(Vec, @splat('\t')));
+}
+
 pub const Bases = struct {
     pub const countOutside = countWhitespace;
 

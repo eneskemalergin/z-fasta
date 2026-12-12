@@ -686,6 +686,30 @@ test "[fuzz] - [validate scan]: completes on any bytes and repairs idempotently"
     try std.testing.fuzz({}, fuzzValidator, .{});
 }
 
+test "[property] - [validate headers]: a control byte is found at every place of a header, and a tab is none" {
+    const allocator = std.testing.allocator;
+    var data: [80]u8 = undefined;
+    for (1..72) |len| {
+        for (0..len) |place| {
+            for ([_]u8{ 0x00, 0x1f, '\t', 0xff }) |byte| {
+                errdefer std.debug.print("header of {d} bytes, 0x{x} at {d}\n", .{ len, byte, place });
+                @memset(data[1..][0..len], 'h');
+                data[0] = '>';
+                data[1 + place] = byte;
+                @memcpy(data[1 + len ..][0..3], "\nA\n");
+                for ([_]usize{ data.len, 1 + place }) |buffer_len| {
+                    const report = try reportWith(allocator, data[0 .. len + 4], buffer_len, .{});
+                    defer allocator.destroy(report);
+                    const found = report.finding(.@"fasta.header_control_byte");
+                    const is_control = byte < ' ' and byte != '\t';
+                    try std.testing.expectEqual(@as(u64, @intFromBool(is_control)), found.occurrences);
+                    if (is_control) try std.testing.expectEqual(@as(?u64, 1 + place), found.first.?.at.location.offset);
+                }
+            }
+        }
+    }
+}
+
 test "[property] - [validate alphabet]: accepts every symbol of the chosen alphabet" {
     const nucleotide = try std.fmt.allocPrint(std.testing.allocator, ">n\n{s}\n", .{main.fasta.NUCLEOTIDE_SYMBOLS});
     defer std.testing.allocator.free(nucleotide);

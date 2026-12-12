@@ -1055,12 +1055,12 @@ const Scan = struct {
             self.line.identifier_bytes += stop;
             if (stop < bytes.len) self.line.in_identifier = false;
         }
-        for (bytes, 0..) |byte, index| {
+        if (fasta.hasControlInHeader(bytes)) for (bytes, 0..) |byte, index| {
             if (byte < ' ' and byte != '\t') {
                 if (self.line.first_control == null) self.line.first_control = .{ .byte = byte, .index = self.line.len + index };
                 self.line.controls += 1;
             }
-        }
+        };
         if (self.rewrite) |sink| sink.header(bytes) catch |err| return self.writeFailed(err);
     }
 
