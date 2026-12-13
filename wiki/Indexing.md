@@ -104,7 +104,18 @@ $ z-fasta index fixed.fa
 wrote fixed.fa.zfi (2 sequences)
 ```
 
-`--emit-fai` checks the same, with one gap: inside a long sequence, a joined line that is exactly as long as its neighbors gets through. samtools refuses a joined file only when its lines come out uneven, which they often do not when each sequence stands on one line. `index` looks for nothing else: a header that lost its `>` or a line from another file is for [`validate`](Validation-and-Repair) to find.
+`--emit-fai` checks the same, with one gap: inside a long sequence, a joined line that is exactly as long as its neighbors gets through. samtools refuses a joined file only when its lines come out uneven, which they often do not when each sequence stands on one line.
+
+Other damage is a warning, since `index` cannot tell what was meant. Text that is no sequence, such as a header that lost its `>`, nearly always holds a symbol that fits neither the nucleotide nor the protein codes:
+
+```console
+$ printf '>chr1\nACGTACGTACACGTACGTAC\nchr2\nGGCCGGCCGGCC\n' > lost.fa
+$ z-fasta index lost.fa
+wrote lost.fa.zfi (1 sequence)
+warning: 1 symbol is not a nucleotide code. See where with: z-fasta validate lost.fa
+```
+
+A line that is missing altogether leaves no trace, here or for [`validate`](Validation-and-Repair). Only a checksum from the source can show it.
 
 ## Safe to run again
 

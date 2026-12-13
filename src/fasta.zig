@@ -260,6 +260,8 @@ pub fn reverseInto(dst: []u8, src: []const u8, do_complement: bool) void {
 
 pub const NRun = extern struct { start: u64, record: u32, length: u32 };
 
+pub const Foreign = struct { kind: SequenceType, symbols: u64 };
+
 pub const Letters = struct {
     counts: [256]u64 = @splat(0),
     lowercase: u64 = 0,
@@ -268,6 +270,21 @@ pub const Letters = struct {
         var sum: u64 = 0;
         for (self.counts) |count| sum += count;
         return sum;
+    }
+
+    pub fn foreign(self: *const Letters) Foreign {
+        const total_symbols = self.total();
+        const kind = detectSequenceType(&self.counts, total_symbols);
+        var known = self.counts['-'] + self.counts['*'];
+        switch (kind) {
+            .nucleotide => for (IUPAC_NUCLEOTIDE_LETTERS) |letter| {
+                known += self.counts[letter];
+            },
+            .protein => for (self.counts['A' .. 'Z' + 1]) |count| {
+                known += count;
+            },
+        }
+        return .{ .kind = kind, .symbols = total_symbols - known };
     }
 
     pub fn onlyNucleotides(self: *const Letters) bool {

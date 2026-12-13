@@ -533,6 +533,31 @@ test "[cli] - [index]: refuses joined headers and zero bytes, and leaves the old
     }
 }
 
+test "[cli] - [index]: warns about symbols that are no codes of the file's alphabet" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const dna = "ACGTACGTACGTACGTACGTRYKMSWBDHVNacgtu\n" ** 4;
+    const cases = [_]struct { data: []const u8, warning: []const u8 }{
+        .{ .data = ">a\n" ++ dna, .warning = "" },
+        .{ .data = ">a\n" ++ dna ++ "AC--GT*\n", .warning = "" },
+        .{ .data = ">p\nMKVLLXBZJOU*-\n", .warning = "" },
+        .{ .data = ">a\n" ++ dna ++ "chr2 second\n" ++ dna, .warning = "3 symbols are not nucleotide codes" },
+        .{ .data = ">a\n" ++ dna ++ "ACE\n", .warning = "1 symbol is not a nucleotide code" },
+        .{ .data = ">p\nMKVLL;.\n", .warning = "2 symbols are not protein codes" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.data});
+        const path = try writeFastaArtifact(allocator, "index-foreign", case.data);
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        const zfi = try std.fmt.allocPrint(allocator, "{s}.zfi", .{path});
+        defer std.Io.Dir.cwd().deleteFile(io, zfi) catch {};
+        const warning = if (case.warning.len == 0) "" else try std.fmt.allocPrint(allocator, "warning: {s}. See where with: z-fasta validate {s}\n", .{ case.warning, path });
+        try expectCliResult(allocator, &.{ ZFASTA_BIN, "index", path }, 0, "", try std.fmt.allocPrint(allocator, "wrote {s} (1 sequence)\n{s}", .{ zfi, warning }));
+        try expectCliResult(allocator, &.{ ZFASTA_BIN, "index", "--error-format=json", path }, 0, "", "");
+    }
+}
+
 test "[property] - [fasta scanner]: a run of zero bytes is refused where it starts, wherever that is" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

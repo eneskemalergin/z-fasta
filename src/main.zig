@@ -394,7 +394,7 @@ fn runIndex(cli: *Cli, environ: std.process.Environ) diagnostics.Error!u8 {
     }
     const fasta_path = path orelse return cli.fail(.{ .@"usage.missing_argument" = .{ .argument = .fasta_path } });
     const result = try indexer.runIndex(command_allocator, cli.io, environ, fasta_path, .{ .emit_fai = emit_fai }, cli.failure);
-    if (!emit_fai and cli.format == .text) try writeNotice(cli, .{ .index = .{ .path = fasta_path, .count = result.record_count } });
+    if (!emit_fai and cli.format == .text) try writeNotice(cli, .{ .index = .{ .path = fasta_path, .count = result.record_count, .foreign = result.foreign } });
     return 0;
 }
 
@@ -528,7 +528,7 @@ fn positiveValue(cli: *Cli, option: diagnostics.Argument) diagnostics.Error!u64 
     return value;
 }
 
-const Notice = union(enum) { index: struct { path: []const u8, count: u64 }, get: getter.Result };
+const Notice = union(enum) { index: struct { path: []const u8, count: u64, foreign: ?fasta.Foreign = null }, get: getter.Result };
 
 fn writeNotice(cli: *Cli, notice: Notice) diagnostics.Error!void {
     const failure = cli.failure;
@@ -548,6 +548,12 @@ fn writeNoticeBytes(writer: *std.Io.Writer, format: ErrorFormat, failure: *const
             try writer.writeAll("wrote ");
             try reporting.writeEscapedBytes(writer, value.path);
             try writer.print(".zfi ({d} sequence{s})\n", .{ value.count, if (value.count == 1) "" else "s" });
+            const foreign = value.foreign orelse return;
+            if (foreign.symbols == 0) return;
+            const one = foreign.symbols == 1;
+            try writer.print("warning: {d} symbol{s} {s} code{s}. See where with: z-fasta validate ", .{ foreign.symbols, if (one) " is not a" else "s are not", @tagName(foreign.kind), if (one) "" else "s" });
+            try reporting.writeCommandPath(writer, value.path);
+            try writer.writeByte('\n');
         },
         .get => |value| if (format == .json) try reporting.writeJson(writer, failure, .{ .version = VERSION, .accepted = true, .metrics = .{ .region_count = value.region_count, .total_bases = value.total_bases, .elapsed_ns = value.elapsed_ns } }) else try writeGetSummary(writer, value),
     }

@@ -22,7 +22,9 @@ Two changes need action:
 
 ### Changed
 
-- **Damaged files** (`index`): a `>` inside a sequence line and zero bytes stop the command, and it writes no index. Before, two files joined without a line break between them were indexed, and `get` returned the second header as bases.
+- **Damaged files** (`index`):
+  - A `>` inside a sequence line and zero bytes stop the command, and it writes no index. Before, two files joined without a line break between them were indexed, and `get` returned the second header as bases.
+  - Symbols that fit neither the nucleotide nor the protein codes get a warning, since they often come from a header that lost its `>`.
 - **Error messages**: some mistakes get a message that names the cause, and a hint with the next step.
   - Without an index, or with one that is outdated, damaged, or from another version, the hint gives the command that makes one.
   - A wrong file name, a compressed file, a FASTQ, a name that is not in the file, and a wrong value for `--type` or `--schema` each have a hint that says what to do.

@@ -34,7 +34,7 @@ pub const Options = struct {
     emit_fai: bool = false,
 };
 
-pub const Result = struct { record_count: u32 };
+pub const Result = struct { record_count: u32, foreign: ?fasta.Foreign = null };
 
 pub fn scanFastaReader(
     allocator: std.mem.Allocator,
@@ -144,7 +144,7 @@ pub fn runIndex(
     failure.work_complete = true;
     try failure.finishDeferred();
     failure.succeed();
-    return .{ .record_count = count };
+    return .{ .record_count = count, .foreign = if (options.emit_fai) null else buffers.letters.finish().foreign() };
 }
 
 const FILE_IO_BUFFER_BYTES = 8 * 1024;

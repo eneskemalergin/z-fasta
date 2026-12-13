@@ -893,7 +893,15 @@ fn textHint(writer: *std.Io.Writer, failure: *const diagnostics.Failure, primary
                 "If this is the right FASTA, make its index again with: z-fasta index ";
         },
     });
-    const path = commandPath(failure, .fasta) orelse return writer.writeAll("FASTA");
+    return writeCommandPath(writer, commandPath(failure, .fasta));
+}
+
+pub fn writeCommandPath(writer: *std.Io.Writer, fasta_path: ?[]const u8) std.Io.Writer.Error!void {
+    const path = if (fasta_path) |given| typable(given) else null;
+    return writeQuoted(writer, path orelse return writer.writeAll("FASTA"));
+}
+
+fn writeQuoted(writer: *std.Io.Writer, path: []const u8) std.Io.Writer.Error!void {
     const is_plain = for (path) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "_./+=:@%,-", byte) == null) break false;
     } else true;
@@ -917,8 +925,10 @@ fn indexIsBesideFasta(failure: *const diagnostics.Failure) bool {
 
 fn commandPath(failure: *const diagnostics.Failure, id: diagnostics.SourceId) ?[]const u8 {
     const source = failure.sources.get(id) orelse return null;
-    if (source.kind != .path or source.label != .borrowed) return null;
-    const path = source.label.borrowed;
+    return if (source.kind == .path and source.label == .borrowed) typable(source.label.borrowed) else null;
+}
+
+fn typable(path: []const u8) ?[]const u8 {
     if (path.len == 0 or path.len > COMMAND_PATH_BYTES) return null;
     for (path) |byte| if (byte < ' ' or byte > '~') return null;
     return path;

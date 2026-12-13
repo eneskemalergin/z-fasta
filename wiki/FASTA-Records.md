@@ -59,12 +59,13 @@ A?-N
 ```console
 $ z-fasta index odd.fa
 wrote odd.fa.zfi (1 sequence)
+warning: 1 symbol is not a protein code. See where with: z-fasta validate odd.fa
 $ z-fasta get odd.fa s1
 >s1
 ACgtA?-N
 ```
 
-`index` and `get` do not judge a symbol: the `?` above is in the output because it is in the file. Judging is what [`validate`](Validation-and-Repair) is for. The one exception is a `>` in the middle of a sequence line. Only a `>` at the start of a line begins a header, so `index` refuses such a file instead of taking a header for sequence ([Damaged files](Indexing#damaged-files)).
+`index` says that one symbol does not fit, and `get` returns the `?` all the same, because it is in the file. Where it is, and whether it is wrong, is for [`validate`](Validation-and-Repair) and you. The one exception is a `>` in the middle of a sequence line. Only a `>` at the start of a line begins a header, so `index` refuses such a file instead of taking a header for sequence ([Damaged files](Indexing#damaged-files)).
 
 Some old files hold comments, on lines that start with `;`. `index`, `get`, and `stats` read such a line as sequence, letters and all, as seqtk and SeqKit do, while samtools refuses the file unless the line is as long as its neighbors. `validate` reports each one as an error, so take them out first: `grep -v '^;' old.fa > clean.fa`.
 
