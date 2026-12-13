@@ -25,7 +25,7 @@ hint: Make one with: z-fasta index example.fa
 
 ### No index was found
 
-`index.not_found`, as above. The hint is the command that makes one. `get` and `stats` never make one themselves, and look only beside the FASTA, for its full name plus `.zfi` or `.fai`.
+`index.not_found`, as above. The hint is the command that makes one. `get` never makes one itself, and looks only beside the FASTA, for its full name plus `.zfi` or `.fai`.
 
 ### The index no longer fits
 
@@ -103,7 +103,7 @@ The message gives the row and the column.
 
 ### The path is not a file
 
-`io.invalid_path`: the path is a folder, or a pipe where z-fasta needs a file. `index`, `get`, and `stats` jump around in the FASTA, which a pipe cannot do. Plain `validate` reads a pipe.
+`io.invalid_path`: the path is a folder, or a pipe where z-fasta needs a file. `index` and `get` jump around in the FASTA, which a pipe cannot do. `validate` and `stats` read a pipe when the name is `-`.
 
 ### The file changed while it was read
 

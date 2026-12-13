@@ -1,6 +1,6 @@
 # Statistics
 
-`stats` answers what an assembly or a proteome looks like as a whole: how many sequences, how long, how evenly spread, and made of what. A `.zfi` already holds the lengths and the letter counts, so the report takes milliseconds, whatever the size of the genome. With a `.fai`, which holds only the lengths, `stats` reads every base once.
+`stats` answers what an assembly or a proteome looks like as a whole: how many sequences, how long, how evenly spread, and made of what. A `.zfi` already holds the lengths and the letter counts, so the report takes milliseconds, whatever the size of the genome. With a `.fai`, which holds only the lengths, or without any index, `stats` reads every base once.
 
 <!-- file: contigs.fa -->
 ```text
@@ -28,7 +28,7 @@ File:
   size_bytes: 142
 
 Lengths:
-  indexed_records: 6
+  records: 6
   total_symbols: 100
   shortest_length: 3
   shortest_name: ctg6
@@ -63,15 +63,15 @@ Composition:
   lowercase: 4 4.00%
 ```
 
-[Which records count](#which-records-count) | [Lengths](#lengths) | [N50 and its relatives](#n50-and-its-relatives) | [Composition](#composition) | [Using the report](#using-the-report)
+[Which records count](#which-records-count) | [Lengths](#lengths) | [N50 and its relatives](#n50-and-its-relatives) | [Composition](#composition) | [Without an index](#without-an-index) | [Using the report](#using-the-report)
 
 ## Which records count
 
-`stats` describes what is in the index: every record with bases, including records that repeat a name. An index made by samtools leaves the repeats out, so compare reports only when the same tool made both indexes. Records without bases are in neither, and [`validate`](Validation-and-Repair) is the command that counts those.
+`stats` describes every record with bases, including records that repeat a name. A `.fai` made by samtools leaves the repeats out, and so does the report made from it, until there is a `.zfi`. Records without bases are in neither, and [`validate`](Validation-and-Repair) is the command that counts those.
 
 ## Lengths
 
-The mean is rounded down to a whole number, and so is a median that falls between two lengths. `q1` and `q3` are the medians of the shorter and the longer half; with an odd number of records, the middle one belongs to neither half. When two records tie for shortest or longest, the first in the index is named.
+The mean is rounded down to a whole number, and so is a median that falls between two lengths. `q1` and `q3` are the medians of the shorter and the longer half; with an odd number of records, the middle one belongs to neither half. When two records tie for shortest or longest, the first one is named.
 
 ## N50 and its relatives
 
@@ -150,6 +150,39 @@ Composition:
 
 A file that mixes DNA and protein gets one report for the mixture, which is rarely what you want. Split it first.
 
+## Without an index
+
+A file that has no index is read once, from the first byte to the last, and nothing is written. `index: none` in the report says so. A name of `-` reads standard input, which is the way to a compressed file:
+
+```console
+$ gzip -c contigs.fa | zcat | z-fasta stats - | head -8
+File:
+  path: stdin
+  index: none
+  size_bytes: 142
+
+Lengths:
+  records: 6
+  total_symbols: 100
+```
+
+It is also the way to a part of a file, because `get` prints FASTA. Names, regions, and BED files all work:
+
+```console
+$ z-fasta get contigs.fa ctg1 ctg4 ctg2:1-10 | z-fasta stats - | sed -n '/^Lengths/,/longest_name/p'
+Lengths:
+  records: 3
+  total_symbols: 62
+  shortest_length: 10
+  shortest_name: ctg2:1-10
+  longest_length: 40
+  longest_name: ctg1
+```
+
+A name that `get` cannot find stops both. In a list of more than 65,536 names, or a BED file of more than 4,096 rows, `get` may have printed some records by then, and `stats` reports on those. `set -o pipefail` in a script makes the whole line fail.
+
+Without an index, `stats` refuses what [`index` refuses](Indexing#damaged-files).
+
 ## Using the report
 
 The report is made for reading. Its labels may change between versions, so a script that parses it should pin the version of z-fasta it was written for. For comparing two assemblies by eye, `diff` is enough:
@@ -165,5 +198,5 @@ Before it prints, `stats` checks that the letters add up to the lengths. If they
 
 ## Related pages
 
-- [Indexing](Indexing): `stats` needs an index, and does not make one.
+- [Indexing](Indexing): makes `stats` answer at once, and the files it refuses.
 - [Performance and correctness](Performance-and-Correctness): how long a human genome takes, and what the numbers are checked against.

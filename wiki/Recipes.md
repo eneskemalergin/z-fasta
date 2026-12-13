@@ -90,7 +90,7 @@ The job fails on any finding and prints a short list. Keep `report.json` as an a
 zcat GCF_000001405.40_GRCh38.p14_genomic.fna.gz | z-fasta validate --type dna --schema refseq -
 ```
 
-`validate` reads the decompressed stream, so nothing needs to be unpacked first. The other commands need the file itself.
+`validate` reads the decompressed stream, so nothing needs to be unpacked first. `stats` can do the same. `index` and `get` need the file itself.
 
 ## Replace a reference in place
 

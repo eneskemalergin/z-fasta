@@ -62,7 +62,7 @@ fact() {
         case "$tool" in
             seqkit) awk -F'\t' 'NR == 2 { print $4, $5 }' ;;
             seqtk) awk -F'\t' '{ n++; b += $2 } END { print n + 0, b + 0 }' ;;
-            *) awk '{ sub(/:$/, "", $1); v[$1] = $2 } END { print v["indexed_records"] + 0, v["total_symbols"] + 0 }' ;;
+            *) awk '{ sub(/:$/, "", $1); v[$1] = $2 } END { print v["records"] + v["indexed_records"], v["total_symbols"] + 0 }' ;;
         esac | awk '{ printf "%d record%s, %d bp\n", $1, ($1 == 1 ? "" : "s"), $2 }'
         return
     fi
@@ -94,8 +94,8 @@ ROWS
 }
 edge_codes() {
     cat <<'CODES'
-nohead	index.not_found
-notfasta	index.not_found
+nohead	index.initial_header_required
+notfasta	index.initial_header_required
 stale	index.source_size_mismatch
 z-fasta-fai:stale	index.older_than_source
 CODES

@@ -4,6 +4,7 @@ const std = @import("std");
 const main = @import("main");
 const support = @import("support.zig");
 const stats = main.stats;
+const diagnostics = main.index_format.diagnostics;
 const io = std.testing.io;
 
 const ZFASTA_BIN = support.ZFASTA_BIN;
@@ -211,7 +212,52 @@ test "[cli] - [stats]: rejects a FASTA without records" {
     );
 }
 
-test "[cli] - [stats]: reports missing and corrupt indexes" {
+test "[cli] - [stats]: a file without an index and standard input get the report of a .zfi" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const cases = [_][]const u8{
+        ">a one\nACGTNNRY\nacgt\n>b\nGG\n>empty\n>a\nGGCC\n",
+        "\n\r\n>a\r\nAC GT\r\nACGTACGT\r\n\r\nAC\r\n>b\r\nTT",
+        ">p\nMKV*-X\nMKVLLAA\n>q\nMK;?\n",
+        ">long\n" ++ "ACGTTGCAAC\n" ** 400 ++ "ACG\n>short\nT\n",
+    };
+    for (cases) |data| {
+        errdefer std.debug.print("{s}\n", .{data[0..@min(data.len, 80)]});
+        const path = try support.writeFastaArtifact(allocator, "stats-without-index", data);
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        const direct = try runStatsAndCapture(allocator, path);
+        const zfi = try std.fmt.allocPrint(allocator, "{s}.zfi", .{path});
+        defer std.Io.Dir.cwd().deleteFile(io, zfi) catch {};
+        try support.writeZfi(allocator, path, data);
+        const indexed = try runStatsAndCapture(allocator, path);
+        const line = try std.fmt.allocPrint(allocator, "  index: {s}\n", .{zfi});
+        try std.testing.expectEqualStrings(try std.mem.replaceOwned(u8, allocator, indexed, line, "  index: none\n"), direct);
+        const piped = try std.mem.replaceOwned(u8, allocator, direct, try std.fmt.allocPrint(allocator, "  path: {s}\n", .{path}), "  path: stdin\n");
+        try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "stats", "-" }, data, 0, piped, "");
+    }
+}
+
+test "[cli] - [stats]: a file without an index is refused where index refuses it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const cases = [_]struct { data: []const u8, code: diagnostics.Code }{
+        .{ .data = "ACGT\n>a\nAC\n", .code = .@"index.initial_header_required" },
+        .{ .data = ">a\n>b\n", .code = .@"index.no_indexable_records" },
+        .{ .data = ">a\nACGT>b\nGG\n", .code = .@"fasta.sequence_header_marker" },
+        .{ .data = ">a\nAC\x00GT\n", .code = .@"fasta.sequence_control_byte" },
+        .{ .data = "\x1f\x8b\x08\x00", .code = .@"input.unsupported_format" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{@tagName(case.code)});
+        const path = try support.writeFastaArtifact(allocator, "stats-refused", case.data);
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        for ([_][]const u8{ "index", "stats" }) |command| try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, command, path }, case.code);
+    }
+}
+
+test "[cli] - [stats]: reports a corrupt index" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -220,8 +266,6 @@ test "[cli] - [stats]: reports missing and corrupt indexes" {
     defer std.Io.Dir.cwd().deleteFile(io, fasta) catch {};
     const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{fasta});
     defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
-
-    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "stats", fasta }, .@"index.not_found");
 
     {
         const zfi_file = try std.Io.Dir.cwd().createFile(io, zfi_path, .{});
@@ -240,7 +284,7 @@ test "[cli] - [stats report]: renders the exact nucleotide report" {
         \\  size_bytes: 82
         \\
         \\Lengths:
-        \\  indexed_records: 2
+        \\  records: 2
         \\  total_symbols: 36
         \\  shortest_length: 12
         \\  shortest_name: seq2
@@ -420,7 +464,7 @@ test "[cli] - [stats report]: renders the exact protein report" {
         \\  size_bytes: 187
         \\
         \\Lengths:
-        \\  indexed_records: 2
+        \\  records: 2
         \\  total_symbols: 71
         \\  shortest_length: 20
         \\  shortest_name: sp|Q98765|ANOT_MOUSE
@@ -536,7 +580,6 @@ test "[cli] - [stats report]: counts the complete protein alphabet and exception
 }
 
 test "[failure] - [stats diagnostics]: retains final flush cause and resets operation facts" {
-    const diagnostics = main.index_format.diagnostics;
     const Fault = struct {
         fn discard(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
             return switch (operation) {

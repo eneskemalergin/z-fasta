@@ -11,7 +11,8 @@ z-fasta has a deliberately narrow input contract. Check this page before you bui
 | `.zfi` and `.fai` indexes                                          | `.gzi`, and indexes of compressed files                     |
 | BED intervals and strand                                           | GFF, VCF, and the blocks of a BED12 row                     |
 | Linux and macOS, x86-64 and arm64                                  | Windows, except through WSL                                 |
-| local files; standard input for `validate`, `--names`, and `--bed` | URLs, and a pipe as the FASTA of `index`, `get`, or `stats` |
+| local files                                                        | URLs                                                        |
+| standard input for `validate`, `stats`, `--names`, and `--bed`     | a pipe as the FASTA of `index` or `get`                     |
 
 A gzip or BGZF file is refused with `input.unsupported_format`, even when samtools has put a `.fai` beside it: the offsets in that index are for the uncompressed text.
 

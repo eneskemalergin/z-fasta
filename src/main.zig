@@ -112,13 +112,14 @@ const GET_EXAMPLES =
 
 const STATS_USAGE =
     \\Stats usage:
-    \\  z-fasta stats <file.fasta>
-    \\  Reads the index beside the file, .zfi first; z-fasta index makes one.
+    \\  z-fasta stats <file.fasta|->
+    \\  Reads the index beside the file, .zfi first, or the whole FASTA when there is none
     \\
 ;
 
 const STATS_EXAMPLES =
     \\  z-fasta stats genome.fa                  Show stats with composition
+    \\  zcat genome.fa.gz | z-fasta stats -      Show them for a compressed file
     \\
 ;
 
@@ -455,7 +456,7 @@ fn runStatsCmd(cli: *Cli) diagnostics.Error!u8 {
     var path: ?[]const u8 = null;
     while (cli.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return cli.stdout(commandHelp(STATS_USAGE, STATS_EXAMPLES));
-        try cli.positional(arg);
+        if (!std.mem.eql(u8, arg, "-")) try cli.positional(arg);
         if (path != null) return cli.fail(.{ .@"usage.extra_argument" = .{ .argument = .fasta_path, .allowed_count = 1 } });
         path = arg;
     }

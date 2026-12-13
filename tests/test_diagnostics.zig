@@ -47,8 +47,8 @@ const HELP_STDOUT =
     \\  Positional regions: max 1024 per invocation. Names and BED input stream.
     \\
     \\Stats usage:
-    \\  z-fasta stats <file.fasta>
-    \\  Reads the index beside the file, .zfi first; z-fasta index makes one.
+    \\  z-fasta stats <file.fasta|->
+    \\  Reads the index beside the file, .zfi first, or the whole FASTA when there is none
     \\
     \\Validate usage:
     \\  z-fasta validate [options] <file.fasta|->
@@ -74,6 +74,7 @@ const HELP_STDOUT =
     \\  z-fasta get genome.fa --names ids.txt    Extract whole sequences from a file
     \\  z-fasta get genome.fa --bed regions.bed --strand-aware --summary
     \\  z-fasta stats genome.fa                  Show stats with composition
+    \\  zcat genome.fa.gz | z-fasta stats -      Show them for a compressed file
     \\  z-fasta validate genome.fa               Check FASTA validity
     \\  z-fasta validate --json genome.fa
     \\
@@ -91,7 +92,8 @@ fn helpOf(allocator: std.mem.Allocator, command: []const u8, title: []const u8) 
     try help.print(allocator, "{s}\nExamples:\n", .{helpSection(title)});
     var examples = std.mem.splitScalar(u8, HELP_STDOUT[std.mem.find(u8, HELP_STDOUT, "Examples:\n").?..], '\n');
     while (examples.next()) |line| {
-        if (std.mem.startsWith(u8, line, "  z-fasta ") and std.mem.startsWith(u8, line["  z-fasta ".len..], command)) try help.print(allocator, "{s}\n", .{line});
+        const at = std.mem.find(u8, line, "z-fasta ") orelse continue;
+        if (std.mem.startsWith(u8, line[at + "z-fasta ".len ..], command)) try help.print(allocator, "{s}\n", .{line});
     }
     try help.appendSlice(allocator, "\nOptions of every command:\n  -h, --help                Show this help\n  --error-format=text|json  Select stderr diagnostics (default: text)\n");
     return help.toOwnedSlice(allocator);

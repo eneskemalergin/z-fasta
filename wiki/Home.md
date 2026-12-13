@@ -47,7 +47,7 @@ New here? [Install z-fasta](Installation), then follow [Getting started](Getting
 **Use it**
 
 - [Validation and repair](Validation-and-Repair): what is wrong with a file, and a copy with a clean layout.
-- [Indexing](Indexing): the index `get` and `stats` need, and one for other tools.
+- [Indexing](Indexing): the index `get` needs and `stats` answers from, and one for other tools.
 - [Extracting sequences](Extracting-Sequences): records, regions, lists of names, and the other strand.
 - [BED and strand workflows](BED-and-Strand-Workflows): intervals from a table.
 - [Statistics](Statistics): N50, GC, and the rest of the report.

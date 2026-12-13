@@ -81,7 +81,7 @@ File:
   size_bytes: 71
 
 Lengths:
-  indexed_records: 2
+  records: 2
   total_symbols: 39
   shortest_length: 14
   shortest_name: chr2

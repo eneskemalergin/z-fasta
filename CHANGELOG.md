@@ -17,6 +17,7 @@ Two changes need action:
 ### Added
 
 - **Open-ended regions** (`get`): `chr1:1000` reads from base 1000 to the end, and `chr1:-2000` reads the first 2000 bases. A record whose whole name has one of these forms is found first, so Ensembl names work as before.
+- **Statistics without an index** (`stats`): a FASTA that has no index is read once, and `-` reads standard input. So `zcat genome.fa.gz | z-fasta stats -` works, and `z-fasta get ref.fa --names ids.txt | z-fasta stats -` describes chosen records. Before, `stats` stopped with `index.not_found`.
 - **Records named like a region** (`get`): `chr1:3-6` finds the record of that name when the file has no `chr1`, so the output of `get` can be asked for its own records. Before, they needed `--names`.
 - **Help for one command** (`--help`): `z-fasta get --help` prints the help of `get` alone, and the other commands do the same. `z-fasta --help` still prints everything.
 
@@ -40,6 +41,7 @@ Two changes need action:
   - **Every part has a check.** A damaged index stops with `index.checksum_mismatch`; one changed byte could give wrong bases.
   - **`validate --index`** compares a `.zfi` in file order, since it holds no names, and its table of names, its letters, and its runs of N as wholes. It takes up to 18% longer.
   - **Limits.** A FASTA up to 16 TiB, instead of 256, with sequences up to 1 TiB.
+- **Record count** (`stats`): the report calls it `records`, which was `indexed_records` before.
 - **`stats` reads no sequence with a `.zfi`.** The human genome takes 1.4 ms instead of 344, Swiss-Prot 11 ms instead of 138, and the transcripts 6 ms instead of 74. The report is the same. With a `.fai` it takes 11% to 34% less time.
 - **`get` with thousands of regions** takes 8% to 21% less time on files with many records, and up to 7% more on the human genome and proteome. With `--rc` it takes 38% to 47% less, because the index already says that a file holds only nucleotides.
 - **Zig package.** `RecordInfo.name` lasts until the next call on the reader, instead of until `deinit`. With a `.zfi`, `record` and `lookup` read the name in the FASTA, and a short record's bases with it. 1,000 lookups take a third to half less time on files with many records, and up to 13% more on the human genome and proteome. Fetching every record in file order takes 43% to 83% less time, but asking only for all the names takes longer.

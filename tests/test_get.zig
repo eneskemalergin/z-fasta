@@ -203,7 +203,6 @@ test "[cli] - [get diagnostics]: a failed request names its cause and what to ty
     const make_one = try std.fmt.allocPrint(allocator, "No index was found for the FASTA input. zfi_source=zfi fai_source=fai\nhint: Make one with: z-fasta index {s}\n", .{path});
     const fai_label = try support.textLabel(allocator, try std.fmt.allocPrint(allocator, "{s}.fai", .{path}));
     try expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", path, "chr1" }, 1, try std.fmt.allocPrint(allocator, "error [index.not_found] get: {s}: {s}", .{ fai_label, make_one }));
-    try expectCliFailure(allocator, &.{ ZFASTA_BIN, "stats", path }, 1, try std.fmt.allocPrint(allocator, "error [index.not_found] stats: {s}: {s}", .{ fai_label, make_one }));
     try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", path, "chr1" }, .@"index.not_found");
 
     try support.writeZfi(allocator, path, ">chr1\nACGTACGTAC\n");

@@ -851,7 +851,7 @@ fn textHint(writer: *std.Io.Writer, failure: *const diagnostics.Failure, primary
         .@"io.file_not_found" => return writer.writeAll("Check the name and the folder."),
         .@"io.invalid_path" => |facts| return writer.writeAll(switch (facts.reason) {
             .directory => "Name a file, not a folder.",
-            .not_regular_file => "Name a file on disk. Only validate reads a pipe.",
+            .not_regular_file => "Name a file on disk. Only validate and stats read a pipe, as -.",
             else => actionText(.inspect_io),
         }),
         .@"input.unsupported_format" => if (isGzipName(failure)) "Decompress it first: gunzip -k " else return writer.writeAll("Decompress it first, for example with gunzip."),

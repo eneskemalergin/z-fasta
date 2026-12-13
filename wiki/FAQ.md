@@ -48,7 +48,7 @@ With a long names file or BED table, yes, and it can end in the middle of a reco
 
 ## Can it read gzip?
 
-No. `validate` can read a decompressed stream, `zcat genome.fa.gz | z-fasta validate -`; the other commands need the decompressed file. [Zipir](https://github.com/eneskemalergin/zipir), the gzip implementation z-fastq reads through, is where support would start.
+No. `validate` and `stats` can read a decompressed stream, as in `zcat genome.fa.gz | z-fasta validate -`; `index` and `get` need the decompressed file. [Zipir](https://github.com/eneskemalergin/zipir), the gzip implementation z-fastq reads through, is where support would start.
 
 ## Can it read FASTQ?
 

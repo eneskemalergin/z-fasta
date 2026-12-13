@@ -1,14 +1,16 @@
-//! Computes `z-fasta stats` from an index. Record lengths stream from it and are kept, one number
-//! each. A `.zfi` also holds the letters of the whole file, so only the headers of the shortest and
-//! longest records are read from the FASTA. With a `.fai`, each record's span is read once, in file
-//! order, through one fixed window, and its letters are counted; records listed out of file order
-//! are scanned after the stream, from the loaded index. Names and the path are escaped in the
-//! report, as diagnostics escape them.
+//! Computes `z-fasta stats`. Record lengths are kept, one number each. A `.zfi` gives them and the
+//! letters of the whole file, so only the headers of the shortest and longest records are read from
+//! the FASTA. With a `.fai`, each record's span is read once, in file order, through one fixed
+//! window; records listed out of file order are scanned after the stream, from the loaded index.
+//! Without an index, or from standard input, the scanner of `index` reads the FASTA once and gives
+//! the same report as a `.zfi`. Names and the path are escaped, as diagnostics escape them.
 
 const std = @import("std");
 
 const index_format = @import("index_format.zig");
 const fasta = @import("fasta.zig");
+const indexer = @import("indexer.zig");
+const platform = @import("platform.zig");
 const reporting = @import("reporting.zig");
 const diagnostics = @import("diagnostics");
 
@@ -179,7 +181,12 @@ const Lengths = struct {
         return self.narrow.items.len + self.wide.items.len;
     }
 
-    fn append(self: *Lengths, allocator: std.mem.Allocator, length: u64, diag: *Diagnostics) diagnostics.Error!void {
+    inline fn append(self: *Lengths, allocator: std.mem.Allocator, length: u64, diag: *Diagnostics) diagnostics.Error!void {
+        if (length > std.math.maxInt(u32) or self.wide.items.len != 0 or self.narrow.items.len == self.narrow.capacity) return self.appendAndGrow(allocator, length, diag);
+        self.narrow.appendAssumeCapacity(@intCast(length));
+    }
+
+    fn appendAndGrow(self: *Lengths, allocator: std.mem.Allocator, length: u64, diag: *Diagnostics) diagnostics.Error!void {
         if (self.wide.items.len == 0) {
             if (std.math.cast(u32, length)) |narrow| {
                 self.narrow.append(allocator, narrow) catch return diag.oom(.lengths);
@@ -190,6 +197,17 @@ const Lengths = struct {
             self.narrow.clearAndFree(allocator);
         }
         self.wide.append(allocator, length) catch return diag.oom(.lengths);
+    }
+
+    fn appendBlock(self: *Lengths, allocator: std.mem.Allocator, block: []const u64, diag: *Diagnostics) diagnostics.Error!void {
+        var bits: u64 = 0;
+        for (block) |length| bits |= length;
+        if (self.wide.items.len != 0 or bits > std.math.maxInt(u32)) {
+            for (block) |length| try self.append(allocator, length, diag);
+            return;
+        }
+        const kept = self.narrow.addManyAsSlice(allocator, block.len) catch return diag.oom(.lengths);
+        for (kept, block) |*narrow, length| narrow.* = @intCast(length);
     }
 
     fn summarize(self: *Lengths, diag: *Diagnostics) diagnostics.Error!LengthSummary {
@@ -422,7 +440,7 @@ fn writeProtein(writer: *std.Io.Writer, summary: ProteinSummary, total: u64, low
 fn renderReport(
     writer: *std.Io.Writer,
     fasta_path: []const u8,
-    index_extension: []const u8,
+    index_extension: ?[]const u8,
     fasta_size: u64,
     summary: LengthSummary,
     shortest_name: []const u8,
@@ -430,12 +448,16 @@ fn renderReport(
     lowercase: u64,
     composition: CompositionSummary,
 ) std.Io.Writer.Error!void {
+    const label = if (isStdin(fasta_path)) "stdin" else fasta_path;
     try writer.writeAll("File:\n  path: ");
-    try reporting.writeEscapedBytes(writer, fasta_path);
+    try reporting.writeEscapedBytes(writer, label);
     try writer.writeAll("\n  index: ");
-    try reporting.writeEscapedBytes(writer, fasta_path);
-    try writer.print("{s}\n  size_bytes: {d}\n\n", .{ index_extension, fasta_size });
-    try writer.print("Lengths:\n  indexed_records: {d}\n  total_symbols: {d}\n  shortest_length: {d}\n  shortest_name: ", .{ summary.record_count, summary.total_symbols, summary.shortest_length });
+    if (index_extension) |extension| {
+        try reporting.writeEscapedBytes(writer, label);
+        try writer.writeAll(extension);
+    } else try writer.writeAll("none");
+    try writer.print("\n  size_bytes: {d}\n\n", .{fasta_size});
+    try writer.print("Lengths:\n  records: {d}\n  total_symbols: {d}\n  shortest_length: {d}\n  shortest_name: ", .{ summary.record_count, summary.total_symbols, summary.shortest_length });
     try reporting.writeEscapedBytes(writer, shortest_name);
     try writer.print("\n  longest_length: {d}\n  longest_name: ", .{summary.longest_length});
     try reporting.writeEscapedBytes(writer, longest_name);
@@ -468,7 +490,7 @@ const ComputedStats = struct {
     shortest_name: []u8,
     longest_name: []u8,
     fasta_size: u64,
-    source: index_format.LoadedIndex.IndexSource,
+    source: ?index_format.LoadedIndex.IndexSource,
 
     fn deinit(self: *ComputedStats, allocator: std.mem.Allocator) void {
         allocator.free(self.shortest_name);
@@ -476,46 +498,115 @@ const ComputedStats = struct {
     }
 };
 
+fn isStdin(fasta_path: []const u8) bool {
+    return std.mem.eql(u8, fasta_path, "-");
+}
+
 fn computeStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, computed: *ComputedStats, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
+    if (isStdin(fasta_path)) return computeWithoutIndex(allocator, io, fasta_path, computed, buffer, diag);
     const stream = allocator.create(index_format.EntryStream) catch return diag.oom(.reader_buffer);
     defer allocator.destroy(stream);
-    try stream.open(allocator, io, fasta_path, .automatic, diag.failure);
+    const unblamed = diag.failure.*;
+    stream.open(allocator, io, fasta_path, .automatic, diag.failure) catch |err| {
+        if ((diag.failure.primary() orelse return err).code() != .@"index.not_found") return err;
+        diag.failure.* = unblamed;
+        return computeWithoutIndex(allocator, io, fasta_path, computed, buffer, diag);
+    };
     defer stream.close();
     const index = &stream.index;
     diag.index_source = if (index.source == .zfi) .zfi else .fai;
     computed.source = index.source;
     computed.fasta_size = index.fasta_size;
 
-    var lengths: Lengths = .{};
-    defer lengths.deinit(allocator);
-    var shortest: std.ArrayList(u8) = .empty;
-    defer shortest.deinit(allocator);
-    var longest: std.ArrayList(u8) = .empty;
-    defer longest.deinit(allocator);
+    var population = Population{ .allocator = allocator, .diag = diag };
+    defer population.deinit();
     if (stream.recordCount()) |count| {
-        lengths.narrow.ensureTotalCapacityPrecise(allocator, count) catch return diag.oom(.lengths);
+        population.lengths.narrow.ensureTotalCapacityPrecise(allocator, count) catch return diag.oom(.lengths);
         while (true) {
             const block = try stream.nextLengths();
             if (block.len == 0) break;
-            for (block) |length| try lengths.append(allocator, length, diag);
+            try population.lengths.appendBlock(allocator, block, diag);
         }
     }
     var letters: fasta.Letters = undefined;
-    if (!try index.readLetters(&letters, diag.failure)) try scanLetters(allocator, io, fasta_path, stream, &lengths, &shortest, &longest, &letters, buffer, diag);
-    computed.summary = try lengths.summarize(diag);
+    if (!try index.readLetters(&letters, diag.failure)) try scanLetters(allocator, io, fasta_path, stream, &population, &letters, buffer, diag);
+    computed.summary = try population.lengths.summarize(diag);
     if (index.source == .zfi) {
-        try keepName(allocator, &shortest, try index.recordName(computed.summary.shortest_ordinal, diag.failure), diag);
-        try keepName(allocator, &longest, try index.recordName(computed.summary.longest_ordinal, diag.failure), diag);
+        try keepName(allocator, &population.shortest, try index.recordName(computed.summary.shortest_ordinal, diag.failure), diag);
+        try keepName(allocator, &population.longest, try index.recordName(computed.summary.longest_ordinal, diag.failure), diag);
     }
+    try finishStats(computed, &letters, &population, diag);
+}
+
+fn finishStats(computed: *ComputedStats, letters: *const fasta.Letters, population: *Population, diag: *Diagnostics) diagnostics.Error!void {
+    const allocator = population.allocator;
     try checkTotal(computed.summary.total_symbols, letters.total(), diag);
-    computed.composition = try summarizeComposition(&letters, computed.summary.total_symbols, diag);
+    computed.composition = try summarizeComposition(letters, computed.summary.total_symbols, diag);
     computed.lowercase = letters.lowercase;
-    computed.shortest_name = shortest.toOwnedSlice(allocator) catch return diag.oom(.retained_names);
-    computed.longest_name = longest.toOwnedSlice(allocator) catch {
+    computed.shortest_name = population.shortest.toOwnedSlice(allocator) catch return diag.oom(.retained_names);
+    computed.longest_name = population.longest.toOwnedSlice(allocator) catch {
         allocator.free(computed.shortest_name);
         return diag.oom(.retained_names);
     };
     diag.failure.work_complete = true;
+}
+
+const Population = struct {
+    allocator: std.mem.Allocator,
+    diag: *Diagnostics,
+    lengths: Lengths = .{},
+    shortest: std.ArrayList(u8) = .empty,
+    longest: std.ArrayList(u8) = .empty,
+    fewest: u64 = std.math.maxInt(u64),
+    most: u64 = 0,
+
+    fn deinit(self: *Population) void {
+        self.lengths.deinit(self.allocator);
+        self.shortest.deinit(self.allocator);
+        self.longest.deinit(self.allocator);
+    }
+
+    fn add(self: *Population, length: u64, name: []const u8) diagnostics.Error!void {
+        try self.lengths.append(self.allocator, length, self.diag);
+        if (length < self.fewest) {
+            self.fewest = length;
+            try keepName(self.allocator, &self.shortest, name, self.diag);
+        }
+        if (length > self.most) {
+            self.most = length;
+            try keepName(self.allocator, &self.longest, name, self.diag);
+        }
+    }
+
+    fn addScanned(self: *Population, record: fasta.ScannedRecord) !void {
+        try self.add(record.seq_len, record.name);
+    }
+};
+
+fn computeWithoutIndex(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, computed: *ComputedStats, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
+    diag.index_source = .fasta;
+    const from_stdin = isStdin(fasta_path);
+    diag.failure.sources.set(.fasta, if (from_stdin) .{ .label = .{ .borrowed = "stdin" }, .kind = .stream } else .{ .label = .{ .borrowed = fasta_path }, .kind = .path });
+    const file = if (from_stdin) std.Io.File.stdin() else platform.openWithoutWaiting(io, fasta_path) catch |err| return diag.fail(diagnostics.openFailure(err), .open, .fasta, null, err);
+    defer if (!from_stdin) file.close(io);
+    const counter = allocator.create(fasta.LetterCounter) catch return diag.oom(.reader_buffer);
+    defer allocator.destroy(counter);
+    counter.* = .{ .allocator = allocator };
+    var population = Population{ .allocator = allocator, .diag = diag };
+    defer population.deinit();
+    var reader = file.readerStreaming(io, &.{});
+    const count = indexer.scanFastaReader(allocator, &reader.interface, buffer, .{ .require_initial_header = true, .refuse_damage = true, .letters = counter, .failure = diag.failure }, &population, Population.addScanned) catch |err| {
+        diagnostics.retainReaderCause(diag.failure, &reader);
+        if (diag.failure.primary()) |primary| return diagnostics.metadata(primary.code()).returned_error;
+        return diag.fail(.{ .@"internal.consistency_failed" = .{ .component = .stats, .check = .codec_state } }, .scan, .fasta, null, err);
+    };
+    if (count == 0) return diag.fail(.{ .@"index.no_indexable_records" = {} }, .scan, .fasta, null, null);
+    const letters = counter.finish();
+    if (letters.counts['>'] != 0) return diag.fail(.{ .@"fasta.sequence_header_marker" = {} }, .scan, .fasta, null, null);
+    computed.source = null;
+    computed.fasta_size = reader.logicalPos();
+    computed.summary = try population.lengths.summarize(diag);
+    try finishStats(computed, letters, &population, diag);
 }
 
 fn keepName(allocator: std.mem.Allocator, kept: *std.ArrayList(u8), name: []const u8, diag: *Diagnostics) diagnostics.Error!void {
@@ -523,26 +614,16 @@ fn keepName(allocator: std.mem.Allocator, kept: *std.ArrayList(u8), name: []cons
     kept.appendSlice(allocator, name) catch return diag.oom(.retained_names);
 }
 
-fn scanLetters(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, stream: *index_format.EntryStream, lengths: *Lengths, shortest: *std.ArrayList(u8), longest: *std.ArrayList(u8), letters: *fasta.Letters, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
+fn scanLetters(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, stream: *index_format.EntryStream, population: *Population, letters: *fasta.Letters, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
     const counter = allocator.create(fasta.LetterCounter) catch return diag.oom(.reader_buffer);
     defer allocator.destroy(counter);
     counter.* = .{ .allocator = allocator };
     var reader = BoundedFastaReader{ .io = io, .file = stream.index.fasta_file, .file_size = stream.index.fasta_size, .buffer = buffer, .diag = diag };
     var in_file_order = true;
     var previous_offset: u64 = 0;
-    var fewest: u64 = std.math.maxInt(u64);
-    var most: u64 = 0;
     while (try stream.next()) |entry| {
         const record = entry.record;
-        try lengths.append(allocator, record.seq_len, diag);
-        if (record.seq_len < fewest) {
-            fewest = record.seq_len;
-            try keepName(allocator, shortest, entry.name, diag);
-        }
-        if (record.seq_len > most) {
-            most = record.seq_len;
-            try keepName(allocator, longest, entry.name, diag);
-        }
+        try population.add(record.seq_len, entry.name);
         if (!in_file_order or record.seq_offset < previous_offset) {
             in_file_order = false;
             continue;
@@ -578,7 +659,7 @@ fn scanOutOfOrder(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const 
 }
 
 fn writeComputedReport(writer: *std.Io.Writer, fasta_path: []const u8, computed: *const ComputedStats, diag: *Diagnostics) diagnostics.Error!void {
-    try writeReport(writer, fasta_path, if (computed.source == .zfi) ".zfi" else ".fai", computed.fasta_size, computed.summary, computed.shortest_name, computed.longest_name, computed.lowercase, computed.composition, diag);
+    try writeReport(writer, fasta_path, if (computed.source) |source| if (source == .zfi) ".zfi" else ".fai" else null, computed.fasta_size, computed.summary, computed.shortest_name, computed.longest_name, computed.lowercase, computed.composition, diag);
 }
 
 fn checkTotal(indexed: u64, observed: u64, diag: *Diagnostics) diagnostics.Error!void {
@@ -588,7 +669,7 @@ fn checkTotal(indexed: u64, observed: u64, diag: *Diagnostics) diagnostics.Error
     } }, .scan, if (diag.index_source == .zfi) .zfi else .fasta, null, null);
 }
 
-fn writeReport(writer: *std.Io.Writer, fasta_path: []const u8, extension: []const u8, size: u64, summary: LengthSummary, shortest: []const u8, longest: []const u8, lowercase: u64, composition: CompositionSummary, diag: *Diagnostics) diagnostics.Error!void {
+fn writeReport(writer: *std.Io.Writer, fasta_path: []const u8, extension: ?[]const u8, size: u64, summary: LengthSummary, shortest: []const u8, longest: []const u8, lowercase: u64, composition: CompositionSummary, diag: *Diagnostics) diagnostics.Error!void {
     const output = if (diag.output_source == .stdout) &diag.failure.outputs.stdout else &diag.failure.outputs.file;
     output.state = .streaming;
     output.may_be_partial = true;

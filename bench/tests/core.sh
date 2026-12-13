@@ -173,7 +173,7 @@ rmdir -- "$work/bin/lists"
 # of them lowercase, then a protein of ten residues that is 90% base letters.
 printf '>e\nACGTA\n>d\nCCNN\n>c\nggg\n>b\nTA\n>a\nr\n' >"$work/out"
 facts() { python3 -I "$bench/lib/facts.py" "$work/out" | tr '\n' ';'; }
-want='indexed_records 5;total_symbols 15;shortest_length 1;shortest_name a;longest_length 5;longest_name e;mean 3;mean_exact 3.000000;q1 1;q1_exact 1.5;median 3;median_exact 3.0;q3 4;q3_exact 4.5;range 4;n50 4;l50 2;n90 2;l90 4;aun 3.67;type nucleotide;a 3;c 3;g 4;t 2;u 0;n 2;iupac_ambiguous 1;gc 58.33;gc_of_all 46.67;gc_skew 0.143;lowercase 4;'
+want='records 5;total_symbols 15;shortest_length 1;shortest_name a;longest_length 5;longest_name e;mean 3;mean_exact 3.000000;q1 1;q1_exact 1.5;median 3;median_exact 3.0;q3 4;q3_exact 4.5;range 4;n50 4;l50 2;n90 2;l90 4;aun 3.67;type nucleotide;a 3;c 3;g 4;t 2;u 0;n 2;iupac_ambiguous 1;gc 58.33;gc_of_all 46.67;gc_skew 0.143;lowercase 4;'
 [[ "$(facts)" == "$want" ]] || fail "facts: $(facts)"
 OUT="$work/out.fai" awk -f "$bench/lib/corpus/fai.awk" <"$work/out" >/dev/null
 [[ "$(facts)" == "$want" ]] || fail "facts, by way of a .fai: $(facts)"

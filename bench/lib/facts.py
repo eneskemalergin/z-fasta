@@ -24,7 +24,7 @@ AMINO = dict(
 AMBIGUOUS = "RYSWKMBDHV"
 # What a reader asks a report for, and the fields that answer it.
 GROUPS = {
-    "records and bases": ("indexed_records", "total_symbols"),
+    "records and bases": ("records", "total_symbols"),
     "shortest and longest": ("shortest_length", "longest_length"),
     "their names": ("shortest_name", "longest_name"),
     "mean": ("mean",),
@@ -104,7 +104,7 @@ def rounded(numerator, denominator, places):
 def facts(path):
     names, lengths, counts = records(path)
     up, total, half = sorted(lengths), sum(lengths), len(lengths) // 2
-    yield "indexed_records", len(lengths)
+    yield "records", len(lengths)
     yield "total_symbols", total
     for which, length in (("shortest", up[0]), ("longest", up[-1])):
         yield f"{which}_length", length
@@ -148,7 +148,7 @@ def reported(tool, text, protein):
     if tool == "seqkit":
         head, row = (line.split("\t") for line in text.splitlines()[:2])
         cell = dict(zip(head, row))
-        for field, column in dict(indexed_records="num_seqs", total_symbols="sum_len", shortest_length="min_len", longest_length="max_len",
+        for field, column in dict(records="num_seqs", total_symbols="sum_len", shortest_length="min_len", longest_length="max_len",
                                   q1_exact="Q1", median_exact="Q2", q3_exact="Q3", n50="N50", l50="N50_num").items():
             yield field, cell[column], 0.5 if field.endswith("_exact") else 0
         yield "mean_exact", cell["avg_len"], 0.05
@@ -157,7 +157,7 @@ def reported(tool, text, protein):
             yield "n", cell["sum_n"], 0
     elif tool == "seqtk":
         rows = [line.rsplit("\t", 12) for line in text.splitlines()]
-        yield "indexed_records", len(rows), 0
+        yield "records", len(rows), 0
         yield "total_symbols", sum(int(row[1]) for row in rows), 0
         if not protein:
             for at, field in enumerate("acgt", 2):
@@ -166,6 +166,7 @@ def reported(tool, text, protein):
         for line in text.splitlines():
             if match := re.match(r"\s*([a-z][a-z0-9_]*)(?:: |\t)([^\t]*)", line):
                 field, value = match.groups()
+                field = field.removeprefix("indexed_")
                 if field == "type":
                     value = value.split("_")[0]
                 if field not in ("path", "index", "size_bytes", "percent_denominator", "invalid", "stop"):
