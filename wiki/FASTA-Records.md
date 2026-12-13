@@ -47,7 +47,7 @@ complete: examined 12 bytes, 2 lines, 1 record, 4 symbols; nucleotide alphabet c
 
 ## Symbols
 
-A symbol is any byte above the space character in a sequence line. Spaces, tabs, line breaks, and stray control bytes are not symbols, so they are skipped wherever they appear. Everything else is copied as it is, in its own case.
+A symbol is any byte above the space character in a sequence line. Spaces, tabs, line breaks, and stray control bytes are not symbols, so they are skipped wherever they appear. Only a zero byte makes `index` stop, since it means that part of the file is missing. Everything else is copied as it is, in its own case.
 
 <!-- file: odd.fa -->
 ```text
@@ -64,7 +64,7 @@ $ z-fasta get odd.fa s1
 ACgtA?-N
 ```
 
-`index` and `get` do not judge a symbol: the `?` above is in the output because it is in the file. Judging is what [`validate`](Validation-and-Repair) is for. A `>` in the middle of a sequence line is a symbol too, and only a `>` at the start of a line begins a header.
+`index` and `get` do not judge a symbol: the `?` above is in the output because it is in the file. Judging is what [`validate`](Validation-and-Repair) is for. The one exception is a `>` in the middle of a sequence line. Only a `>` at the start of a line begins a header, so `index` refuses such a file instead of taking a header for sequence ([Damaged files](Indexing#damaged-files)).
 
 Some old files hold comments, on lines that start with `;`. `index`, `get`, and `stats` read such a line as sequence, letters and all, as seqtk and SeqKit do, while samtools refuses the file unless the line is as long as its neighbors. `validate` reports each one as an error, so take them out first: `grep -v '^;' old.fa > clean.fa`.
 

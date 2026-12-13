@@ -23,7 +23,7 @@ example.fa.zfi
 
 The new file sits beside the FASTA and carries its whole name, `example.fa.zfi`. The message goes to standard error, so standard output stays empty. A record with no bases is skipped and a repeated name is kept ([FASTA records](FASTA-Records#empty-and-repeated-records)).
 
-[An index for other tools](#an-index-for-other-tools) | [Differences from samtools](#differences-from-samtools) | [Safe to run again](#safe-to-run-again) | [Check an index](#check-an-index-against-its-fasta)
+[An index for other tools](#an-index-for-other-tools) | [Differences from samtools](#differences-from-samtools) | [Damaged files](#damaged-files) | [Safe to run again](#safe-to-run-again) | [Check an index](#check-an-index-against-its-fasta)
 
 ## An index for other tools
 
@@ -79,6 +79,32 @@ On an ordinary FASTA the rows are the ones `samtools faidx` writes. The two tool
 - **Names after a space.** For `> chr1`, z-fasta reads an empty identifier. samtools skips the space and reads `chr1`.
 - **Spaces at the end of lines.** samtools indexes a record when every full line ends in the same number of them. z-fasta refuses to write a `.fai` for any.
 - **Layouts.** z-fasta accepts a file whose last record is empty, and a blank line before a record's first bases; samtools refuses both. When CRLF lines are followed by a last line that ends in a plain LF and holds one base more, samtools takes that base for the place of the carriage return and accepts the record; z-fasta refuses it.
+
+## Damaged files
+
+A `.zfi` can describe any layout, so uneven lines do not stop `index`. Two kinds of damage do, because `get` would return wrong bases without a word:
+
+- **A `>` inside a sequence line.** Two files were probably joined, and the first had no line break at its end.
+- **Zero bytes.** An interrupted download or copy leaves them where the rest should be.
+
+```console
+$ printf '>chr1\nACGTAC\nACG' > one.fa
+$ printf '>chr2\nGGCC\n' > two.fa
+$ cat one.fa two.fa > both.fa
+$ z-fasta index both.fa
+error [fasta.sequence_header_marker] index: "both.fa": Sequence line contains '>', which starts a header at a line start.
+hint: A header may be joined to the line before it. See where with: z-fasta validate both.fa
+```
+
+`validate` names the line and the column. Give the header a line of its own, and the file is whole again:
+
+```console
+$ awk '!/^>/ { gsub(/>/, "\n>") } 1' both.fa > fixed.fa
+$ z-fasta index fixed.fa
+wrote fixed.fa.zfi (2 sequences)
+```
+
+`--emit-fai` checks the same, with one gap: inside a long sequence, a joined line that is exactly as long as its neighbors gets through. samtools refuses a joined file only when its lines come out uneven, which they often do not when each sequence stands on one line. `index` looks for nothing else: a header that lost its `>` or a line from another file is for [`validate`](Validation-and-Repair) to find.
 
 ## Safe to run again
 

@@ -555,7 +555,7 @@ fn jsonDiagnostic(json: *std.json.Stringify, failure: *const diagnostics.Failure
     try json.beginObject();
     try field(json, "code", metadata.name);
     try field(json, "category", @tagName(metadata.category));
-    try field(json, "severity", @tagName(metadata.severity));
+    try field(json, "severity", "error");
     try field(json, "kind", @tagName(metadata.kind));
     try field(json, "unit", @tagName(metadata.unit));
     try field(json, "stage", @tagName(diagnostic.stage));
@@ -838,6 +838,8 @@ fn textHint(writer: *std.Io.Writer, failure: *const diagnostics.Failure, primary
     try writer.writeAll(switch (primary.details) {
         .@"index.not_found" => "Make one with: z-fasta index ",
         .@"index.source_mtime_in_future" => "Use a .zfi, which works with any date: z-fasta index ",
+        .@"fasta.sequence_header_marker" => "A header may be joined to the line before it. See where with: z-fasta validate ",
+        .@"fasta.sequence_control_byte", .@"fasta.header_control_byte" => return writer.writeAll("Zero bytes are what an unfinished download or copy leaves behind. Get the file again."),
         .@"request.commas_in_region" => return writer.writeAll("Write the numbers without commas, as in chr1:1000-2000."),
         .@"request.bed.not_tab_separated" => return writer.writeAll("Separate the fields of each row with one tab."),
         .@"repair.blocked" => |facts| if (facts.blocker == .comment_line) "Take the comment lines out first: grep -v '^;' " else return writer.writeAll(actionText(.resolve_blocker)),

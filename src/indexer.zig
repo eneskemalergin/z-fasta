@@ -26,6 +26,7 @@ const ScanOptions = struct {
     collect_side_tables: bool = false,
     require_initial_header: bool = false,
     letters: ?*fasta.LetterCounter = null,
+    refuse_damage: bool = false,
     failure: *diagnostics.Failure,
 };
 
@@ -48,6 +49,7 @@ pub fn scanFastaReader(
         .allocator = allocator,
         .collect_side_tables = options.collect_side_tables,
         .letters = options.letters,
+        .refuse_damage = options.refuse_damage,
         .diag = .{ .failure = options.failure, .format = if (options.collect_side_tables) .zfi else .fai },
     };
     defer state.name.deinit(allocator);
@@ -492,7 +494,7 @@ fn indexFai(
     var spool = try openTemporaryFile(io, environ, diag, .fai_spool);
     defer spool.deinit(io);
     var tmp_fw = spool.file.writer(io, &buffers.output[0]);
-    const count = scanFaiReader(allocator, &reader.interface, &buffers.read, &tmp_fw.interface, .{ .require_initial_header = true, .failure = diag.failure }) catch |err| {
+    const count = scanFaiReader(allocator, &reader.interface, &buffers.read, &tmp_fw.interface, .{ .require_initial_header = true, .refuse_damage = true, .failure = diag.failure }) catch |err| {
         retainScanCause(diag.failure, reader, &tmp_fw);
         return err;
     };
@@ -548,11 +550,12 @@ fn indexZfi(
     defer writer.deinit();
     buffers.letters = .{ .allocator = allocator, .n_runs = .empty };
     defer buffers.letters.deinit();
-    const count = scanFastaReader(allocator, &reader.interface, &buffers.read, .{ .require_initial_header = true, .collect_side_tables = true, .letters = &buffers.letters, .failure = diag.failure }, &writer, ZfiWriter.emit) catch |err| {
+    const count = scanFastaReader(allocator, &reader.interface, &buffers.read, .{ .require_initial_header = true, .refuse_damage = true, .collect_side_tables = true, .letters = &buffers.letters, .failure = diag.failure }, &writer, ZfiWriter.emit) catch |err| {
         retainScanCause(diag.failure, reader, null);
         return err;
     };
     if (count == 0) return noIndexableRecords(diag);
+    if (buffers.letters.finish().counts['>'] != 0) return diag.fail(.{ .@"fasta.sequence_header_marker" = {} }, .scan, .fasta, null);
     const mtime = try sourceTimestamp(stat, diag);
     try diag.failure.finishDeferred();
     writer.reportDirectly();

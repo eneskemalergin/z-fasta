@@ -61,7 +61,6 @@ pipes	accept	UniProt name with `|`
 tabname	accept	tab after the name
 utf8	accept	UTF-8 letters in the name
 gtdesc	accept	`>` in the description
-gtseq	accept	`>` inside a sequence line
 blankend	accept	blank line between records
 blank	reject	blank line inside a record
 longer	reject	a line longer than the first
@@ -78,6 +77,7 @@ noname	policy	header with no name
 spname	policy	space between `>` and the name
 dup	policy	the same name twice
 trailsp	policy	spaces at line ends
+gtseq	policy	`>` inside a sequence line
 nul	policy	NUL byte in the sequence
 TABLE
 }
@@ -132,7 +132,8 @@ longer	index.nonuniform_fai
 shorter	index.nonuniform_fai
 mixedeol	index.nonuniform_fai
 trailsp	index.nonuniform_fai
-nul	index.nonuniform_fai
+nul	fasta.sequence_control_byte
+gtseq	fasta.sequence_header_marker
 nohead	index.initial_header_required
 spacehead	index.initial_header_required
 crline	index.no_indexable_records
@@ -144,7 +145,6 @@ z-fasta-zfi:longer
 z-fasta-zfi:shorter	
 z-fasta-zfi:mixedeol	
 z-fasta-zfi:trailsp	
-z-fasta-zfi:nul	
 CODES
 }
 edge_case() { # lane edge

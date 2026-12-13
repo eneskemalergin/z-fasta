@@ -42,6 +42,10 @@ fn countWhitespace(comptime vector_len: usize, data: []const u8) align(64) usize
     return countVectorized(vector_len, data, isWhitespace);
 }
 
+fn isZero(comptime Vec: type, bytes: Vec) @Vector(@typeInfo(Vec).vector.len, bool) {
+    return bytes == @as(Vec, @splat(0));
+}
+
 fn isWhitespace(comptime Vec: type, bytes: Vec) @Vector(@typeInfo(Vec).vector.len, bool) {
     return bytes <= @as(Vec, @splat(' '));
 }
@@ -79,6 +83,18 @@ pub const Bases = struct {
         return anyVectorized(vector_len, data, isWhitespace);
     }
 };
+
+fn holdsOnlySequence(lines: []const u8, line_count: usize) align(64) bool {
+    return countVectorized(SIMD_CHUNK_SIZE, lines, isBelowLetters) == line_count or countOutsideWith(SIMD_CHUNK_SIZE, lines, isSequenceBase) == line_count;
+}
+
+fn isBelowLetters(comptime Vec: type, bytes: Vec) @Vector(@typeInfo(Vec).vector.len, bool) {
+    return bytes < @as(Vec, @splat('A'));
+}
+
+fn isSequenceBase(comptime Vec: type, bytes: Vec) @Vector(@typeInfo(Vec).vector.len, bool) {
+    return (bytes > @as(Vec, @splat(' '))) & (bytes != @as(Vec, @splat('>')));
+}
 
 pub const UnmarkedBases = struct {
     pub fn countOutside(comptime vector_len: usize, data: []const u8) usize {
@@ -860,6 +876,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
         collect_side_tables: bool = false,
         letters: ?*LetterCounter = null,
         skip_long_names: bool = false,
+        refuse_damage: bool = false,
         name_too_long: bool = false,
         active: bool = false,
         in_header: bool = false,
@@ -904,17 +921,36 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             try self.appendLines(first, uniform_lines);
         }
 
+        fn checkZeroBytes(self: *const Self, comptime code: diagnostics.Code, bytes: []const u8, offset: u64) !void {
+            if (!self.refuse_damage or !anyVectorized(SIMD_CHUNK_SIZE, bytes, isZero)) return;
+            return self.damaged(@unionInit(diagnostics.Details, @tagName(code), .{ .byte = 0, .grammar = .controls_except_tab }), offset + std.mem.findScalar(u8, bytes, 0).?);
+        }
+
+        fn checkHeaderMark(self: *const Self, bytes: []const u8, offset: u64) !void {
+            if (!self.refuse_damage or self.letters != null) return;
+            const at = std.mem.findScalar(u8, bytes, '>') orelse return;
+            return self.damaged(.{ .@"fasta.sequence_header_marker" = {} }, offset + at);
+        }
+
+        fn damaged(self: *const Self, details: diagnostics.Details, offset: u64) diagnostics.Error {
+            @branchHint(.cold);
+            var diag = self.recordDiagnostics();
+            diag.at.location.offset = offset;
+            return diag.fail(details, .scan, .fasta, null);
+        }
+
         fn countLetters(self: *const Self, bytes: []const u8, bases: u64, start: u64) !void {
             const letters = self.letters orelse return;
             letters.add(bytes, bases, start) catch return self.recordDiagnostics().oom(.n_runs, null);
         }
 
-        fn denseLines(self: *Self, data: []const u8, line_bases: u32, line_bytes: u32) !usize {
+        fn denseLines(self: *Self, data: []const u8, line_bases: u32, line_bytes: u32, offset: u64) !usize {
             const run = if (self.letters) |letters|
                 letters.addDenseLines(data, line_bases, line_bytes, self.dense_block_lines, self.line_builder.metrics.seq_len) catch return self.recordDiagnostics().oom(.n_runs, null)
             else
                 countDenseLines(Bases, data, 0, line_bases, line_bytes, self.dense_block_lines);
             self.dense_block_lines = run.block_lines;
+            if (self.line_builder.metrics.seq_len < WHOLE_RECORD_BYTES) try self.checkHeaderMark(data[0 .. run.lines * line_bytes], offset);
             return run.lines;
         }
 
@@ -1048,7 +1084,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
         fn extendLastRun(self: *Self, data: []const u8, offset: u64) !usize {
             const run = self.side_table.getLastOrNull() orelse return 0;
             if (offset != self.side_table_end or self.side_table_bases - run.base_start < 2 * @as(u64, run.line_bases)) return 0;
-            const lines = try self.denseLines(data, run.line_bases, run.line_bytes);
+            const lines = try self.denseLines(data, run.line_bases, run.line_bytes, offset);
             if (lines == 0) return 0;
             try self.appendLines(.{ .bases = run.line_bases, .bytes = run.line_bytes, .offset = offset }, lines);
             self.line_builder.metrics.seq_len += lines * @as(u64, run.line_bases);
@@ -1073,6 +1109,12 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             const actual_bytes: u32 = @intCast((if (has_lf) line_end + 1 else line_end) - line_start);
             const content_len: u32 = @intCast(content_end - line_start);
             const bases = countBasesInLineSlice(data, line_start, content_end);
+            if (bases != content_len) {
+                var end = content_end;
+                while (end > line_start and (data[end - 1] == ' ' or data[end - 1] == '\t')) end -= 1;
+                if (bases != end - line_start) try self.checkZeroBytes(.@"fasta.sequence_control_byte", data[line_start..end], line_file_offset);
+            }
+            try self.checkHeaderMark(data[line_start..content_end], line_file_offset);
             try self.countLetters(data[line_start..content_end], bases, self.line_builder.metrics.seq_len);
             if (bases > 0) self.noteSeqOffset(line_file_offset);
 
@@ -1101,6 +1143,8 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             else
                 false;
             const fragment_bases: u32 = if (only_bases) @intCast(fragment.len) else countBasesInLineSlice(fragment, 0, fragment.len);
+            if (fragment_bases != fragment.len) try self.checkZeroBytes(.@"fasta.sequence_control_byte", fragment, fragment_file_offset);
+            try self.checkHeaderMark(fragment, fragment_file_offset);
             if (!only_bases) try self.countLetters(fragment, fragment_bases, start);
             var diag = self.recordDiagnostics();
             diag.at.location.offset = self.pending_line_file_offset;
@@ -1206,7 +1250,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                 const dense = if (self.letters) |letters|
                     letters.addIfDense(record.sequence, record.bases, 0) catch return self.recordDiagnostics().oom(.n_runs, null)
                 else
-                    countBases(record.sequence) == record.bases;
+                    holdsOnlySequence(record.sequence, record.sequence.len - record.bases);
                 if (!dense) {
                     limit = crossedHeader(window[0..record.next_header], header) orelse return null;
                     continue;
@@ -1283,6 +1327,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                         const name_end = findNameDelimiter(data, i);
 
                         const fragment = data[i..name_end];
+                        try state.checkZeroBytes(.@"fasta.header_control_byte", fragment, byte_offset);
                         if (max_name_len) |limit| {
                             if (state.name_too_long or state.name.items.len > limit or fragment.len > limit - state.name.items.len) {
                                 if (!state.skip_long_names) return identifierTooLong(state.recordDiagnostics(), @as(u128, state.name.items.len) + fragment.len, limit);
@@ -1301,6 +1346,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                     }
 
                     const header_end = findLineFeed(data, i, data.len);
+                    try state.checkZeroBytes(.@"fasta.header_control_byte", data[i..header_end], file_offset + i);
                     if (header_end >= data.len) return;
                     state.finalizeHeader();
                     i = header_end + 1;
@@ -1316,7 +1362,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                 if (state.at_line_start and state.strideEligible()) {
                     const line_bases = state.line_builder.metrics.line_bases;
                     const line_bytes = state.line_builder.metrics.line_bytes;
-                    const run_lines = try state.denseLines(data[i..], line_bases, line_bytes);
+                    const run_lines = try state.denseLines(data[i..], line_bases, line_bytes, byte_offset);
                     if (run_lines > 0) {
                         state.ingestStrideRun(run_lines);
                         i += run_lines * @as(usize, line_bytes);
@@ -1366,13 +1412,14 @@ pub fn RecordScannerWith(comptime Diag: type) type {
 }
 
 const WHOLE_RECORD_BYTES = 16 * 1024;
+const WHOLE_RECORD_HEADER_BYTES = 512;
 
 const WholeRecord = struct { name_end: usize, sequence_start: usize, sequence: []const u8, next_header: usize, bases: u64, line_bases: u32 };
 
 fn wholeRecord(window: []const u8, header: usize, limit: usize) error{ Uneven, CutOff }!WholeRecord {
     const name_end = findNameDelimiter(window, header + 1);
     const sequence_start = findLineFeed(window, name_end, window.len) + 1;
-    if (sequence_start >= window.len or !isBase(window[sequence_start]) or window[sequence_start] == '>') return error.Uneven;
+    if (sequence_start - header > WHOLE_RECORD_HEADER_BYTES or sequence_start >= window.len or !isBase(window[sequence_start]) or window[sequence_start] == '>') return error.Uneven;
     const first_line_end = findLineFeed(window, sequence_start, window.len);
     if (!isBase(window[first_line_end - 1])) return error.Uneven;
     const line_bases = first_line_end - sequence_start;

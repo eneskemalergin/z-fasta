@@ -505,6 +505,67 @@ test "[cli] - [index]: rejects inputs without indexable records" {
     }
 }
 
+test "[cli] - [index]: refuses joined headers and zero bytes, and leaves the old index as it was" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const Case = struct { data: []const u8, code: diagnostics.Code, hint: []const u8 };
+    const cases = [_]Case{
+        .{ .data = ">a\nACGTACGTAC\nACGT>b two\nGGGGCCCCGG\nGG\n", .code = .@"fasta.sequence_header_marker", .hint = "A header may be joined to the line before it. See where with: z-fasta validate " },
+        .{ .data = ">a\nACGTACGTAC\nACGTAC>two\nGGGGCCCCGG\nGG\n", .code = .@"fasta.sequence_header_marker", .hint = "A header may be joined to the line before it. See where with: z-fasta validate " },
+        .{ .data = ">a\nACGTACGTAC>b\nGGCC\n", .code = .@"fasta.sequence_header_marker", .hint = "A header may be joined to the line before it. See where with: z-fasta validate " },
+        .{ .data = ">a\nACGTACGTAC\nACG\x00ACGTAC\nACG\n", .code = .@"fasta.sequence_control_byte", .hint = "Zero bytes are what an unfinished download or copy leaves behind. Get the file again." },
+        .{ .data = ">a one" ++ "\x00" ** 600 ++ "GT\nACGTACGTAC\n", .code = .@"fasta.header_control_byte", .hint = "Zero bytes are what an unfinished download or copy leaves behind. Get the file again." },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.data});
+        const path = try writeFastaArtifact(allocator, "index-damaged", case.data);
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        const zfi = try std.fmt.allocPrint(allocator, "{s}.zfi", .{path});
+        defer std.Io.Dir.cwd().deleteFile(io, zfi) catch {};
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = zfi, .data = "the old index" });
+        const text = try std.process.run(allocator, io, .{ .argv = &.{ ZFASTA_BIN, "index", path } });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, text.term);
+        try std.testing.expect(std.mem.find(u8, text.stderr, case.hint) != null);
+        try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "index", path }, case.code);
+        try std.testing.expectEqualStrings("the old index", try readTestFile(allocator, zfi));
+        try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "index", "--emit-fai", path }, case.code);
+    }
+}
+
+test "[property] - [fasta scanner]: a run of zero bytes is refused where it starts, wherever that is" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const clean = ">a first record\nACGTACGT\nACGTACGT\nACG\n>b\nGG GG\r\nTT\n>c third\n" ++ "ACGTTGCA\n" ** 8 ++ "AC\n";
+    var data: [clean.len + 700]u8 = undefined;
+    var read_buf: [1024]u8 = undefined;
+    for ([_]usize{ 1, 600 }) |zeros| {
+        for (1..clean.len) |at| {
+            @memcpy(data[0..at], clean[0..at]);
+            @memset(data[at..][0..zeros], 0);
+            @memcpy(data[at + zeros ..][0 .. clean.len - at], clean[at..]);
+            const header = std.mem.findScalarLast(u8, clean[0..at], '>').?;
+            const in_header = std.mem.findScalar(u8, clean[header..at], '\n') == null;
+            if (in_header and zeros == 1) continue;
+            for ([_]usize{ read_buf.len, 1, 7 }) |split| {
+                errdefer std.debug.print("{d} zero bytes at {d}, read by {d}\n", .{ zeros, at, split });
+                defer _ = arena.reset(.retain_capacity);
+                const Sink = struct {
+                    fn emit(_: *@This(), _: ScannedRecord) !void {}
+                };
+                var sink = Sink{};
+                var reader = std.Io.Reader.fixed(data[0 .. clean.len + zeros]);
+                var failure: diagnostics.Failure = undefined;
+                failure.reset(.index);
+                try std.testing.expectError(error.InvalidFasta, main.indexer.scanFastaReader(arena.allocator(), &reader, read_buf[0..split], .{ .refuse_damage = true, .failure = &failure }, &sink, Sink.emit));
+                const primary = failure.primary().?;
+                try std.testing.expectEqual(if (in_header) diagnostics.Code.@"fasta.header_control_byte" else .@"fasta.sequence_control_byte", primary.code());
+                try std.testing.expectEqual(@as(?u64, at), primary.at.location.offset);
+            }
+        }
+    }
+}
+
 test "[cli] - [index]: atomically replaces ZFI and keeps duplicate names" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

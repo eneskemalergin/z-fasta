@@ -92,6 +92,11 @@ The message gives the row and the column.
 
 `index.initial_header_required` prints the first byte that is not blank. `0xef` is the start of a byte-order mark, which some editors add. `z-fasta validate --fix -o clean.fa input.fa` writes a copy without it.
 
+### The file is damaged
+
+- `fasta.sequence_header_marker` from `index`: a `>` inside a sequence line, usually because two files were joined without a line break between them. [Damaged files](Indexing#damaged-files) shows the way out.
+- `fasta.sequence_control_byte` or `fasta.header_control_byte` from `index`: the file has zero bytes in it, which an interrupted download or copy leaves behind. Get the file again.
+
 ### The file has nothing to index
 
 `fasta.no_records`: the file is empty or blank. `index.no_indexable_records`: it has headers and no sequence.

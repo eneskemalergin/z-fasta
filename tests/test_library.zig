@@ -378,11 +378,19 @@ test "[integration] - [record reader]: agrees with index on records, IDs, and se
         .{ .name = "crlf.fa", .bytes = ">a x\r\nACGT\r\nAC\r\n>b\r\nGG\r\n" },
         .{ .name = "empty.fa", .bytes = ">e1\n>a\nACGT\n>e2\n\n>b\nA\n>e3\n" },
         .{ .name = "dup.fa", .bytes = ">x\nAAAA\n>x\nCCCC\n" },
-        .{ .name = "inner.fa", .bytes = ">a\nAC>GT\nA>\n>b\nG\n" },
         .{ .name = "noid.fa", .bytes = ">\nACGT\n> sp\nGG\n" },
         .{ .name = "spaces.fa", .bytes = ">a\nAC GT\nA\tC \n>b\nG" },
     };
     for (cases) |case| try expectRecordsMatchIndex(allocator, &fixture, case.name, case.bytes);
+}
+
+test "[unit] - [record reader]: a '>' inside a line is part of the sequence" {
+    var source: std.Io.Reader = .fixed(">a\nAC>GT\nA>\n>b\nG\n");
+    var storage: [32]u8 = undefined;
+    var failure: diagnostics.Failure = undefined;
+    var records = zfasta.RecordReader.init(&source, &storage, &failure);
+    try testing.expectEqualStrings("AC>GTA>", (try records.next()).?.sequence);
+    try testing.expectEqualStrings("G", (try records.next()).?.sequence);
 }
 
 test "[property] - [record reader]: unbuffered and one-byte reads give the same records" {
