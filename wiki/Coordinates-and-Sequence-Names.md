@@ -76,7 +76,7 @@ A start past the record is an error, not an empty answer:
 ```console
 $ z-fasta get example.fa chr1:30-40
 error [request.start_after_sequence] get: "positional requests" request=1: Request start exceeds the indexed sequence length. start=30 sequence_length=25
-hint: Correct the reported request or select the intended index.
+hint: Choose a start inside the record.
 $ echo $?
 1
 ```
@@ -104,7 +104,7 @@ ACGTACGTACGT
 
 ```console
 $ z-fasta index ensembl.fa
-wrote ensembl.fa.zfi (1 sequences)
+wrote ensembl.fa.zfi (1 sequence)
 $ z-fasta get ensembl.fa chromosome:GRCh38:1:1:12:1
 >chromosome:GRCh38:1:1:12:1
 ACGTACGTACGT
@@ -137,10 +137,10 @@ GTAC
 
 ```console
 $ z-fasta index pieces.fa
-wrote pieces.fa.zfi (1 sequences)
+wrote pieces.fa.zfi (1 sequence)
 $ z-fasta get pieces.fa chr1:3-6
 error [request.sequence_not_found] get: "positional requests" request=1: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier="chr1"
-hint: Correct the reported request or select the intended index.
+hint: Names are compared exactly, up to the first space. See some with: grep -m 3 '^>' pieces.fa
 $ echo chr1:3-6 | z-fasta get pieces.fa --names -
 >chr1:3-6
 GTAC

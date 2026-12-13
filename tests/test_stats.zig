@@ -192,13 +192,13 @@ test "[cli] - [stats]: rejects invalid FASTA path counts" {
         allocator,
         &.{ ZFASTA_BIN, "stats", "tests/data/definitely-missing-cli-failure.fasta" },
         1,
-        "error [io.file_not_found] stats: \"tests/data/definitely-missing-cli-failure.fasta\": Required file was not found.; cause=\"FileNotFound\"\nhint: Check the named input/output and retained I/O cause.\n",
+        "error [io.file_not_found] stats: \"tests/data/definitely-missing-cli-failure.fasta\": Required file was not found. cause=\"FileNotFound\"\nhint: Check the name and the folder.\n",
     );
     try expectCliFailure(
         allocator,
         &.{ ZFASTA_BIN, "stats", "tests/data/simple.fasta/child" },
         1,
-        "error [io.open_failed] stats: \"tests/data/simple.fasta/child\": Could not open the required input.; cause=\"NotDir\"\nhint: Check the named input/output and retained I/O cause.\n",
+        "error [io.open_failed] stats: \"tests/data/simple.fasta/child\": Could not open the required input. cause=\"NotDir\"\nhint: Look at the file and the cause named above.\n",
     );
 }
 
@@ -207,7 +207,7 @@ test "[cli] - [stats]: rejects a FASTA without records" {
         std.testing.allocator,
         &.{ ZFASTA_BIN, "stats", "tests/data/empty.fasta" },
         1,
-        "error [fasta.no_records] stats: \"tests/data/empty.fasta\": No FASTA records were found.\nhint: Inspect the reported data and the selected rule.\n",
+        "error [fasta.no_records] stats: \"tests/data/empty.fasta\": No FASTA records were found.\nhint: The file has no line that starts with '>'.\n",
     );
 }
 
@@ -627,7 +627,7 @@ test "[cli] - [stats]: a gapped nucleotide alignment classifies as nucleotide" {
     defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
     const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{path});
     defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
-    try support.expectCliResult(allocator, &.{ ZFASTA_BIN, "index", path }, 0, "", try std.fmt.allocPrint(allocator, "wrote {s} (1 sequences)\n", .{zfi_path}));
+    try support.expectCliResult(allocator, &.{ ZFASTA_BIN, "index", path }, 0, "", try std.fmt.allocPrint(allocator, "wrote {s} (1 sequence)\n", .{zfi_path}));
     const report = try runStatsAndCapture(allocator, path);
     try std.testing.expect(std.mem.find(u8, report, "  type: nucleotide") != null);
 }

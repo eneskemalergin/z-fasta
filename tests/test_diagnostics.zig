@@ -535,9 +535,9 @@ test "[cli] - [dispatch]: writes help and rejects missing or unknown commands" {
         &.{ zfasta_bin, "not-a-command" },
     };
     const errors = [_][]const u8{
-        "error [usage.command_required] cli: A command is required.\nhint: Correct the command arguments; use --help for accepted options.\n",
+        "error [usage.command_required] cli: A command is required.\nhint: The commands are index, get, stats, and validate.\n",
         "error [usage.missing_argument] index: A required argument is missing. argument=fasta_path\nhint: Correct the command arguments; use --help for accepted options.\n",
-        "error [usage.unknown_command] cli: Unknown command. command=\"not-a-command\"\nhint: Correct the command arguments; use --help for accepted options.\n",
+        "error [usage.unknown_command] cli: Unknown command. command=\"not-a-command\"\nhint: The commands are index, get, stats, and validate.\n",
     };
     for (cases, errors) |argv, expected| {
         const result = try std.process.run(allocator, io, .{

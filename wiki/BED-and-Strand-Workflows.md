@@ -128,7 +128,7 @@ chr9	0	4
 ```console
 $ z-fasta get example.fa --bed late.bed > out.fa
 error [request.sequence_not_found] get: "late.bed":2 request=2: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier="chr9"
-hint: Correct the reported request or select the intended index.
+hint: Names are compared exactly, up to the first space. See some with: grep -m 3 '^>' example.fa
 $ echo $?
 1
 ```

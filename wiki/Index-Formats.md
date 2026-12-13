@@ -88,7 +88,7 @@ z-fasta's own format, `.zfi`, keeps a side table for such a record, with one row
 
 ```console
 $ z-fasta index uneven.fa
-wrote uneven.fa.zfi (1 sequences)
+wrote uneven.fa.zfi (1 sequence)
 $ z-fasta get uneven.fa chr1:9-12
 >chr1:9-12
 ACGT

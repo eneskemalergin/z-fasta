@@ -112,7 +112,7 @@ MALWMRLLPLLALLALWGPDPAAAFVNQHL
 
 ```console
 $ z-fasta index protein.fa
-wrote protein.fa.zfi (1 sequences)
+wrote protein.fa.zfi (1 sequence)
 $ z-fasta stats protein.fa | sed -n '/^Composition/,$p'
 Composition:
   type: protein

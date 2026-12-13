@@ -24,7 +24,7 @@ $ z-fasta index example.fa
 wrote example.fa.zfi (2 sequences)
 $ z-fasta get example.fa --bed rows.bed
 error [request.bed.invalid_interval] get: "rows.bed":2 column=6 offset=14 request=2: BED end must be greater than start. start=9 end=5 coordinate_system=zero_based_half_open
-hint: Correct the reported request or select the intended index.
+hint: A BED interval stops before its end, so the end has to be the larger number.
 $ echo $?
 1
 ```

@@ -199,7 +199,7 @@ INVALID stray.fa: 1 error in 1 code, 0 warnings in 0 codes; 0 of 1 record with e
 error [fasta.content_before_header] 1 line; first at line 1 column 1: Content appears before the first FASTA header. content_bytes=10
 complete: examined 19 bytes, 3 lines, 1 record, 4 symbols; nucleotide alphabet chosen from 4 symbols
 error [repair.blocked] validate: "stray.fa":1 column=1 offset=0: Rewrite is blocked by the reported data condition. reason_code=fasta.content_before_header content_bytes=10 repair_policy=preserve_symbols
-hint: Resolve the reported rewrite blocker before publishing output.
+hint: Correct the file at the place named above first.
 $ ls copy.fa
 ls: cannot access 'copy.fa': No such file or directory
 ```

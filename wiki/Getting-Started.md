@@ -125,7 +125,7 @@ Ask for a record that does not exist:
 ```console
 $ z-fasta get example.fa chr3
 error [request.sequence_not_found] get: "positional requests" request=1: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier="chr3"
-hint: Correct the reported request or select the intended index.
+hint: Names are compared exactly, up to the first space. See some with: grep -m 3 '^>' example.fa
 $ echo $?
 1
 ```

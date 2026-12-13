@@ -58,7 +58,7 @@ A?-N
 
 ```console
 $ z-fasta index odd.fa
-wrote odd.fa.zfi (1 sequences)
+wrote odd.fa.zfi (1 sequence)
 $ z-fasta get odd.fa s1
 >s1
 ACgtA?-N
@@ -103,7 +103,7 @@ $ z-fasta get repeats.fa a
 ACGT
 $ z-fasta get repeats.fa nothing
 error [request.sequence_not_found] get: "positional requests" request=1: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier="nothing"
-hint: Correct the reported request or select the intended index.
+hint: Names are compared exactly, up to the first space. See some with: grep -m 3 '^>' repeats.fa
 ```
 
 - **A record without symbols** is left out of the index, so `get` cannot find it and `stats` does not count it. `validate` warns about it.

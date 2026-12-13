@@ -475,13 +475,13 @@ test "[cli] - [index]: rejects multiple and nonexistent FASTA paths" {
         allocator,
         &.{ ZFASTA_BIN, "index", "tests/data/definitely-missing-cli-failure.fasta" },
         1,
-        "error [io.file_not_found] index: \"tests/data/definitely-missing-cli-failure.fasta\": Required file was not found.; cause=\"FileNotFound\"\nhint: Check the named input/output and retained I/O cause.\n",
+        "error [io.file_not_found] index: \"tests/data/definitely-missing-cli-failure.fasta\": Required file was not found. cause=\"FileNotFound\"\nhint: Check the name and the folder.\n",
     );
     try expectCliFailure(
         allocator,
         &.{ ZFASTA_BIN, "index", "tests/data/simple.fasta/child" },
         1,
-        "error [io.open_failed] index: \"tests/data/simple.fasta/child\": Could not open the required input.; cause=\"NotDir\"\nhint: Check the named input/output and retained I/O cause.\n",
+        "error [io.open_failed] index: \"tests/data/simple.fasta/child\": Could not open the required input. cause=\"NotDir\"\nhint: Look at the file and the cause named above.\n",
     );
 }
 
@@ -3789,7 +3789,7 @@ test "[failure] - [index]: every command refuses gzip input, with or without an 
         data,
         1,
         "INTERRUPTED stdin: no findings\ninterrupted: examined 0 bytes, 0 lines, 0 records, 0 symbols; nucleotide alphabet chosen from 0 symbols\n",
-        "error [input.unsupported_format] validate: \"stdin\" offset=0: Input uses a compressed format that is not accepted here. detected=gzip\nhint: Inspect the reported data and the selected rule.\n",
+        "error [input.unsupported_format] validate: \"stdin\" offset=0: Input uses a compressed format that is not accepted here. detected=gzip\nhint: Decompress it first, for example with gunzip.\n",
     );
 }
 
@@ -4164,7 +4164,7 @@ test "[edge] - [zfi name table]: names that share every bit the table keeps are 
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bed, .data = rows });
         try support.expectCliSuccess(allocator, &.{ ZFASTA_BIN, "get", file.fasta_path, "--bed", bed }, ">n143839:1-2\nCC\n" ** 20 ++ ">n27665:6-8\nAAA\n" ** 20 ++ ">n143839:3-4\nCC\n" ** 3);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bed, .data = "z\t0\t1\n" ** 2 ++ "n143839\t5\t7\n" ++ rows ++ "absent\t0\t1\n" });
-        try support.expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", file.fasta_path, "--bed", bed }, 1, try std.fmt.allocPrint(allocator, "error [request.start_after_sequence] get: {s}:3 request=3: Request start exceeds the indexed sequence length. start=6 sequence_length=4\nhint: Correct the reported request or select the intended index.\n", .{try support.textLabel(allocator, bed)}));
+        try support.expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", file.fasta_path, "--bed", bed }, 1, try std.fmt.allocPrint(allocator, "error [request.start_after_sequence] get: {s}:3 request=3: Request start exceeds the indexed sequence length. start=6 sequence_length=4\nhint: Choose a start inside the record.\n", .{try support.textLabel(allocator, bed)}));
     }
 }
 

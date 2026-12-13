@@ -1052,19 +1052,19 @@ test "[cli] - [validate]: rejects invalid arguments with exact diagnostics" {
         .{ .argv = &.{ ZFASTA_BIN, "validate", "--fix", "--width", "+4", "tests/data/simple.fasta" }, .stderr = "error [usage.invalid_option_value] validate: Invalid option value. option=width expected=positive_usize value=\"+4\"" ++ hint },
         .{ .argv = &.{ ZFASTA_BIN, "validate", "--width" }, .stderr = "error [usage.missing_option_value] validate: A required option value is missing. option=width expected=positive_usize" ++ hint },
         .{ .argv = &.{ ZFASTA_BIN, "validate" }, .stderr = "error [usage.missing_argument] validate: A required argument is missing. argument=fasta_path" ++ hint },
-        .{ .argv = &.{ ZFASTA_BIN, "validate", "tests/data/definitely-missing-cli-failure.fasta" }, .stderr = "error [io.file_not_found] validate: \"tests/data/definitely-missing-cli-failure.fasta\": Required file was not found.; cause=\"FileNotFound\"\nhint: Check the named input/output and retained I/O cause.\n" },
-        .{ .argv = &.{ ZFASTA_BIN, "validate", "tests/data/simple.fasta/child" }, .stderr = "error [io.open_failed] validate: \"tests/data/simple.fasta/child\": Could not open the required input.; cause=\"NotDir\"\nhint: Check the named input/output and retained I/O cause.\n" },
+        .{ .argv = &.{ ZFASTA_BIN, "validate", "tests/data/definitely-missing-cli-failure.fasta" }, .stderr = "error [io.file_not_found] validate: \"tests/data/definitely-missing-cli-failure.fasta\": Required file was not found. cause=\"FileNotFound\"\nhint: Check the name and the folder.\n" },
+        .{ .argv = &.{ ZFASTA_BIN, "validate", "tests/data/simple.fasta/child" }, .stderr = "error [io.open_failed] validate: \"tests/data/simple.fasta/child\": Could not open the required input. cause=\"NotDir\"\nhint: Look at the file and the cause named above.\n" },
         .{ .argv = &.{ ZFASTA_BIN, "validate", "tests/data/simple.fasta", "tests/data/single.fasta" }, .stderr = "error [usage.extra_argument] validate: Too many arguments. argument=fasta_path allowed_count=1" ++ hint },
         .{ .argv = &.{ ZFASTA_BIN, "validate", "-o" }, .stderr = "error [usage.missing_option_value] validate: A required option value is missing. option=output expected=path" ++ hint },
         .{ .argv = &.{ ZFASTA_BIN, "validate", "--fix", "-o", "-", "tests/data/simple.fasta" }, .stderr = "error [usage.invalid_option_value] validate: Invalid option value. option=output expected=path value=\"-\"" ++ hint },
         .{ .argv = &.{ ZFASTA_BIN, "validate", "--schema" }, .stderr = "error [usage.missing_option_value] validate: A required option value is missing. option=schema expected=schema" ++ hint },
-        .{ .argv = &.{ ZFASTA_BIN, "validate", "--schema", "ena", "tests/data/simple.fasta" }, .stderr = "error [usage.invalid_option_value] validate: Invalid option value. option=schema expected=schema value=\"ena\"" ++ hint },
+        .{ .argv = &.{ ZFASTA_BIN, "validate", "--schema", "ena", "tests/data/simple.fasta" }, .stderr = "error [usage.invalid_option_value] validate: Invalid option value. option=schema expected=schema value=\"ena\"\nhint: Use uniprot or refseq.\n" },
         .{ .argv = &.{ ZFASTA_BIN, "validate", "--custom-alphabet" }, .stderr = "error [usage.missing_option_value] validate: A required option value is missing. option=custom_alphabet expected=alphabet" ++ hint },
         .{ .argv = &.{ ZFASTA_BIN, "validate", "--max-header-len" }, .stderr = "error [usage.missing_option_value] validate: A required option value is missing. option=max_header_len expected=positive_usize" ++ hint },
         .{ .argv = &.{ ZFASTA_BIN, "validate", "--max-header-len", "0", "tests/data/simple.fasta" }, .stderr = "error [usage.invalid_option_value] validate: Invalid option value. option=max_header_len expected=positive_usize value=\"0\"" ++ hint },
-        .{ .argv = &.{ ZFASTA_BIN, "validate", "--fix", "tests/data/simple.fasta" }, .stderr = "error [usage.option_requires] validate: \"tests/data/simple.fasta\": An option prerequisite is missing. option=fix required=output" ++ hint },
+        .{ .argv = &.{ ZFASTA_BIN, "validate", "--fix", "tests/data/simple.fasta" }, .stderr = "error [usage.option_requires] validate: \"tests/data/simple.fasta\": An option prerequisite is missing. option=fix required=output\nhint: Name the copy, as in --fix -o clean.fa.\n" },
         .{ .argv = &.{ ZFASTA_BIN, "validate", "--max-name-memory", "0", "tests/data/simple.fasta" }, .stderr = "error [usage.invalid_option_value] validate: Invalid option value. option=max_name_memory expected=positive_usize value=\"0\"" ++ hint },
-        .{ .argv = &.{ ZFASTA_BIN, "validate", "--type", "dnaa", "tests/data/simple.fasta" }, .stderr = "error [usage.invalid_option_value] validate: Invalid option value. option=sequence_type expected=sequence_type value=\"dnaa\"" ++ hint },
+        .{ .argv = &.{ ZFASTA_BIN, "validate", "--type", "dnaa", "tests/data/simple.fasta" }, .stderr = "error [usage.invalid_option_value] validate: Invalid option value. option=sequence_type expected=sequence_type value=\"dnaa\"\nhint: Use auto, dna, rna, protein, or any.\n" },
         .{ .argv = &.{ ZFASTA_BIN, "validate", "--type", "dna", "--custom-alphabet", "ACGT", "tests/data/simple.fasta" }, .stderr = "error [usage.conflicting_options] validate: Selected options conflict. arguments=custom_alphabet,sequence_type" ++ hint },
     };
     for (cases) |case| try expectCliResult(allocator, case.argv, 1, "", case.stderr);
@@ -1319,7 +1319,7 @@ test "[cli] - [validate fix]: refuses blocked rewrites and keeps the destination
         try support.expectDiagnostic(allocator, result.stderr, .@"repair.blocked");
         try std.testing.expectEqualStrings("previous destination\n", try readTestFile(allocator, output));
         try std.testing.expectEqualStrings(data, try readTestFile(allocator, input));
-        const hint = if (std.mem.find(u8, data, "\n;") == null) "Resolve the reported rewrite blocker before publishing output." else try std.fmt.allocPrint(allocator, "Take the comment lines out first: grep -v '^;' {s}", .{input});
+        const hint = if (std.mem.find(u8, data, "\n;") == null) "Correct the file at the place named above first." else try std.fmt.allocPrint(allocator, "Take the comment lines out first: grep -v '^;' {s}", .{input});
         const text = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ ZFASTA_BIN, "validate", "--fix", "-o", output, input } });
         try std.testing.expect(std.mem.endsWith(u8, text.stderr, try std.fmt.allocPrint(allocator, "\nhint: {s}\n", .{hint})));
     }

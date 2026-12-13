@@ -20,7 +20,7 @@ const writeFastaArtifact = support.writeFastaArtifact;
 const writeZfi = support.writeZfi;
 const captureExtractRegion = support.captureExtractRegion;
 
-const GET_USAGE_STDERR = "error [usage.missing_argument] get: A required argument is missing. argument=request_source\nhint: Correct the command arguments; use --help for accepted options.\n";
+const GET_USAGE_STDERR = "error [usage.missing_argument] get: A required argument is missing. argument=request_source\nhint: Say what to get: names or regions, --names FILE, or --bed FILE.\n";
 
 fn checkGetOperationAllocations(allocator: std.mem.Allocator, fasta_path: []const u8, source: main.getter.RequestSource) !void {
     const diagnostics = main.index_format.diagnostics;
@@ -183,7 +183,7 @@ test "[cli] - [get]: NAME:START and NAME:-END are regions unless a record has th
         }
         try expectCliSuccess(allocator, asked.items, printed.items);
         for (refusals) |refusal| try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", path, refusal[0] }, refusal[1]);
-        const missing = try std.fmt.allocPrint(allocator, "error [request.sequence_not_found] get: \"positional requests\" request=1: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source={s} identifier=\"chr9:5\"\nhint: Correct the reported request or select the intended index.\n", .{source});
+        const missing = try std.fmt.allocPrint(allocator, "error [request.sequence_not_found] get: \"positional requests\" request=1: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source={s} identifier=\"chr9:5\"\nhint: Names are compared exactly, up to the first space. See some with: grep -m 3 '^>' {s}\n", .{ source, path });
         try expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", path, "chr9:5" }, 1, missing);
         std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
     }
@@ -473,7 +473,7 @@ test "[cli] - [get names]: rejects a request name above the index limit" {
         try std.Io.File.writeStreamingAll(names_file, io, name);
     }
 
-    const expected_delivery = try std.fmt.allocPrint(allocator, "error [request.identifier_too_long] get: {s}:1 column=1 offset=0 request=1: Request identifier exceeds its byte limit. identifier_bytes=65536 limit_bytes=65535\nhint: Correct the reported request or select the intended index.\n", .{try support.textLabel(allocator, names_path)});
+    const expected_delivery = try std.fmt.allocPrint(allocator, "error [request.identifier_too_long] get: {s}:1 column=1 offset=0 request=1: Request identifier exceeds its byte limit. identifier_bytes=65536 limit_bytes=65535\nhint: Correct the request named above.\n", .{try support.textLabel(allocator, names_path)});
     defer allocator.free(expected_delivery);
     try expectCliFailure(
         allocator,
@@ -488,10 +488,10 @@ test "[cli] - [get]: missing FASTA path returns an exact error" {
     defer arena.deinit();
     const allocator = arena.allocator();
     const missing = "tests/data/definitely-missing-cli-failure.fasta";
-    const expected = "error [io.file_not_found] get: \"tests/data/definitely-missing-cli-failure.fasta\": Required file was not found.; cause=\"FileNotFound\"\nhint: Check the named input/output and retained I/O cause.\n";
+    const expected = "error [io.file_not_found] get: \"tests/data/definitely-missing-cli-failure.fasta\": Required file was not found. cause=\"FileNotFound\"\nhint: Check the name and the folder.\n";
 
     try expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", missing, "seq1" }, 1, expected);
-    try expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", "tests/data/simple.fasta/child", "seq1" }, 1, "error [io.open_failed] get: \"tests/data/simple.fasta/child\": Could not open the required input.; cause=\"NotDir\"\nhint: Check the named input/output and retained I/O cause.\n");
+    try expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", "tests/data/simple.fasta/child", "seq1" }, 1, "error [io.open_failed] get: \"tests/data/simple.fasta/child\": Could not open the required input. cause=\"NotDir\"\nhint: Look at the file and the cause named above.\n");
 }
 
 test "[cli] - [get]: validates FASTA and sidecar before request input" {
@@ -503,19 +503,19 @@ test "[cli] - [get]: validates FASTA and sidecar before request input" {
         allocator,
         &.{ ZFASTA_BIN, "get", "tests/data/definitely-missing-source-order.fasta", "--names", "also-missing.txt" },
         1,
-        "error [io.file_not_found] get: \"tests/data/definitely-missing-source-order.fasta\": Required file was not found.; cause=\"FileNotFound\"\nhint: Check the named input/output and retained I/O cause.\n",
+        "error [io.file_not_found] get: \"tests/data/definitely-missing-source-order.fasta\": Required file was not found. cause=\"FileNotFound\"\nhint: Check the name and the folder.\n",
     );
     try expectCliFailure(
         allocator,
         &.{ ZFASTA_BIN, "get", "tests/data/simple.fasta", "--names", "tests/data/also-missing.txt" },
         1,
-        "error [io.file_not_found] get: \"tests/data/also-missing.txt\": Required file was not found.; cause=\"FileNotFound\"\nhint: Check the named input/output and retained I/O cause.\n",
+        "error [io.file_not_found] get: \"tests/data/also-missing.txt\": Required file was not found. cause=\"FileNotFound\"\nhint: Check the name and the folder.\n",
     );
     try expectCliFailure(
         allocator,
         &.{ ZFASTA_BIN, "get", "tests/data/simple.fasta", "--names", "tests/data/simple.fasta/child" },
         1,
-        "error [io.open_failed] get: \"tests/data/simple.fasta/child\": Could not open the required input.; cause=\"NotDir\"\nhint: Check the named input/output and retained I/O cause.\n",
+        "error [io.open_failed] get: \"tests/data/simple.fasta/child\": Could not open the required input. cause=\"NotDir\"\nhint: Look at the file and the cause named above.\n",
     );
 }
 
@@ -659,25 +659,25 @@ test "[cli] - [get]: rejects invalid requests, missing names, and transform conf
         allocator,
         &.{ ZFASTA_BIN, "get", fasta, "missing" },
         1,
-        "error [request.sequence_not_found] get: \"positional requests\" request=1: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier=\"missing\"\nhint: Correct the reported request or select the intended index.\n",
+        try std.fmt.allocPrint(allocator, "error [request.sequence_not_found] get: \"positional requests\" request=1: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier=\"missing\"\nhint: Names are compared exactly, up to the first space. See some with: grep -m 3 '^>' {s}\n", .{fasta}),
     );
     try expectCliFailure(
         allocator,
         &.{ ZFASTA_BIN, "get", fasta, "seq1:0-1" },
         1,
-        "error [request.start_before_one] get: \"positional requests\" request=1: Inclusive request start must be at least one. start=0 coordinate_system=one_based_inclusive\nhint: Correct the reported request or select the intended index.\n",
+        "error [request.start_before_one] get: \"positional requests\" request=1: Inclusive request start must be at least one. start=0 coordinate_system=one_based_inclusive\nhint: Positions count from 1. Only a BED file counts from 0.\n",
     );
     try expectCliFailure(
         allocator,
         &.{ ZFASTA_BIN, "get", fasta, "seq1:25-25" },
         1,
-        "error [request.start_after_sequence] get: \"positional requests\" request=1: Request start exceeds the indexed sequence length. start=25 sequence_length=24\nhint: Correct the reported request or select the intended index.\n",
+        "error [request.start_after_sequence] get: \"positional requests\" request=1: Request start exceeds the indexed sequence length. start=25 sequence_length=24\nhint: Choose a start inside the record.\n",
     );
     try expectCliFailure(
         allocator,
         &.{ ZFASTA_BIN, "get", fasta, "seq1:10-9" },
         1,
-        "error [request.end_before_start] get: \"positional requests\" request=1: Request end is before its start. start=10 end=9\nhint: Correct the reported request or select the intended index.\n",
+        "error [request.end_before_start] get: \"positional requests\" request=1: Request end is before its start. start=10 end=9\nhint: Give the smaller number first.\n",
     );
     try expectCliFailure(
         allocator,
@@ -701,12 +701,10 @@ test "[cli] - [get]: reads names and BED requests from standard input" {
     defer arena.deinit();
     const allocator = arena.allocator();
     const fasta = "tests/data/simple.fasta";
-    const hint = "\nhint: Correct the reported request or select the intended index.\n";
-
     try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "get", fasta, "--names", "-" }, "seq2\nseq1\n", 0, ">seq2\nGGGGCCCCAAAA\n>seq1\nACGTACGTACGTACGTACGTACGT\n", "");
     try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "get", fasta, "--bed", "-", "--strand-aware" }, "seq1\t0\t4\nseq2\t8\t12\tr\t0\t-\n", 0, ">seq1:1-4\nACGT\n>seq2:9-12\nTTTT\n", "");
-    try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "get", fasta, "--names", "-" }, "seq2\nmissing\n", 1, "", "error [request.sequence_not_found] get: \"stdin\":2 request=2: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier=\"missing\"" ++ hint);
-    try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "get", fasta, "--bed", "-" }, "seq1\t4\t2\n", 1, "", "error [request.bed.invalid_interval] get: \"stdin\":1 column=6 offset=5 request=1: BED end must be greater than start. start=4 end=2 coordinate_system=zero_based_half_open" ++ hint);
+    try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "get", fasta, "--names", "-" }, "seq2\nmissing\n", 1, "", "error [request.sequence_not_found] get: \"stdin\":2 request=2: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier=\"missing\"\nhint: Names are compared exactly, up to the first space. See some with: grep -m 3 '^>' tests/data/simple.fasta\n");
+    try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "get", fasta, "--bed", "-" }, "seq1\t4\t2\n", 1, "", "error [request.bed.invalid_interval] get: \"stdin\":1 column=6 offset=5 request=1: BED end must be greater than start. start=4 end=2 coordinate_system=zero_based_half_open\nhint: A BED interval stops before its end, so the end has to be the larger number.\n");
 }
 
 test "[cli] - [get bed]: converts coordinates and skips metadata lines" {
@@ -786,7 +784,7 @@ test "[cli] - [get bed]: reports parser boundary errors" {
         &.{ ZFASTA_BIN, "get", "tests/data/simple.fasta", "--bed", bed_path },
         ">seq1:1-1\nA\n",
     );
-    const expected_delivery = try std.fmt.allocPrint(allocator, "error [request.bed.invalid_strand] get: {s}:1 column=17 offset=16 request=1: Selected BED strand is invalid. strand=\"?\" accepted=plus_minus_dot_or_absent\nhint: Correct the reported request or select the intended index.\n", .{try support.textLabel(allocator, bed_path)});
+    const expected_delivery = try std.fmt.allocPrint(allocator, "error [request.bed.invalid_strand] get: {s}:1 column=17 offset=16 request=1: Selected BED strand is invalid. strand=\"?\" accepted=plus_minus_dot_or_absent\nhint: Correct the request named above.\n", .{try support.textLabel(allocator, bed_path)});
     defer allocator.free(expected_delivery);
     try expectCliFailure(
         allocator,
@@ -821,7 +819,7 @@ test "[cli] - [get]: each orientation is exact across the lines of a non-uniform
     defer std.Io.Dir.cwd().deleteFile(io, fasta_path) catch {};
     const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{fasta_path});
     defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
-    try support.expectCliResult(allocator, &.{ ZFASTA_BIN, "index", fasta_path }, 0, "", try std.fmt.allocPrint(allocator, "wrote {s} (1 sequences)\n", .{zfi_path}));
+    try support.expectCliResult(allocator, &.{ ZFASTA_BIN, "index", fasta_path }, 0, "", try std.fmt.allocPrint(allocator, "wrote {s} (1 sequence)\n", .{zfi_path}));
 
     const Span = struct { start: usize, end: usize };
     for ([_]Span{ .{ .start = 1, .end = 29 }, .{ .start = 6, .end = 12 }, .{ .start = 7, .end = 8 }, .{ .start = 18, .end = 25 }, .{ .start = 29, .end = 29 } }) |span| {
@@ -1175,7 +1173,7 @@ test "[cli] - [get diagnostics]: discards pending stdout after a later malformed
     for (0..8192) |_| try expected.writer.writeAll(">seq1:1-1\nA\n");
     const label = try support.textLabel(allocator, path);
     defer allocator.free(label);
-    const expected_delivery = try std.fmt.allocPrint(allocator, "error [request.bed.field_missing] get: {s}:8193 column=5 offset=73732 request=8193: A required BED field is missing or empty. field=start column_number=2\nhint: Correct the reported request or select the intended index.\n", .{label});
+    const expected_delivery = try std.fmt.allocPrint(allocator, "error [request.bed.field_missing] get: {s}:8193 column=5 offset=73732 request=8193: A required BED field is missing or empty. field=start column_number=2\nhint: Correct the request named above.\n", .{label});
     defer allocator.free(expected_delivery);
     try support.expectCliResult(allocator, &.{ ZFASTA_BIN, "get", "tests/data/simple.fasta", "--bed", path, "--summary" }, 1, expected.written()[0..65537], expected_delivery);
 }

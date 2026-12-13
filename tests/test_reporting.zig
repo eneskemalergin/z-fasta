@@ -219,6 +219,41 @@ test "[unit] - [reporting]: a hint shows the command with the path as the shell 
     }
 }
 
+test "[unit] - [reporting]: a common mistake has a hint of its own" {
+    const Case = struct { details: diagnostics.Details, hint: []const u8, path: []const u8 = "a.fa" };
+    const cases = [_]Case{
+        .{ .details = .{ .@"io.file_not_found" = {} }, .hint = "Check the name and the folder." },
+        .{ .details = .{ .@"io.invalid_path" = .{ .reason = .directory } }, .hint = "Name a file, not a folder." },
+        .{ .details = .{ .@"io.invalid_path" = .{ .reason = .not_regular_file } }, .hint = "Name a file on disk. Only validate reads a pipe." },
+        .{ .details = .{ .@"io.invalid_path" = .{ .reason = .too_long } }, .hint = "Look at the file and the cause named above." },
+        .{ .details = .{ .@"input.unsupported_format" = .{ .detected = .gzip } }, .hint = "Decompress it first: gunzip -k a.fa.gz", .path = "a.fa.gz" },
+        .{ .details = .{ .@"input.unsupported_format" = .{ .detected = .gzip } }, .hint = "Decompress it first, for example with gunzip." },
+        .{ .details = .{ .@"index.initial_header_required" = .{ .byte = '@' } }, .hint = "A FASTA starts with '>'. This file starts with '@', as FASTQ does." },
+        .{ .details = .{ .@"index.initial_header_required" = .{ .byte = 0xEF } }, .hint = "Make a copy without the byte-order mark: z-fasta validate --fix -o clean.fa a.fa" },
+        .{ .details = .{ .@"index.initial_header_required" = .{ .byte = 'L' } }, .hint = "A FASTA starts with '>', and this file does not." },
+        .{ .details = .{ .@"index.no_indexable_records" = {} }, .hint = "No header has sequence after it. If the lines end in CR alone, change that first: tr '\\r' '\\n' < a.fa" },
+        .{ .details = .{ .@"index.sequence_line_too_long" = .{ .field = .line_bases, .observed = .{ .exact = 1 << 32 }, .limit = (1 << 32) - 1, .width_role = .index_geometry, .format = .zfi } }, .hint = "Wrap the lines first: z-fasta validate --fix -o wrapped.fa a.fa" },
+        .{ .details = .{ .@"fasta.no_records" = {} }, .hint = "The file has no line that starts with '>'." },
+        .{ .details = .{ .@"request.end_before_start" = .{ .start = 5, .end = 2 } }, .hint = "Give the smaller number first." },
+        .{ .details = .{ .@"usage.unknown_command" = .{} }, .hint = "The commands are index, get, stats, and validate." },
+        .{ .details = .{ .@"usage.missing_argument" = .{ .argument = .request_source } }, .hint = "Say what to get: names or regions, --names FILE, or --bed FILE." },
+        .{ .details = .{ .@"usage.missing_argument" = .{ .argument = .fasta_path } }, .hint = "Correct the command arguments; use --help for accepted options." },
+        .{ .details = .{ .@"usage.option_requires" = .{ .option = .fix, .required = .output } }, .hint = "Name the copy, as in --fix -o clean.fa." },
+        .{ .details = .{ .@"usage.invalid_option_value" = .{ .option = .sequence_type, .expected = .sequence_type } }, .hint = "Use auto, dna, rna, protein, or any." },
+        .{ .details = .{ .@"repair.output_is_input" = .{ .input = .fasta, .output = .output, .comparison = .lexical_path } }, .hint = "Give the copy another name." },
+        .{ .details = .{ .@"repair.blocked" = .{ .blocker = .{ .sequence_header_marker = {} }, .repair_policy = .preserve_symbols } }, .hint = "If a header is joined to the line before it, give it a line of its own: awk '!/^>/ { gsub(/>/, \"\\n>\") } 1' a.fa" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{@tagName(case.details)});
+        var failure: diagnostics.Failure = undefined;
+        failure.reset(.index);
+        failure.sources.set(.fasta, .{ .kind = .path, .label = .{ .borrowed = case.path } });
+        failure.deferFailure(.{ .details = case.details, .stage = .open });
+        var buffer: [reporting.TEXT_BYTES_LIMIT]u8 = undefined;
+        try testing.expectEqualStrings(case.hint, try hintOf(&failure, &buffer));
+    }
+}
+
 test "[unit] - [reporting]: a hint names no command for an index that z-fasta index would not write" {
     for ([_]diagnostics.SourceId{ .zfi, .fai }) |named| {
         for ([_]diagnostics.Details{

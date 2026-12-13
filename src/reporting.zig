@@ -765,12 +765,14 @@ fn textDiagnostic(writer: *std.Io.Writer, failure: *const diagnostics.Failure, d
     }
     try writer.writeAll(message(diagnostic.code()));
     try textDetails(writer, failure, diagnostic.details);
+    var separator: []const u8 = if (hasFacts(diagnostic.details)) "; " else " ";
     if (diagnostic.related) |related| {
-        try writer.writeAll("; related: ");
+        try writer.print("{s}related: ", .{separator});
         try textReference(writer, failure, related);
+        separator = "; ";
     }
     if (diagnostic.cause) |cause| {
-        try writer.writeAll("; cause=");
+        try writer.print("{s}cause=", .{separator});
         try textValue(writer, failure, cause);
     }
     try writer.writeByte('\n');
@@ -823,6 +825,12 @@ fn textFinding(writer: *std.Io.Writer, failure: *const diagnostics.Failure, find
     try writer.writeByte('\n');
 }
 
+fn hasFacts(details: diagnostics.Details) bool {
+    return switch (details) {
+        inline else => |facts| @TypeOf(facts) != void,
+    };
+}
+
 fn textDetails(writer: *std.Io.Writer, failure: *const diagnostics.Failure, details: diagnostics.Details) std.Io.Writer.Error!void {
     switch (details) {
         inline else => |facts| {
@@ -840,9 +848,42 @@ fn textHint(writer: *std.Io.Writer, failure: *const diagnostics.Failure, primary
         .@"index.source_mtime_in_future" => "Use a .zfi, which works with any date: z-fasta index ",
         .@"fasta.sequence_header_marker" => "A header may be joined to the line before it. See where with: z-fasta validate ",
         .@"fasta.sequence_control_byte", .@"fasta.header_control_byte" => return writer.writeAll("Zero bytes are what an unfinished download or copy leaves behind. Get the file again."),
+        .@"io.file_not_found" => return writer.writeAll("Check the name and the folder."),
+        .@"io.invalid_path" => |facts| return writer.writeAll(switch (facts.reason) {
+            .directory => "Name a file, not a folder.",
+            .not_regular_file => "Name a file on disk. Only validate reads a pipe.",
+            else => actionText(.inspect_io),
+        }),
+        .@"input.unsupported_format" => if (isGzipName(failure)) "Decompress it first: gunzip -k " else return writer.writeAll("Decompress it first, for example with gunzip."),
+        .@"index.initial_header_required" => |facts| switch (facts.byte) {
+            '@' => return writer.writeAll("A FASTA starts with '>'. This file starts with '@', as FASTQ does."),
+            0xEF => "Make a copy without the byte-order mark: z-fasta validate --fix -o clean.fa ",
+            else => return writer.writeAll("A FASTA starts with '>', and this file does not."),
+        },
+        .@"index.no_indexable_records" => "No header has sequence after it. If the lines end in CR alone, change that first: tr '\\r' '\\n' < ",
+        .@"index.sequence_line_too_long" => "Wrap the lines first: z-fasta validate --fix -o wrapped.fa ",
+        .@"fasta.no_records" => return writer.writeAll("The file has no line that starts with '>'."),
+        .@"request.sequence_not_found" => "Names are compared exactly, up to the first space. See some with: grep -m 3 '^>' ",
         .@"request.commas_in_region" => return writer.writeAll("Write the numbers without commas, as in chr1:1000-2000."),
+        .@"request.start_before_one" => return writer.writeAll("Positions count from 1. Only a BED file counts from 0."),
+        .@"request.end_before_start" => return writer.writeAll("Give the smaller number first."),
+        .@"request.start_after_sequence" => return writer.writeAll("Choose a start inside the record."),
         .@"request.bed.not_tab_separated" => return writer.writeAll("Separate the fields of each row with one tab."),
-        .@"repair.blocked" => |facts| if (facts.blocker == .comment_line) "Take the comment lines out first: grep -v '^;' " else return writer.writeAll(actionText(.resolve_blocker)),
+        .@"request.bed.invalid_interval" => return writer.writeAll("A BED interval stops before its end, so the end has to be the larger number."),
+        .@"usage.command_required", .@"usage.unknown_command" => return writer.writeAll("The commands are index, get, stats, and validate."),
+        .@"usage.missing_argument" => |facts| return writer.writeAll(if (facts.argument == .request_source) "Say what to get: names or regions, --names FILE, or --bed FILE." else actionText(.correct_arguments)),
+        .@"usage.option_requires" => |facts| return writer.writeAll(if (facts.option == .fix) "Name the copy, as in --fix -o clean.fa." else actionText(.correct_arguments)),
+        .@"usage.invalid_option_value" => |facts| return writer.writeAll(switch (facts.expected) {
+            .sequence_type => "Use auto, dna, rna, protein, or any.",
+            .schema => "Use uniprot or refseq.",
+            else => actionText(.correct_arguments),
+        }),
+        .@"repair.output_is_input" => return writer.writeAll("Give the copy another name."),
+        .@"repair.blocked" => |facts| switch (facts.blocker) {
+            .comment_line => "Take the comment lines out first: grep -v '^;' ",
+            .sequence_header_marker => "If a header is joined to the line before it, give it a line of its own: awk '!/^>/ { gsub(/>/, \"\\n>\") } 1' ",
+            else => return writer.writeAll(actionText(.resolve_blocker)),
+        },
         else => |details| hint: {
             const action = diagnostics.metadata(details).action;
             if (action != .rebuild_index or !indexIsBesideFasta(failure)) return writer.writeAll(actionText(action));
@@ -860,6 +901,10 @@ fn textHint(writer: *std.Io.Writer, failure: *const diagnostics.Failure, primary
     try writer.writeByte('\'');
     for (path) |byte| if (byte == '\'') try writer.writeAll("'\\''") else try writer.writeByte(byte);
     try writer.writeByte('\'');
+}
+
+fn isGzipName(failure: *const diagnostics.Failure) bool {
+    return std.mem.endsWith(u8, commandPath(failure, .fasta) orelse return false, ".gz");
 }
 
 fn indexIsBesideFasta(failure: *const diagnostics.Failure) bool {
@@ -882,19 +927,19 @@ fn commandPath(failure: *const diagnostics.Failure, id: diagnostics.SourceId) ?[
 fn actionText(action: diagnostics.Action) []const u8 {
     return switch (action) {
         .correct_arguments => "Correct the command arguments; use --help for accepted options.",
-        .inspect_io => "Check the named input/output and retained I/O cause.",
+        .inspect_io => "Look at the file and the cause named above.",
         .check_memory => "Check available memory for the named allocation.",
         .check_capacity => "Reduce the requested size or use a host with sufficient capacity.",
         .check_counts => "Check the reported counter and its numeric limit.",
         .check_source => "Confirm the intended input has finished changing before retrying.",
-        .correct_data => "Inspect the reported data and the selected rule.",
+        .correct_data => "Correct the file at the place named above.",
         .select_index_format => "Use ZFI for sequence layout that FAI cannot represent.",
         .make_index => "Make an index with z-fasta index.",
         .rebuild_index => "Rebuild the index after confirming the intended FASTA input.",
-        .correct_request => "Correct the reported request or select the intended index.",
+        .correct_request => "Correct the request named above.",
         .select_transform => "Select a transform appropriate for the sampled sequence type.",
         .select_output => "Choose a checked output path distinct from the input.",
-        .resolve_blocker => "Resolve the reported rewrite blocker before publishing output.",
+        .resolve_blocker => "Correct the file at the place named above first.",
         .report_defect => "Report the named internal check and diagnostic facts.",
     };
 }

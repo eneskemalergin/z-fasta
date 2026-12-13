@@ -547,7 +547,7 @@ fn writeNoticeBytes(writer: *std.Io.Writer, format: ErrorFormat, failure: *const
         .index => |value| {
             try writer.writeAll("wrote ");
             try reporting.writeEscapedBytes(writer, value.path);
-            try writer.print(".zfi ({d} sequences)\n", .{value.count});
+            try writer.print(".zfi ({d} sequence{s})\n", .{ value.count, if (value.count == 1) "" else "s" });
         },
         .get => |value| if (format == .json) try reporting.writeJson(writer, failure, .{ .version = VERSION, .accepted = true, .metrics = .{ .region_count = value.region_count, .total_bases = value.total_bases, .elapsed_ns = value.elapsed_ns } }) else try writeGetSummary(writer, value),
     }

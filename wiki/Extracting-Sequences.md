@@ -97,7 +97,7 @@ MALWMRLLPLLALLALWGPDPAAAFVNQHL
 
 ```console
 $ z-fasta index protein.fa
-wrote protein.fa.zfi (1 sequences)
+wrote protein.fa.zfi (1 sequence)
 $ z-fasta get protein.fa insulin:1-10 --rc
 error [transform.complement_on_protein] get: "positional requests" request=1: Cannot complement the sampled protein sequence. transform=reverse=true complement=true classification=protein sample=symbols=30 rule=nucleotide_above_90_percent interval=start=1 end=30 request=1 identifier="insulin"
 hint: Select a transform appropriate for the sampled sequence type.
@@ -127,7 +127,7 @@ The first request that cannot be answered stops the run with exit status 1. By t
 ```console
 $ z-fasta get example.fa chr2 chr9 > out.fa
 error [request.sequence_not_found] get: "positional requests" request=2: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier="chr9"
-hint: Correct the reported request or select the intended index.
+hint: Names are compared exactly, up to the first space. See some with: grep -m 3 '^>' example.fa
 $ echo $?
 1
 $ cat out.fa
