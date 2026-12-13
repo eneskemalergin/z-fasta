@@ -696,6 +696,35 @@ test "[cli] - [get]: rejects invalid requests, missing names, and transform conf
     try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", fasta, "--names", empty_names }, .@"request.no_regions");
 }
 
+test "[cli] - [get]: a record named like a region is found when no record has the name before the colon" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const path = try writeFastaArtifact(allocator, "get-named-like-a-region", ">chr1:3-6\nGTAC\n>x:2-3\nTT\n>x\nACGTA\n>y:4-\nCC\n");
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    const indexes = [_][]const u8{ try std.fmt.allocPrint(allocator, "{s}.zfi", .{path}), try std.fmt.allocPrint(allocator, "{s}.fai", .{path}) };
+    defer for (indexes) |index| std.Io.Dir.cwd().deleteFile(io, index) catch {};
+    const fai = try std.process.run(allocator, io, .{ .argv = &.{ ZFASTA_BIN, "index", "--emit-fai", path } });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = indexes[1], .data = fai.stdout });
+    _ = try std.process.run(allocator, io, .{ .argv = &.{ ZFASTA_BIN, "index", path } });
+    for (indexes) |index| {
+        errdefer std.debug.print("{s}\n", .{index});
+        try expectCliSuccess(allocator, &.{ ZFASTA_BIN, "get", path, "chr1:3-6" }, ">chr1:3-6\nGTAC\n");
+        try expectCliSuccess(allocator, &.{ ZFASTA_BIN, "get", path, "x:2-3", "chr1:3-6", "y:4-", "x" }, ">x:2-3\nCG\n>chr1:3-6\nGTAC\n>y:4-\nCC\n>x\nACGTA\n");
+        try expectCliSuccess(allocator, &.{ ZFASTA_BIN, "get", "--rc", path, "chr1:3-6" }, ">chr1:3-6\nGTAC\n");
+        for ([_][]const u8{ "nope:1-2", "chr1:3-7", "chr1:3-6:1-2" }, [_][]const u8{ "nope", "chr1", "" }) |request, missing| {
+            const result = try std.process.run(allocator, io, .{ .argv = &.{ ZFASTA_BIN, "get", path, "chr1:3-6", request } });
+            if (missing.len == 0) {
+                try std.testing.expectEqualStrings(">chr1:3-6\nGTAC\n>chr1:3-6:1-2\nGT\n", result.stdout);
+                continue;
+            }
+            try std.testing.expectEqualStrings("", result.stdout);
+            try std.testing.expect(std.mem.find(u8, result.stderr, try std.fmt.allocPrint(allocator, "request=2: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source={s} identifier=\"{s}\"", .{ index[index.len - 3 ..], missing })) != null);
+        }
+        std.Io.Dir.cwd().deleteFile(io, index) catch {};
+    }
+}
+
 test "[cli] - [get]: reads names and BED requests from standard input" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

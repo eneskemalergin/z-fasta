@@ -85,7 +85,7 @@ samtools prints an empty record for the last one and exits 0. A script moved fro
 
 ## Names with colons
 
-Ensembl names are full of colons and numbers, so `get` looks only at what follows the last colon. If that is a number, a dash, and optionally another number, it is a region. A number alone, or a dash and a number, is a region unless a record has the whole word as its name. Anything else is part of the name.
+Ensembl names are full of colons and numbers, so `get` looks only at what follows the last colon. If that is a number, a dash, and optionally another number, it is a region. A number alone, or a dash and a number, is a region unless a record has the whole word as its name. Anything else is part of the name, and so is a region when no record has the name in front of it.
 
 <p align="center">
   <picture>
@@ -127,26 +127,35 @@ Anything else after the colon, as in `chr1:+5-9`, makes the whole word a name, a
 
 ## Names that end like a region
 
-A name can itself end in something like `:3-6`, often because the file came out of an earlier extraction. On the command line it is read as a region, even when a record has exactly that name:
+A name can itself end in something like `:3-6`, often because the file came out of an earlier extraction. `get` finds such a record when no other has the name in front of the colon:
 
 <!-- file: pieces.fa -->
 ```text
 >chr1:3-6
 GTAC
+>chr2:3-6
+CCCC
+>chr2
+GATTACA
 ```
 
 ```console
 $ z-fasta index pieces.fa
-wrote pieces.fa.zfi (1 sequence)
-$ z-fasta get pieces.fa chr1:3-6
-error [request.sequence_not_found] get: "positional requests" request=1: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier="chr1"
-hint: Names are compared exactly, up to the first space. See some with: grep -m 3 '^>' pieces.fa
-$ echo chr1:3-6 | z-fasta get pieces.fa --names -
+wrote pieces.fa.zfi (3 sequences)
+$ z-fasta get pieces.fa chr1:3-6 chr2:3-6
 >chr1:3-6
 GTAC
+>chr2:3-6
+TTAC
 ```
 
-`--names` never looks for coordinates. Every line is a name, so it is the way to ask for such a record.
+The second answer is a region. There is a `chr2`, so `chr2:3-6` means its bases 3 to 6, even though a record has exactly that name. `--names` never looks for coordinates. Every line is a name, so it is the way to ask for that record:
+
+```console
+$ echo chr2:3-6 | z-fasta get pieces.fa --names -
+>chr2:3-6
+CCCC
+```
 
 A record with an empty name can only be asked for with an empty argument, `z-fasta get file.fa ''`, since a blank line in a names file is skipped and a BED row needs a name.
 

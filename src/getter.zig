@@ -427,9 +427,21 @@ fn readRegion(idx: *const LoadedIndex, input: []const u8, failure: *diagnostics.
 }
 
 fn resolveRegionText(idx: *const LoadedIndex, region_str: []const u8, diag: *Diagnostics) diagnostics.Error!ResolvedRegion {
-    const region = try readRegion(idx, region_str, diag.failure);
+    var requests = [_]ParsedRequest{.{ .region = try readRegion(idx, region_str, diag.failure), .orientation = .{} }};
+    _ = try takeAsNames(idx, &requests, &.{region_str}, diag.failure);
+    const region = requests[0].region;
     const rec_idx = try idx.findName(region.name, diag.failure) orelse return diag.missing(region.name);
-    return resolveParsedRequest(.{ .region = region, .orientation = .{} }, rec_idx, try idx.checkedRecord(rec_idx, diag.failure), false, diag);
+    return resolveParsedRequest(requests[0], rec_idx, try idx.checkedRecord(rec_idx, diag.failure), false, diag);
+}
+
+fn takeAsNames(idx: *const LoadedIndex, requests: []ParsedRequest, inputs: []const []const u8, failure: *diagnostics.Failure) diagnostics.Error!bool {
+    var changed = false;
+    for (requests, inputs) |*request, input| {
+        if (request.region.is_full or try idx.findName(request.region.name, failure) != null or try idx.findName(input, failure) == null) continue;
+        request.region = .{ .name = input, .start = 1, .end = null, .is_full = true };
+        changed = true;
+    }
+    return changed;
 }
 
 fn resolveParsedRequest(
@@ -1513,7 +1525,19 @@ fn runPositionalGet(backing_allocator: std.mem.Allocator, io: std.Io, fasta_path
     defer idx.deinit();
     for (requests.items, regions) |*request, input| request.region = try readRegion(&idx, input, diag.failure);
     diag.index_source = if (idx.source == .zfi) .zfi else .fai;
-    return emitGet(allocator, io, &idx, options, requests.items, null, null, null, diag, buffers);
+    const unblamed = diag.failure.*;
+    return emitGet(allocator, io, &idx, options, requests.items, null, null, null, diag, buffers) catch |err| {
+        if ((diag.failure.primary() orelse return err).code() != .@"request.sequence_not_found") return err;
+        const blamed = diag.failure.*;
+        diag.failure.* = unblamed;
+        names.clearRetainingCapacity();
+        for (requests.items, regions) |request, input| names.appendSliceAssumeCapacity(&.{ request.region.name, input });
+        var again = try index_format.loadIndex(backing_allocator, io, fasta_path, .automatic, .{ .requested = names.items }, diag.failure);
+        defer again.deinit();
+        if (try takeAsNames(&again, requests.items, regions, diag.failure)) return emitGet(allocator, io, &again, options, requests.items, null, null, null, diag, buffers);
+        diag.failure.* = blamed;
+        return err;
+    };
 }
 
 fn runFileGet(backing_allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, request_path: []const u8, source: StreamRequestSource, options: Options, diag: *Diagnostics, buffers: *GetBuffers) diagnostics.Error!BatchStats {
