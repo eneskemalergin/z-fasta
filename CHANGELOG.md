@@ -19,6 +19,7 @@ Two changes need action:
 - **Open-ended regions** (`get`): `chr1:1000` reads from base 1000 to the end, and `chr1:-2000` reads the first 2000 bases. A record whose whole name has one of these forms is found first, so Ensembl names work as before.
 - **Statistics without an index** (`stats`): a FASTA that has no index is read once, and `-` reads standard input. So `zcat genome.fa.gz | z-fasta stats -` works, and `z-fasta get ref.fa --names ids.txt | z-fasta stats -` describes chosen records. Before, `stats` stopped with `index.not_found`.
 - **Several files** (`stats`): one command reports on any number of files. `--table` prints one tab-separated row for each, and `--json` one JSON object on a line of its own. A pipe can take the place of a file, as in `z-fasta stats --table <(zcat a.fa.gz) <(zcat b.fa.gz)`.
+- **Genome size** (`stats --genome-size N`): the report adds NG50, LG50, NG90, LG90, and auNG, which measure an assembly against the size of the genome instead of its own. A mark the assembly does not reach is `n/a`.
 - **Records named like a region** (`get`): `chr1:3-6` finds the record of that name when the file has no `chr1`, so the output of `get` can be asked for its own records. Before, they needed `--names`.
 - **Help for one command** (`--help`): `z-fasta get --help` prints the help of `get` alone, and the other commands do the same. `z-fasta --help` still prints everything.
 

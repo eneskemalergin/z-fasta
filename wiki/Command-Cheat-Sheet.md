@@ -64,10 +64,11 @@ Options may come before or after the FASTA. `-` reads standard input as the FAST
 
 `z-fasta stats genome.fa` prints one report, from the index beside the file or from the file itself. Several files give several reports.
 
-| Option    | Effect                                     |
-| --------- | ------------------------------------------ |
-| `--table` | one tab-separated row for each file        |
-| `--json`  | one JSON object for each file, on one line |
+| Option            | Effect                                         |
+| ----------------- | ---------------------------------------------- |
+| `--table`         | one tab-separated row for each file            |
+| `--json`          | one JSON object for each file, on one line     |
+| `--genome-size N` | add NG50, NG90, and auNG for a genome of N     |
 
 ## Every command
 

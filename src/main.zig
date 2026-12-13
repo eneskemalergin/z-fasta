@@ -113,8 +113,9 @@ const GET_EXAMPLES =
 const STATS_USAGE =
     \\Stats usage:
     \\  z-fasta stats [options] <file.fasta|->...
-    \\  --table      One tab-separated row for each file, under a header line
-    \\  --json       One JSON object for each file, on a line of its own
+    \\  --table          One tab-separated row for each file, under a header line
+    \\  --json           One JSON object for each file, on a line of its own
+    \\  --genome-size N  Add NG50, LG50, NG90, LG90, and auNG for a genome of N bases
     \\  Reads the index beside a file, .zfi first, or the whole FASTA when there is none.
     \\  A file that fails is reported, and the others are still answered.
     \\
@@ -210,6 +211,7 @@ fn selectErrorFormat(args: std.process.Args.Iterator, operation: diagnostics.Ope
 fn takesValue(operation: diagnostics.Operation, arg: []const u8) bool {
     return switch (operation) {
         .get => std.mem.eql(u8, arg, "--bed") or std.mem.eql(u8, arg, "--names"),
+        .stats => std.mem.eql(u8, arg, "--genome-size"),
         .validate => std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--schema") or std.mem.eql(u8, arg, "--custom-alphabet") or std.mem.eql(u8, arg, "--max-header-len") or std.mem.eql(u8, arg, "--width") or std.mem.eql(u8, arg, "--type") or std.mem.eql(u8, arg, "--max-name-memory"),
         else => false,
     };
@@ -462,6 +464,10 @@ fn runStatsCmd(cli: *Cli) diagnostics.Error!u8 {
     var options = stats.Options{ .producer_version = VERSION };
     while (cli.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return cli.stdout(commandHelp(STATS_USAGE, STATS_EXAMPLES));
+        if (std.mem.eql(u8, arg, "--genome-size")) {
+            options.genome_size = try positiveValue(cli, .genome_size);
+            continue;
+        }
         const format: ?stats.Format = if (std.mem.eql(u8, arg, "--table")) .table else if (std.mem.eql(u8, arg, "--json")) .json else null;
         if (format) |chosen| {
             if (options.format != .text and options.format != chosen) return cli.fail(.{ .@"usage.conflicting_options" = .{ .arguments = .initMany(&.{ .table, .json }) } });

@@ -204,6 +204,7 @@ pub const Argument = enum {
     width,
     index,
     table,
+    genome_size,
     read_buffer,
 };
 pub const Arguments = std.EnumSet(Argument);

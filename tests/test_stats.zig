@@ -239,6 +239,36 @@ test "[cli] - [stats report]: the table has one header and one row for each file
     try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "stats", "tests/data/simple.fasta", "--json", "--table" }, .@"usage.conflicting_options");
 }
 
+test "[cli] - [stats report]: a genome size adds its marks, and one that is not reached has none" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const path = try support.writeFastaArtifact(allocator, "stats-genome-size", ">a\n" ++ "A" ** 25 ++ "\n>b\n" ++ "C" ** 40 ++ "\n>c\nGGG\n>d\n" ++ "T" ** 15 ++ "\n>e\nACGTA\n>f\nACGTACGTACGT\n");
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    const plain = try runStatsAndCapture(allocator, path);
+    const cases = [_]struct { size: []const u8, ratio: []const u8, marks: [4][]const u8, aung: []const u8 }{
+        .{ .size = "1", .ratio = "100.0000", .marks = .{ "40", "1", "40", "1" }, .aung = "2628.00" },
+        .{ .size = "80", .ratio = "1.2500", .marks = .{ "40", "1", "15", "3" }, .aung = "32.85" },
+        .{ .size = "100", .ratio = "1.0000", .marks = .{ "25", "2", "12", "4" }, .aung = "26.28" },
+        .{ .size = "111", .ratio = "0.9009", .marks = .{ "25", "2", "3", "6" }, .aung = "23.68" },
+        .{ .size = "112", .ratio = "0.8929", .marks = .{ "25", "2", "n/a", "n/a" }, .aung = "23.46" },
+        .{ .size = "200", .ratio = "0.5000", .marks = .{ "3", "6", "n/a", "n/a" }, .aung = "13.14" },
+        .{ .size = "201", .ratio = "0.4975", .marks = .{ "n/a", "n/a", "n/a", "n/a" }, .aung = "13.07" },
+    };
+    for (cases) |case| {
+        const added = try std.fmt.allocPrint(allocator, "{s}\nGenome size:\n  genome_size: {s}\n  span_ratio: {s}\n  ng50: {s}\n  lg50: {s}\n  ng90: {s}\n  lg90: {s}\n  aung: {s}\n", .{ plain, case.size, case.ratio, case.marks[0], case.marks[1], case.marks[2], case.marks[3], case.aung });
+        try support.expectCliSuccess(allocator, &.{ ZFASTA_BIN, "stats", "--genome-size", case.size, path }, added);
+        try expectSameReport(allocator, added, try captureStats(allocator, &.{ ZFASTA_BIN, "stats", path, "--json", "--genome-size", case.size }));
+        const table = try captureStats(allocator, &.{ ZFASTA_BIN, "stats", "--table", "--genome-size", case.size, path });
+        const marks = try std.fmt.allocPrint(allocator, "\t0\t{s}\t{s}\n", .{ case.marks[0], case.marks[1] });
+        try std.testing.expect(std.mem.find(u8, table, "\tn\tng50\tlg50\n") != null and std.mem.endsWith(u8, table, marks));
+    }
+    for ([_][]const u8{ "0", "3e9", "-1", "18446744073709551616" }) |size| {
+        try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "stats", "--genome-size", size, path }, .@"usage.invalid_option_value");
+    }
+    try expectCliFailure(allocator, &.{ ZFASTA_BIN, "stats", path, "--genome-size" }, 1, "error [usage.missing_option_value] stats: A required option value is missing. option=genome_size expected=positive_usize\nhint: Correct the command arguments; use --help for accepted options.\n");
+}
+
 fn expectSameReport(allocator: std.mem.Allocator, report: []const u8, line: []const u8) !void {
     const envelope = (try std.json.parseFromSliceLeaky(std.json.Value, allocator, line, .{})).object;
     try std.testing.expect(envelope.get("accepted").?.bool);
@@ -250,7 +280,9 @@ fn expectSameReport(allocator: std.mem.Allocator, report: []const u8, line: []co
     while (lines.next()) |shown| {
         errdefer std.debug.print("{s}\n", .{shown});
         if (shown[0] != ' ') {
-            section = sections.get(try std.ascii.allocLowerString(allocator, shown[0 .. shown.len - 1])).?.object;
+            const title = try std.ascii.allocLowerString(allocator, shown[0 .. shown.len - 1]);
+            std.mem.replaceScalar(u8, title, ' ', '_');
+            section = sections.get(title).?.object;
             continue;
         }
         const colon = std.mem.find(u8, shown, ": ").?;

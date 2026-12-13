@@ -19,6 +19,7 @@ pub const Format = enum { text, table, json };
 
 pub const Options = struct {
     format: Format = .text,
+    genome_size: ?u64 = null,
     follows_output: bool = false,
     producer_version: ?[]const u8 = null,
 };
@@ -30,7 +31,7 @@ pub fn runStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8
     var computed: ComputedStats = undefined;
     const buffer = allocator.alloc(u8, STATS_READ_BUFFER_BYTES) catch return diag.oom(.reader_buffer);
     defer allocator.free(buffer);
-    try computeStats(allocator, io, fasta_path, &computed, buffer, &diag);
+    try computeStats(allocator, io, fasta_path, options, &computed, buffer, &diag);
     defer computed.deinit(allocator);
     var stdout_fw = std.Io.File.Writer.initStreaming(.stdout(), io, buffer[0..65536]);
     errdefer {
@@ -111,11 +112,37 @@ const LengthSummary = struct {
     median: u64,
     q3: u64,
     range: u64,
-    n50: u64,
-    l50: usize,
-    n90: u64,
-    l90: usize,
+    nx: Marks,
+    ngx: Marks,
     aun_numerator: u128,
+};
+
+const Marks = struct {
+    n50: ?u64 = null,
+    l50: ?u64 = null,
+    n90: ?u64 = null,
+    l90: ?u64 = null,
+
+    fn of(comptime T: type, sorted: []const T, size: u64) Marks {
+        const half = (@as(u128, size) * 50 + 99) / 100;
+        const most = (@as(u128, size) * 90 + 99) / 100;
+        var marks = Marks{};
+        var seen: u128 = 0;
+        for (1..sorted.len + 1) |rank| {
+            const length = sorted[sorted.len - rank];
+            seen += length;
+            if (marks.l50 == null and seen >= half) {
+                marks.n50 = length;
+                marks.l50 = rank;
+            }
+            if (seen >= most) {
+                marks.n90 = length;
+                marks.l90 = rank;
+                break;
+            }
+        }
+        return marks;
+    }
 };
 
 const NucleotideSummary = struct {
@@ -220,9 +247,9 @@ const Lengths = struct {
         for (kept, block) |*narrow, length| narrow.* = @intCast(length);
     }
 
-    fn summarize(self: *Lengths, diag: *Diagnostics) diagnostics.Error!LengthSummary {
-        if (self.wide.items.len != 0) return summarizeLengths(u64, self.wide.items, diag);
-        return summarizeLengths(u32, self.narrow.items, diag);
+    fn summarize(self: *Lengths, genome_size: ?u64, diag: *Diagnostics) diagnostics.Error!LengthSummary {
+        if (self.wide.items.len != 0) return summarizeLengths(u64, self.wide.items, genome_size, diag);
+        return summarizeLengths(u32, self.narrow.items, genome_size, diag);
     }
 };
 
@@ -275,7 +302,7 @@ fn sortByte(comptime T: type, keys: []T, shift: std.math.Log2Int(T)) void {
     }
 }
 
-fn summarizeLengths(comptime T: type, lengths: []T, diag: *Diagnostics) diagnostics.Error!LengthSummary {
+fn summarizeLengths(comptime T: type, lengths: []T, genome_size: ?u64, diag: *Diagnostics) diagnostics.Error!LengthSummary {
     if (lengths.len == 0) return diag.consistency(.record_reservation);
     var total: u64 = 0;
     var shortest_index: usize = 0;
@@ -297,29 +324,6 @@ fn summarizeLengths(comptime T: type, lengths: []T, diag: *Diagnostics) diagnost
     const half = lengths.len / 2;
     const q1: u64 = if (lengths.len == 1) lengths[0] else medianSorted(T, lengths[0..half]);
     const q3: u64 = if (lengths.len == 1) lengths[0] else medianSorted(T, lengths[lengths.len - half ..]);
-    const threshold_50: u128 = (@as(u128, total) * 50 + 99) / 100;
-    const threshold_90: u128 = (@as(u128, total) * 90 + 99) / 100;
-    var seen: u128 = 0;
-    var n50: u64 = 0;
-    var l50: usize = 0;
-    var n90: u64 = 0;
-    var l90: usize = 0;
-    var rank: usize = 0;
-    var i = lengths.len;
-    while (i > 0) {
-        i -= 1;
-        rank += 1;
-        seen += lengths[i];
-        if (l50 == 0 and seen >= threshold_50) {
-            n50 = lengths[i];
-            l50 = rank;
-        }
-        if (l90 == 0 and seen >= threshold_90) {
-            n90 = lengths[i];
-            l90 = rank;
-            break;
-        }
-    }
 
     return .{
         .record_count = lengths.len,
@@ -333,20 +337,14 @@ fn summarizeLengths(comptime T: type, lengths: []T, diag: *Diagnostics) diagnost
         .median = medianSorted(T, lengths),
         .q3 = q3,
         .range = longest_length - shortest_length,
-        .n50 = n50,
-        .l50 = l50,
-        .n90 = n90,
-        .l90 = l90,
+        .nx = .of(T, lengths, total),
+        .ngx = if (genome_size) |size| .of(T, lengths, size) else .{},
         .aun_numerator = aun_numerator,
     };
 }
 
 fn writeFixedUnsigned(writer: *std.Io.Writer, numerator: u128, denominator: u128, decimals: u8) std.Io.Writer.Error!void {
-    const scale: u128 = switch (decimals) {
-        2 => 100,
-        3 => 1000,
-        else => unreachable,
-    };
+    const scale = std.math.powi(u128, 10, decimals) catch unreachable;
     var whole = numerator / denominator;
     const remainder = numerator % denominator;
     var fraction = (remainder * scale + denominator / 2) / denominator;
@@ -363,7 +361,7 @@ fn writeFixedUnsigned(writer: *std.Io.Writer, numerator: u128, denominator: u128
 
 fn writeFixedSigned(writer: *std.Io.Writer, numerator: i128, denominator: u128, decimals: u8) std.Io.Writer.Error!void {
     const magnitude: u128 = @intCast(if (numerator < 0) -numerator else numerator);
-    const scale: u128 = if (decimals == 3) 1000 else 100;
+    const scale = std.math.powi(u128, 10, decimals) catch unreachable;
     const rounded = (magnitude % denominator * scale + denominator / 2) / denominator;
     if (numerator < 0 and (magnitude / denominator != 0 or rounded != 0)) try writer.writeByte('-');
     try writeFixedUnsigned(writer, magnitude, denominator, decimals);
@@ -425,6 +423,7 @@ const Section = enum {
     lengths,
     nx,
     composition,
+    genome_size,
 
     fn title(self: Section) []const u8 {
         return switch (self) {
@@ -432,6 +431,7 @@ const Section = enum {
             .lengths => "Lengths",
             .nx => "Nx",
             .composition => "Composition",
+            .genome_size => "Genome size",
         };
     }
 };
@@ -456,11 +456,7 @@ fn describe(fasta_path: []const u8, computed: *const ComputedStats, sink: anytyp
     try sink.field("q3", .{ .count = lengths.q3 });
     try sink.field("range", .{ .count = lengths.range });
     try sink.section(.nx);
-    try sink.field("n50", .{ .count = lengths.n50 });
-    try sink.field("l50", .{ .count = lengths.l50 });
-    try sink.field("n90", .{ .count = lengths.n90 });
-    try sink.field("l90", .{ .count = lengths.l90 });
-    try sink.field("aun", .{ .fixed = .{ .numerator = @intCast(lengths.aun_numerator), .denominator = lengths.total_symbols, .decimals = 2 } });
+    try describeMarks("", lengths.nx, lengths.aun_numerator, lengths.total_symbols, sink);
     try sink.section(.composition);
     try sink.field("type", .{ .word = switch (computed.composition) {
         .nucleotide => |nucleotide| nucleotide.type_name,
@@ -477,6 +473,19 @@ fn describe(fasta_path: []const u8, computed: *const ComputedStats, sink: anytyp
         },
     }
     try sink.field("lowercase", .{ .share = computed.lowercase });
+    if (computed.genome_size) |size| {
+        try sink.section(.genome_size);
+        try sink.field("genome_size", .{ .count = size });
+        try sink.field("span_ratio", .{ .fixed = .{ .numerator = lengths.total_symbols, .denominator = size, .decimals = 4 } });
+        try describeMarks("g", lengths.ngx, lengths.aun_numerator, size, sink);
+    }
+}
+
+fn describeMarks(comptime g: []const u8, marks: Marks, squares: u128, size: u64, sink: anytype) std.Io.Writer.Error!void {
+    inline for (.{ "n" ++ g ++ "50", "l" ++ g ++ "50", "n" ++ g ++ "90", "l" ++ g ++ "90" }, .{ marks.n50, marks.l50, marks.n90, marks.l90 }) |key, mark| {
+        try sink.field(key, if (mark) |reached| .{ .count = reached } else .unavailable);
+    }
+    try sink.field("aun" ++ g, .{ .fixed = .{ .numerator = @intCast(squares), .denominator = size, .decimals = 2 } });
 }
 
 fn describeNucleotide(summary: *const NucleotideSummary, sink: anytype) std.Io.Writer.Error!void {
@@ -524,17 +533,23 @@ const TextSink = struct {
 };
 
 const TableSink = struct {
-    const COLUMNS = [_][]const u8{ "type", "records", "total_symbols", "shortest_length", "mean", "longest_length", "n50", "l50", "gc", "n" };
+    const COLUMNS = [_][]const u8{ "type", "records", "total_symbols", "shortest_length", "mean", "longest_length", "n50", "l50", "gc", "n" } ++ GENOME_COLUMNS;
+    const GENOME_COLUMNS = [_][]const u8{ "ng50", "lg50" };
     const CELL_BYTES = 48;
 
     writer: *std.Io.Writer,
+    shown: usize,
     cells: [COLUMNS.len][CELL_BYTES]u8 = undefined,
     used: [COLUMNS.len]usize = @splat(0),
 
-    fn writeHead(writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try writer.writeAll("path");
-        for (COLUMNS) |column| try writer.print("\t{s}", .{column});
-        try writer.writeByte('\n');
+    fn init(writer: *std.Io.Writer, options: Options) TableSink {
+        return .{ .writer = writer, .shown = if (options.genome_size == null) COLUMNS.len - GENOME_COLUMNS.len else COLUMNS.len };
+    }
+
+    fn writeHead(self: *const TableSink) std.Io.Writer.Error!void {
+        try self.writer.writeAll("path");
+        for (COLUMNS[0..self.shown]) |column| try self.writer.print("\t{s}", .{column});
+        try self.writer.writeByte('\n');
     }
 
     fn section(_: *TableSink, _: Section) std.Io.Writer.Error!void {}
@@ -550,7 +565,7 @@ const TableSink = struct {
     }
 
     fn finish(self: *TableSink) std.Io.Writer.Error!void {
-        for (&self.cells, self.used) |*cell, used| try self.writer.print("\t{s}", .{if (used == 0) "n/a" else cell[0..used]});
+        for (self.cells[0..self.shown], self.used[0..self.shown]) |*cell, used| try self.writer.print("\t{s}", .{if (used == 0) "n/a" else cell[0..used]});
         try self.writer.writeByte('\n');
     }
 };
@@ -602,6 +617,7 @@ const ComputedStats = struct {
     shortest_name: []u8,
     longest_name: []u8,
     fasta_size: u64,
+    genome_size: ?u64,
     source: ?index_format.LoadedIndex.IndexSource,
 
     fn deinit(self: *ComputedStats, allocator: std.mem.Allocator) void {
@@ -620,7 +636,8 @@ fn cannotHaveIndex(io: std.Io, fasta_path: []const u8) bool {
     return stat.kind != .file;
 }
 
-fn computeStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, computed: *ComputedStats, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
+fn computeStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, options: Options, computed: *ComputedStats, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
+    computed.genome_size = options.genome_size;
     if (cannotHaveIndex(io, fasta_path)) return computeWithoutIndex(allocator, io, fasta_path, computed, buffer, diag);
     const stream = allocator.create(index_format.EntryStream) catch return diag.oom(.reader_buffer);
     defer allocator.destroy(stream);
@@ -648,7 +665,7 @@ fn computeStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8
     }
     var letters: fasta.Letters = undefined;
     if (!try index.readLetters(&letters, diag.failure)) try scanLetters(allocator, io, fasta_path, stream, &population, &letters, buffer, diag);
-    computed.summary = try population.lengths.summarize(diag);
+    computed.summary = try population.lengths.summarize(computed.genome_size, diag);
     if (index.source == .zfi) {
         try keepName(allocator, &population.shortest, try index.recordName(computed.summary.shortest_ordinal, diag.failure), diag);
         try keepName(allocator, &population.longest, try index.recordName(computed.summary.longest_ordinal, diag.failure), diag);
@@ -725,7 +742,7 @@ fn computeWithoutIndex(allocator: std.mem.Allocator, io: std.Io, fasta_path: []c
     if (letters.counts['>'] != 0) return diag.fail(.{ .@"fasta.sequence_header_marker" = {} }, .scan, .fasta, null, null);
     computed.source = null;
     computed.fasta_size = reader.logicalPos();
-    computed.summary = try population.lengths.summarize(diag);
+    computed.summary = try population.lengths.summarize(computed.genome_size, diag);
     try finishStats(computed, letters, &population, diag);
 }
 
@@ -799,8 +816,8 @@ fn renderReport(writer: *std.Io.Writer, fasta_path: []const u8, computed: *const
             try describe(fasta_path, computed, &sink);
         },
         .table => {
-            if (!options.follows_output) try TableSink.writeHead(writer);
-            var sink = TableSink{ .writer = writer };
+            var sink = TableSink.init(writer, options);
+            if (!options.follows_output) try sink.writeHead();
             try describe(fasta_path, computed, &sink);
             try sink.finish();
         },
@@ -889,7 +906,7 @@ fn checkStatsAllocationFailure(allocator: std.mem.Allocator, path: []const u8, s
     var diag = Diagnostics{ .failure = &failure, .output_source = .output };
     var computed: ComputedStats = undefined;
     var buffer: [STATS_READ_BUFFER_BYTES]u8 = undefined;
-    computeStats(allocator, std.testing.io, path, &computed, &buffer, &diag) catch |err| {
+    computeStats(allocator, std.testing.io, path, .{}, &computed, &buffer, &diag) catch |err| {
         try recordStatsAllocationFailure(err, &failure, seen);
         return error.OutOfMemory;
     };
@@ -1074,8 +1091,8 @@ test "[property] - [stats lengths]: narrow and widened lengths sort and summariz
                 value.* = if (widen and i == count / 2) (1 << 40) + random.uintLessThan(u64, 1000) else random.uintLessThan(u64, 1 << 30);
                 try lengths.append(allocator, value.*, &diag);
             }
-            const expected = try summarizeLengths(u64, reference, &diag);
-            const actual = try lengths.summarize(&diag);
+            const expected = try summarizeLengths(u64, reference, null, &diag);
+            const actual = try lengths.summarize(null, &diag);
             try std.testing.expectEqualDeep(expected, actual);
             try std.testing.expect(std.sort.isSorted(u64, reference, {}, std.sort.asc(u64)));
             if (widen) {
@@ -1101,7 +1118,10 @@ test "[property] - [stats lengths]: quartiles and Nx match a direct reference" {
         const sorted = try allocator.dupe(u64, lengths);
         defer allocator.free(sorted);
         std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
-        const summary = try summarizeLengths(u64, lengths, &diag);
+        var total: u64 = 0;
+        for (sorted) |value| total += value;
+        const genome_size = random.intRangeAtMost(u64, 1, total * 2);
+        const summary = try summarizeLengths(u64, lengths, genome_size, &diag);
 
         const median = struct {
             fn of(values: []const u64) u64 {
@@ -1110,22 +1130,20 @@ test "[property] - [stats lengths]: quartiles and Nx match a direct reference" {
                 return @intCast((@as(u128, values[n / 2 - 1]) + values[n / 2]) / 2);
             }
         }.of;
-        var total: u128 = 0;
-        for (sorted) |value| total += value;
         try std.testing.expectEqual(median(sorted), summary.median);
         const half = count / 2;
         try std.testing.expectEqual(if (count == 1) sorted[0] else median(sorted[0..half]), summary.q1);
         try std.testing.expectEqual(if (count == 1) sorted[0] else median(sorted[count - half ..]), summary.q3);
-        for ([_]u8{ 50, 90 }) |percent| {
-            var held: u128 = 0;
-            var rank: usize = 0;
-            const length = while (rank < count) {
-                rank += 1;
-                held += sorted[count - rank];
-                if (held * 100 >= total * percent) break sorted[count - rank];
-            } else unreachable;
-            try std.testing.expectEqual(length, if (percent == 50) summary.n50 else summary.n90);
-            try std.testing.expectEqual(rank, if (percent == 50) summary.l50 else summary.l90);
+        for ([_]u64{ total, genome_size }, [_]Marks{ summary.nx, summary.ngx }) |size, marks| {
+            for ([_]u8{ 50, 90 }) |percent| {
+                var held: u128 = 0;
+                const rank: ?usize = for (1..count + 1) |rank| {
+                    held += sorted[count - rank];
+                    if (held * 100 >= @as(u128, size) * percent) break rank;
+                } else null;
+                try std.testing.expectEqual(rank, if (percent == 50) marks.l50 else marks.l90);
+                try std.testing.expectEqual(if (rank) |reached| sorted[count - reached] else null, if (percent == 50) marks.n50 else marks.n90);
+            }
         }
     }
 }
@@ -1165,7 +1183,7 @@ test "[failure] - [stats lengths]: rejects total-symbol overflow" {
     var diag = Diagnostics{ .failure = &failure };
     var lengths = [_]u64{ std.math.maxInt(u64), 1 };
 
-    try std.testing.expectError(error.CountOverflow, summarizeLengths(u64, &lengths, &diag));
+    try std.testing.expectError(error.CountOverflow, summarizeLengths(u64, &lengths, null, &diag));
     const primary = failure.primary().?;
     const detail = primary.details.@"resource.count_overflow";
     try std.testing.expectEqual(diagnostics.Counter.total_symbols, detail.counter);
@@ -1181,7 +1199,7 @@ test "[edge] - [stats lengths]: accumulates and formats auN above u64" {
     var diag = Diagnostics{ .failure = &failure };
     const length: u64 = 1 << 32;
     var lengths = [_]u64{ length, length };
-    const summary = try summarizeLengths(u64, &lengths, &diag);
+    const summary = try summarizeLengths(u64, &lengths, null, &diag);
     try std.testing.expectEqual(@as(u64, 1) << 33, summary.total_symbols);
     try std.testing.expectEqual(@as(u128, 1) << 65, summary.aun_numerator);
 
@@ -1220,10 +1238,8 @@ test "[failure] - [stats report]: propagates a full destination" {
         .median = 4,
         .q3 = 4,
         .range = 0,
-        .n50 = 4,
-        .l50 = 1,
-        .n90 = 4,
-        .l90 = 1,
+        .nx = .{ .n50 = 4, .l50 = 1, .n90 = 4, .l90 = 1 },
+        .ngx = .{},
         .aun_numerator = 16,
     };
     var letters = fasta.Letters{};
@@ -1233,7 +1249,7 @@ test "[failure] - [stats report]: propagates a full destination" {
         failure.reset(.stats);
         var diag = Diagnostics{ .failure = &failure };
         var name = "x".*;
-        const computed = ComputedStats{ .summary = summary, .lowercase = 0, .composition = try summarizeComposition(&letters, 4, &diag), .shortest_name = &name, .longest_name = &name, .fasta_size = 8, .source = .zfi };
+        const computed = ComputedStats{ .summary = summary, .lowercase = 0, .composition = try summarizeComposition(&letters, 4, &diag), .shortest_name = &name, .longest_name = &name, .fasta_size = 8, .genome_size = null, .source = .zfi };
         var buffer: [1]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
 

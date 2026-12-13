@@ -48,8 +48,9 @@ const HELP_STDOUT =
     \\
     \\Stats usage:
     \\  z-fasta stats [options] <file.fasta|->...
-    \\  --table      One tab-separated row for each file, under a header line
-    \\  --json       One JSON object for each file, on a line of its own
+    \\  --table          One tab-separated row for each file, under a header line
+    \\  --json           One JSON object for each file, on a line of its own
+    \\  --genome-size N  Add NG50, LG50, NG90, LG90, and auNG for a genome of N bases
     \\  Reads the index beside a file, .zfi first, or the whole FASTA when there is none.
     \\  A file that fails is reported, and the others are still answered.
     \\
@@ -576,6 +577,7 @@ test "[cli] - [dispatch]: respects placement, values, repetition and help priori
         .{ .argv = &.{ binary, "get", "--error-format=json", "--error-format=text" }, .code = .@"usage.missing_argument", .json = false },
         .{ .argv = &.{ binary, "validate", "--custom-alphabet", "--error-format=json", "--schema", "bad" }, .code = .@"usage.invalid_option_value", .json = false },
         .{ .argv = &.{ binary, "get", "tests/data/simple.fasta", "--names", "--error-format=json" }, .code = .@"io.file_not_found", .json = false },
+        .{ .argv = &.{ binary, "stats", "--genome-size", "--error-format=json", "tests/data/simple.fasta" }, .code = .@"usage.invalid_option_value", .json = false },
         .{ .argv = &.{ binary, "stats", "--error-format=json", "--error-format=bad" }, .code = .@"usage.invalid_option_value", .json = false },
         .{ .argv = &.{ binary, "stats", "--error-format=json", "--error-formatting" }, .code = .@"usage.unknown_option" },
     };

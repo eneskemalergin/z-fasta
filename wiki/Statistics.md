@@ -65,7 +65,7 @@ Composition:
   lowercase: 4 4.00%
 ```
 
-[Which records count](#which-records-count) | [Lengths](#lengths) | [N50 and its relatives](#n50-and-its-relatives) | [Composition](#composition) | [Without an index](#without-an-index) | [Several files](#several-files) | [For scripts](#for-scripts) | [When the numbers do not add up](#when-the-numbers-do-not-add-up)
+[Which records count](#which-records-count) | [Lengths](#lengths) | [N50 and its relatives](#n50-and-its-relatives) | [Against a genome size](#against-a-genome-size) | [Composition](#composition) | [Without an index](#without-an-index) | [Several files](#several-files) | [For scripts](#for-scripts) | [When the numbers do not add up](#when-the-numbers-do-not-add-up)
 
 ## Which records count
 
@@ -93,6 +93,26 @@ N50 jumps when one contig crosses the mark. `aun` does not: it averages over eve
 ```math
 \mathrm{auN} = \frac{\sum_i \ell_i^2}{\sum_i \ell_i} = \frac{40^2 + 25^2 + 15^2 + 12^2 + 5^2 + 3^2}{100} = 26.28
 ```
+
+## Against a genome size
+
+N50 measures an assembly against itself, so one that lacks half of the genome can still have a good N50. `--genome-size N` measures it against the size you expect, in bases. If the genome behind `contigs.fa` had 120:
+
+```console
+$ z-fasta stats --genome-size 120 contigs.fa | sed -n '/^Genome size/,$p'
+Genome size:
+  genome_size: 120
+  span_ratio: 0.8333
+  ng50: 25
+  lg50: 2
+  ng90: n/a
+  lg90: n/a
+  aung: 21.90
+```
+
+The halfway point is now at 60 bases, still in the second contig. Ninety percent is at 108, and all six contigs together are 100, so there is no NG90. `aung` is the sum of squares from above, divided by 120.
+
+`span_ratio` is the length of all records over the genome size. It is not completeness: sequence that is in the file twice raises it, and repeats that were collapsed into one lower it. The size is your estimate, and `stats` takes it as it is, for every file on the line.
 
 ## Composition
 
