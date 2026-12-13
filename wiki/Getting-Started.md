@@ -110,6 +110,8 @@ Composition:
   u: 0 0.00%
   n: 0 0.00%
   iupac_ambiguous: 0 0.00%
+  gap: 0 0.00%
+  stop: 0 0.00%
   invalid: 0 0.00%
   gc: 43.59%
   gc_skew: 0.059

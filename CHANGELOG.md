@@ -41,6 +41,7 @@ Two changes need action:
   - **Every part has a check.** A damaged index stops with `index.checksum_mismatch`; one changed byte could give wrong bases.
   - **`validate --index`** compares a `.zfi` in file order, since it holds no names, and its table of names, its letters, and its runs of N as wholes. It takes up to 18% longer.
   - **Limits.** A FASTA up to 16 TiB, instead of 256, with sequences up to 1 TiB.
+- **Gaps and stops** (`stats`): `-` and `*` have lines of their own, `gap` and `stop`. Before, a gap counted as `invalid`, and so did a stop in a nucleotide file.
 - **Record count** (`stats`): the report calls it `records`, which was `indexed_records` before.
 - **`stats` reads no sequence with a `.zfi`.** The human genome takes 1.4 ms instead of 344, Swiss-Prot 11 ms instead of 138, and the transcripts 6 ms instead of 74. The report is the same. With a `.fai` it takes 11% to 34% less time.
 - **`get` with thousands of regions** takes 8% to 21% less time on files with many records, and up to 7% more on the human genome and proteome. With `--rc` it takes 38% to 47% less, because the index already says that a file holds only nucleotides.

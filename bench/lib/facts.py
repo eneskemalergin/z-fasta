@@ -125,7 +125,12 @@ def facts(path):
         yield f"l{share}", rank
     yield "aun", rounded(sum(length * length for length in lengths), total, 2)
     letter = lambda code: counts[ord(code)] + counts[ord(code.lower())]
-    if sum(map(letter, "ACGTUN" + AMBIGUOUS)) * 10 > total * 9:
+    gap, stop = counts[ord("-")], counts[ord("*")]
+    yield "gap", gap
+    yield "stop", stop
+    nucleotides = sum(map(letter, "ACGTUN" + AMBIGUOUS))
+    if nucleotides * 10 > (total - gap - stop) * 9 or total == gap + stop:
+        yield "invalid", total - gap - stop - nucleotides
         yield "type", "nucleotide"
         for code in "ACGTUN":
             yield code.lower(), letter(code)
@@ -139,7 +144,7 @@ def facts(path):
         yield "type", "protein"
         for field, code in AMINO.items():
             yield field, letter(code)
-        yield "stop", counts[ord("*")]
+        yield "invalid", total - gap - stop - sum(map(letter, AMINO.values()))
     yield "lowercase", sum(counts[ord("a") : ord("z") + 1])
 
 
@@ -169,8 +174,9 @@ def reported(tool, text, protein):
                 field = field.removeprefix("indexed_")
                 if field == "type":
                     value = value.split("_")[0]
-                if field not in ("path", "index", "size_bytes", "percent_denominator", "invalid", "stop"):
-                    yield field, value if field.endswith("_name") else value.split(" ")[0].rstrip("%"), 0
+                if field in ("path", "index", "size_bytes", "percent_denominator") or tool != "z-fasta" and field in ("gap", "stop", "invalid"):
+                    continue
+                yield field, value if field.endswith("_name") else value.split(" ")[0].rstrip("%"), 0
 
 
 def check(path, tool):

@@ -313,6 +313,8 @@ test "[cli] - [stats report]: renders the exact nucleotide report" {
         \\  u: 0 0.00%
         \\  n: 0 0.00%
         \\  iupac_ambiguous: 0 0.00%
+        \\  gap: 0 0.00%
+        \\  stop: 0 0.00%
         \\  invalid: 0 0.00%
         \\  gc: 55.56%
         \\  gc_skew: 0.000
@@ -356,6 +358,8 @@ test "[integration] - [stats report]: ZFI and FAI render identical mixed nucleot
         \\  u: 2 9.09%
         \\  n: 1 4.55%
         \\  iupac_ambiguous: 10 45.45%
+        \\  gap: 0 0.00%
+        \\  stop: 0 0.00%
         \\  invalid: 1 4.55%
         \\  gc: 40.00%
         \\  gc_skew: 0.000
@@ -406,6 +410,8 @@ test "[cli] - [stats report]: renders RNA and ambiguity-only nucleotide variants
             \\  u: 3 50.00%
             \\  n: 0 0.00%
             \\  iupac_ambiguous: 0 0.00%
+            \\  gap: 0 0.00%
+            \\  stop: 0 0.00%
             \\  invalid: 0 0.00%
             \\  gc: 33.33%
             \\  gc_skew: -1.000
@@ -428,6 +434,8 @@ test "[cli] - [stats report]: renders RNA and ambiguity-only nucleotide variants
             \\  u: 0 0.00%
             \\  n: 2 16.67%
             \\  iupac_ambiguous: 10 83.33%
+            \\  gap: 0 0.00%
+            \\  stop: 0 0.00%
             \\  invalid: 0 0.00%
             \\  gc: n/a
             \\  gc_skew: n/a
@@ -512,6 +520,7 @@ test "[cli] - [stats report]: renders the exact protein report" {
         \\  x_unknown: 0 0.00%
         \\  u_selenocysteine: 0 0.00%
         \\  o_pyrrolysine: 0 0.00%
+        \\  gap: 0 0.00%
         \\  stop: 0 0.00%
         \\  invalid: 0 0.00%
         \\  lowercase: 0 0.00%
@@ -568,6 +577,7 @@ test "[cli] - [stats report]: counts the complete protein alphabet and exception
         \\  x_unknown: 1 3.33%
         \\  u_selenocysteine: 1 3.33%
         \\  o_pyrrolysine: 1 3.33%
+        \\  gap: 0 0.00%
         \\  stop: 1 3.33%
         \\  invalid: 1 3.33%
         \\  lowercase: 2 6.67%
@@ -666,13 +676,13 @@ test "[cli] - [stats]: a gapped nucleotide alignment classifies as nucleotide" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const path = try support.writeFastaArtifact(allocator, "stats-gapped", ">al\nACGT--------ACGT--------\n");
+    const path = try support.writeFastaArtifact(allocator, "stats-gapped", ">al\nACGTACGTACGT--------ACGT------*?\n");
     defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
     const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{path});
     defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
-    try support.expectCliResult(allocator, &.{ ZFASTA_BIN, "index", path }, 0, "", try std.fmt.allocPrint(allocator, "wrote {s} (1 sequence)\n", .{zfi_path}));
+    try support.expectCliResult(allocator, &.{ ZFASTA_BIN, "index", path }, 0, "", try std.fmt.allocPrint(allocator, "wrote {s} (1 sequence)\nwarning: 1 symbol is not a nucleotide code. See where with: z-fasta validate {s}\n", .{ zfi_path, path }));
     const report = try runStatsAndCapture(allocator, path);
-    try std.testing.expect(std.mem.find(u8, report, "  type: nucleotide") != null);
+    for ([_][]const u8{ "  type: nucleotide", "\n  gap: 14 43.75%\n", "\n  stop: 1 3.13%\n", "\n  invalid: 1 3.13%\n" }) |line| try std.testing.expect(std.mem.find(u8, report, line) != null);
 }
 
 test "[integration] - [stats]: a .zfi answers without a look at the sequence, and must agree with itself" {

@@ -57,6 +57,8 @@ Composition:
   u: 0 0.00%
   n: 3 3.00%
   iupac_ambiguous: 0 0.00%
+  gap: 0 0.00%
+  stop: 0 0.00%
   invalid: 0 0.00%
   gc: 51.55%
   gc_skew: 0.040
@@ -100,9 +102,9 @@ The `type` line comes first, because it decides what follows. It is worked out f
 - Each percentage is a share of all symbols.
 - `gc` is a share of A, C, G, T, and U only, so runs of `N` do not dilute it. `ctg3` holds three N, and the report above counts them under `n`.
 - `gc_skew` is `(G - C) / (G + C)`.
-- `iupac_ambiguous` holds the other nucleotide codes, such as `R` and `Y`, and `invalid` everything that is no code at all, gaps included.
+- `iupac_ambiguous` holds the other nucleotide codes, such as `R` and `Y`. Gaps (`-`) and stops (`*`) have lines of their own, and `invalid` holds everything that is no code at all.
 
-For protein, the report lists the 20 standard residues, then the codes for ambiguous and rare ones, stops, and invalid symbols:
+For protein, the report lists the 20 standard residues, then the codes for ambiguous and rare ones, gaps, stops, and invalid symbols:
 
 <!-- file: protein.fa -->
 ```text
@@ -143,6 +145,7 @@ Composition:
   x_unknown: 0 0.00%
   u_selenocysteine: 0 0.00%
   o_pyrrolysine: 0 0.00%
+  gap: 0 0.00%
   stop: 0 0.00%
   invalid: 0 0.00%
   lowercase: 0 0.00%

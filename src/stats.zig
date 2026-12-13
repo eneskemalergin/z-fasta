@@ -111,13 +111,14 @@ const LengthSummary = struct {
 
 const NucleotideSummary = struct {
     type_name: []const u8,
-    categories: [8]u64,
+    categories: [10]u64,
     canonical: u64,
     gc_total: u64,
 };
 
 const ProteinSummary = struct {
     categories: [PROTEIN_FIELDS.len]u64,
+    gap: u64,
     stop: u64,
     invalid: u64,
 };
@@ -366,7 +367,9 @@ fn summarizeComposition(letters: *const fasta.Letters, total: u64, diag: *Diagno
         const canonical = [_]u64{ counts['A'], counts['C'], counts['G'], counts['T'], counts['U'] };
         var ambiguous: u128 = 0;
         for ("RYSWKMBDHV") |code| ambiguous += counts[code];
-        var assigned: u128 = ambiguous + counts['N'];
+        const gap = counts['-'];
+        const stop = counts['*'];
+        var assigned: u128 = ambiguous + counts['N'] + gap + stop;
         for (canonical) |count| assigned += count;
         if (assigned > total) return diag.consistency(.composition_accounting);
         const a, const c, const g, const t, const u = canonical;
@@ -379,20 +382,20 @@ fn summarizeComposition(letters: *const fasta.Letters, total: u64, diag: *Diagno
                 "nucleotide_u"
             else
                 "nucleotide",
-            .categories = .{ a, c, g, t, u, counts['N'], @intCast(ambiguous), @intCast(total - assigned) },
+            .categories = .{ a, c, g, t, u, counts['N'], @intCast(ambiguous), gap, stop, @intCast(total - assigned) },
             .canonical = a + c + g + t + u,
             .gc_total = g + c,
         } };
     }
 
     var categories: [PROTEIN_FIELDS.len]u64 = undefined;
-    var assigned: u128 = counts['*'];
+    var assigned: u128 = @as(u128, counts['-']) + counts['*'];
     for (PROTEIN_FIELDS, &categories) |field, *category| {
         category.* = counts[field.code];
         assigned += category.*;
     }
     if (assigned > total) return diag.consistency(.composition_accounting);
-    return .{ .protein = .{ .categories = categories, .stop = counts['*'], .invalid = @intCast(total - assigned) } };
+    return .{ .protein = .{ .categories = categories, .gap = counts['-'], .stop = counts['*'], .invalid = @intCast(total - assigned) } };
 }
 
 fn writeCountPercent(writer: *std.Io.Writer, key: []const u8, count: u64, total: u64) std.Io.Writer.Error!void {
@@ -403,7 +406,7 @@ fn writeCountPercent(writer: *std.Io.Writer, key: []const u8, count: u64, total:
 
 fn writeNucleotide(writer: *std.Io.Writer, summary: NucleotideSummary, total: u64, lowercase: u64) std.Io.Writer.Error!void {
     try writer.print("  type: {s}\n  percent_denominator: total_symbols\n", .{summary.type_name});
-    const keys = [_][]const u8{ "a", "c", "g", "t", "u", "n", "iupac_ambiguous", "invalid" };
+    const keys = [_][]const u8{ "a", "c", "g", "t", "u", "n", "iupac_ambiguous", "gap", "stop", "invalid" };
     for (keys, summary.categories) |key, count| try writeCountPercent(writer, key, count, total);
     if (summary.canonical == 0) {
         try writer.writeAll("  gc: n/a\n");
@@ -432,6 +435,7 @@ fn writeProtein(writer: *std.Io.Writer, summary: ProteinSummary, total: u64, low
     for (PROTEIN_FIELDS, summary.categories) |field, count| {
         try writeCountPercent(writer, field.key, count, total);
     }
+    try writeCountPercent(writer, "gap", summary.gap, total);
     try writeCountPercent(writer, "stop", summary.stop, total);
     try writeCountPercent(writer, "invalid", summary.invalid, total);
     try writeCountPercent(writer, "lowercase", lowercase, total);
