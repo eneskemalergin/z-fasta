@@ -203,6 +203,7 @@ pub const Argument = enum {
     max_name_memory,
     width,
     index,
+    table,
     read_buffer,
 };
 pub const Arguments = std.EnumSet(Argument);

@@ -112,14 +112,18 @@ const GET_EXAMPLES =
 
 const STATS_USAGE =
     \\Stats usage:
-    \\  z-fasta stats <file.fasta|->
-    \\  Reads the index beside the file, .zfi first, or the whole FASTA when there is none
+    \\  z-fasta stats [options] <file.fasta|->...
+    \\  --table      One tab-separated row for each file, under a header line
+    \\  --json       One JSON object for each file, on a line of its own
+    \\  Reads the index beside a file, .zfi first, or the whole FASTA when there is none.
+    \\  A file that fails is reported, and the others are still answered.
     \\
 ;
 
 const STATS_EXAMPLES =
     \\  z-fasta stats genome.fa                  Show stats with composition
     \\  zcat genome.fa.gz | z-fasta stats -      Show them for a compressed file
+    \\  z-fasta stats --table *.fa               Compare several files
     \\
 ;
 
@@ -453,16 +457,31 @@ fn runGetCmd(cli: *Cli) diagnostics.Error!u8 {
 }
 
 fn runStatsCmd(cli: *Cli) diagnostics.Error!u8 {
-    var path: ?[]const u8 = null;
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(command_allocator);
+    var options = stats.Options{ .producer_version = VERSION };
     while (cli.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return cli.stdout(commandHelp(STATS_USAGE, STATS_EXAMPLES));
+        const format: ?stats.Format = if (std.mem.eql(u8, arg, "--table")) .table else if (std.mem.eql(u8, arg, "--json")) .json else null;
+        if (format) |chosen| {
+            if (options.format != .text and options.format != chosen) return cli.fail(.{ .@"usage.conflicting_options" = .{ .arguments = .initMany(&.{ .table, .json }) } });
+            options.format = chosen;
+            continue;
+        }
         if (!std.mem.eql(u8, arg, "-")) try cli.positional(arg);
-        if (path != null) return cli.fail(.{ .@"usage.extra_argument" = .{ .argument = .fasta_path, .allowed_count = 1 } });
-        path = arg;
+        paths.append(command_allocator, arg) catch return cli.fail(.{ .@"resource.out_of_memory" = .{ .allocation_role = .requests } });
     }
-    const fasta_path = path orelse return cli.fail(.{ .@"usage.missing_argument" = .{ .argument = .fasta_path } });
-    try stats.runStats(command_allocator, cli.io, fasta_path, cli.failure);
-    return 0;
+    if (paths.items.len == 0) return cli.fail(.{ .@"usage.missing_argument" = .{ .argument = .fasta_path } });
+    var status: u8 = 0;
+    for (paths.items) |fasta_path| {
+        if (stats.runStats(command_allocator, cli.io, fasta_path, options, cli.failure)) {
+            options.follows_output = true;
+        } else |err| {
+            if (paths.items.len == 1 or cli.failure.primary().?.at.source == .stdout) return err;
+            status = reportFailure(cli.io, cli.format, cli.failure);
+        }
+    }
+    return status;
 }
 
 fn runValidateCmd(cli: *Cli) diagnostics.Error!u8 {

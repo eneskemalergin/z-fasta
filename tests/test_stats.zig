@@ -1,5 +1,6 @@
 //! Stats tests: type detection, exact reports, `.zfi` and `.fai` parity, and CLI failures.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const main = @import("main");
 const support = @import("support.zig");
@@ -18,11 +19,15 @@ fn countSymbols(symbols: []const u8) [256]u64 {
 }
 
 fn runStatsAndCapture(allocator: std.mem.Allocator, fasta_path: []const u8) ![]u8 {
+    return captureStats(allocator, &.{ ZFASTA_BIN, "stats", fasta_path });
+}
+
+fn captureStats(allocator: std.mem.Allocator, argv: []const []const u8) ![]u8 {
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
 
     const result = try std.process.run(allocator, threaded.io(), .{
-        .argv = &.{ ZFASTA_BIN, "stats", fasta_path },
+        .argv = argv,
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),
     });
@@ -172,7 +177,7 @@ test "[cli] - [stats]: rejects unknown options regardless of position" {
     try expectUnknownOptionRejected(allocator, &.{ ZFASTA_BIN, "stats", "--index-only", fasta }, "--index-only");
 }
 
-test "[cli] - [stats]: rejects invalid FASTA path counts" {
+test "[cli] - [stats]: rejects a missing path and a path that cannot be opened" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -182,12 +187,6 @@ test "[cli] - [stats]: rejects invalid FASTA path counts" {
         &.{ ZFASTA_BIN, "stats" },
         1,
         "error [usage.missing_argument] stats: A required argument is missing. argument=fasta_path\nhint: Correct the command arguments; use --help for accepted options.\n",
-    );
-    try expectCliFailure(
-        allocator,
-        &.{ ZFASTA_BIN, "stats", "tests/data/simple.fasta", "tests/data/single.fasta" },
-        1,
-        "error [usage.extra_argument] stats: Too many arguments. argument=fasta_path allowed_count=1\nhint: Correct the command arguments; use --help for accepted options.\n",
     );
     try expectCliFailure(
         allocator,
@@ -201,6 +200,96 @@ test "[cli] - [stats]: rejects invalid FASTA path counts" {
         1,
         "error [io.open_failed] stats: \"tests/data/simple.fasta/child\": Could not open the required input. cause=\"NotDir\"\nhint: Look at the file and the cause named above.\n",
     );
+}
+
+test "[cli] - [stats]: several files are answered in order, and a failure does not stop the others" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const first = "tests/data/simple.fasta";
+    const second = "tests/data/proteome.fasta";
+    const missing = "tests/data/definitely-missing-cli-failure.fasta";
+    const refusal = "error [io.file_not_found] stats: \"" ++ missing ++ "\": Required file was not found. cause=\"FileNotFound\"\nhint: Check the name and the folder.\n";
+
+    const reports = try std.mem.join(allocator, "\n", &.{ try runStatsAndCapture(allocator, first), try runStatsAndCapture(allocator, second) });
+    try support.expectCliSuccess(allocator, &.{ ZFASTA_BIN, "stats", first, second }, reports);
+    try support.expectCliResult(allocator, &.{ ZFASTA_BIN, "stats", missing, first, missing, second, missing }, 1, reports, refusal ** 3);
+    try support.expectCliResult(allocator, &.{ ZFASTA_BIN, "stats", "--table", missing, missing }, 1, "", refusal ** 2);
+    for ([_][]const u8{ "--table", "--json" }) |option| {
+        const both = try captureStats(allocator, &.{ ZFASTA_BIN, "stats", first, option, second });
+        try support.expectCliResult(allocator, &.{ ZFASTA_BIN, "stats", missing, first, second, option }, 1, both, refusal);
+    }
+}
+
+test "[cli] - [stats report]: the table has one header and one row for each file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const tabbed = try support.uniqueArtifactPath(allocator, "stats-tab\tname", "fa");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tabbed, .data = ">p\nMKVLN\n>n\nN\n" });
+    defer std.Io.Dir.cwd().deleteFile(io, tabbed) catch {};
+    const ambiguous = try support.writeFastaArtifact(allocator, "stats-table", ">r\nRYNN\n");
+    defer std.Io.Dir.cwd().deleteFile(io, ambiguous) catch {};
+    const table = try std.fmt.allocPrint(allocator, "path\ttype\trecords\ttotal_symbols\tshortest_length\tmean\tlongest_length\tn50\tl50\tgc\tn\n" ++
+        "tests/data/simple.fasta\tnucleotide_t\t2\t36\t12\t18\t24\t24\t1\t55.56\t0\n" ++
+        "{s}\tprotein\t2\t6\t1\t3\t5\t5\t1\tn/a\tn/a\n" ++
+        "{s}\tnucleotide\t1\t4\t4\t4\t4\t4\t1\tn/a\t2\n", .{ try std.mem.replaceOwned(u8, allocator, tabbed, "\t", "\\x09"), ambiguous });
+    try support.expectCliSuccess(allocator, &.{ ZFASTA_BIN, "stats", "--table", "tests/data/simple.fasta", tabbed, ambiguous }, table);
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "stats", "--table", "--json", "tests/data/simple.fasta" }, .@"usage.conflicting_options");
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "stats", "tests/data/simple.fasta", "--json", "--table" }, .@"usage.conflicting_options");
+}
+
+fn expectSameReport(allocator: std.mem.Allocator, report: []const u8, line: []const u8) !void {
+    const envelope = (try std.json.parseFromSliceLeaky(std.json.Value, allocator, line, .{})).object;
+    try std.testing.expect(envelope.get("accepted").?.bool);
+    try std.testing.expectEqualStrings("stats", envelope.get("operation").?.object.get("name").?.string);
+    const sections = envelope.get("stats").?.object;
+    var section: std.json.ObjectMap = undefined;
+    var compared: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, report, '\n');
+    while (lines.next()) |shown| {
+        errdefer std.debug.print("{s}\n", .{shown});
+        if (shown[0] != ' ') {
+            section = sections.get(try std.ascii.allocLowerString(allocator, shown[0 .. shown.len - 1])).?.object;
+            continue;
+        }
+        const colon = std.mem.find(u8, shown, ": ").?;
+        const key = shown[2..colon];
+        const text = shown[colon + 2 ..];
+        if (std.mem.eql(u8, key, "percent_denominator")) continue;
+        compared += 1;
+        switch (section.get(key).?) {
+            .null => try std.testing.expect(std.mem.eql(u8, text, "n/a") or std.mem.eql(u8, text, "none")),
+            .object => |name| try std.testing.expectEqualStrings(text, name.get("value").?.string),
+            .string => |value| if (std.mem.eql(u8, key, "index"))
+                try std.testing.expect(std.mem.endsWith(u8, text, value))
+            else
+                try std.testing.expectEqualStrings(std.mem.sliceTo(std.mem.sliceTo(text, ' '), '%'), value),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    var listed: usize = 0;
+    for (sections.values()) |value| listed += value.object.count();
+    try std.testing.expectEqual(listed, compared);
+}
+
+test "[cli] - [stats report]: JSON holds every value of the text, one object on a line" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const mixed = try writeSingleLineFaiFixture(allocator, "stats-json", "mixed", "acgtuACGTURYSWKMBDHVN?");
+    defer std.Io.Dir.cwd().deleteFile(io, mixed.fasta_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, mixed.fai_path) catch {};
+    const ambiguous = try support.writeFastaArtifact(allocator, "stats-json-ambiguous", ">r\nRYNN\n>s\nNNNNNNNNN\n");
+    defer std.Io.Dir.cwd().deleteFile(io, ambiguous) catch {};
+    const paths = [_][]const u8{ "tests/data/simple.fasta", "tests/data/proteome.fasta", mixed.fasta_path, ambiguous };
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(allocator, &.{ ZFASTA_BIN, "stats", "--json" });
+    try argv.appendSlice(allocator, &paths);
+    const output = try captureStats(allocator, argv.items);
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    for (paths) |path| try expectSameReport(allocator, try runStatsAndCapture(allocator, path), lines.next().?);
+    try std.testing.expectEqualStrings("", lines.rest());
 }
 
 test "[cli] - [stats]: rejects a FASTA without records" {
@@ -236,6 +325,28 @@ test "[cli] - [stats]: a file without an index and standard input get the report
         const piped = try std.mem.replaceOwned(u8, allocator, direct, try std.fmt.allocPrint(allocator, "  path: {s}\n", .{path}), "  path: stdin\n");
         try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "stats", "-" }, data, 0, piped, "");
     }
+}
+
+test "[cli] - [stats]: several pipes are read by their paths" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const linux = std.os.linux;
+    const sources = [_][]const u8{ "tests/data/simple.fasta", "tests/data/proteome.fasta" };
+    var pipes: [2][]const u8 = undefined;
+    var made: usize = 0;
+    defer for (pipes[0..made]) |path| std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    for (&pipes) |*path| {
+        path.* = try support.uniqueArtifactPath(allocator, "stats-pipe", "fa");
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, try allocator.dupeZ(u8, path.*), linux.S.IFIFO | 0o600, 0)));
+        made += 1;
+    }
+    const script = "cat \"$1\" > \"$3\" & cat \"$2\" > \"$4\" & exec \"$5\" stats --table \"$3\" \"$4\"";
+    const piped = try captureStats(allocator, &.{ "/bin/sh", "-c", script, "sh", sources[0], sources[1], pipes[0], pipes[1], ZFASTA_BIN });
+    var expected = try captureStats(allocator, &.{ ZFASTA_BIN, "stats", "--table", sources[0], sources[1] });
+    for (sources, pipes) |source, path| expected = try std.mem.replaceOwned(u8, allocator, expected, source, path);
+    try std.testing.expectEqualStrings(expected, piped);
 }
 
 test "[cli] - [stats]: a file without an index is refused where index refuses it" {
@@ -609,25 +720,27 @@ test "[failure] - [stats diagnostics]: retains final flush cause and resets oper
         }
     };
     var vtable = io.vtable.*;
-    vtable.operate = Fault.operate;
     const fault_io = std.Io{ .userdata = io.userdata, .vtable = &vtable };
-    var failure: diagnostics.Failure = undefined;
-    try std.testing.expectError(error.Io, stats.runStats(std.testing.allocator, fault_io, "tests/data/simple.fasta", &failure));
-    try std.testing.expectEqual(diagnostics.Code.@"io.flush_failed", failure.primary().?.code());
-    try std.testing.expectEqual(error.BrokenPipe, failure.primary().?.cause.?.zig);
-    try std.testing.expect(failure.work_complete and !failure.complete);
-    try std.testing.expectEqual(.failed, failure.outputs.stdout.final_flush);
-    try std.testing.expect(failure.outputs.stdout.may_be_partial);
-    try std.testing.expectError(error.Io, stats.runStats(std.testing.allocator, fault_io, "tests/data/stats-file-does-not-exist.fa", &failure));
-    try std.testing.expectEqual(diagnostics.Code.@"io.file_not_found", failure.primary().?.code());
-    try std.testing.expect(!failure.work_complete and !failure.complete);
-    try std.testing.expectEqual(.not_started, failure.outputs.stdout.state);
-    try std.testing.expectEqual(.not_attempted, failure.outputs.stdout.final_flush);
-    vtable.operate = Fault.discard;
-    try stats.runStats(std.testing.allocator, fault_io, "tests/data/simple.fasta", &failure);
-    try std.testing.expect(failure.work_complete and failure.complete);
-    try std.testing.expect(failure.primary() == null);
-    try std.testing.expectEqual(.succeeded, failure.outputs.stdout.final_flush);
+    for (std.enums.values(stats.Format)) |format| {
+        vtable.operate = Fault.operate;
+        var failure: diagnostics.Failure = undefined;
+        try std.testing.expectError(error.Io, stats.runStats(std.testing.allocator, fault_io, "tests/data/simple.fasta", .{ .format = format }, &failure));
+        try std.testing.expectEqual(diagnostics.Code.@"io.flush_failed", failure.primary().?.code());
+        try std.testing.expectEqual(error.BrokenPipe, failure.primary().?.cause.?.zig);
+        try std.testing.expect(failure.work_complete and !failure.complete);
+        try std.testing.expectEqual(.failed, failure.outputs.stdout.final_flush);
+        try std.testing.expect(failure.outputs.stdout.may_be_partial);
+        try std.testing.expectError(error.Io, stats.runStats(std.testing.allocator, fault_io, "tests/data/stats-file-does-not-exist.fa", .{ .format = format }, &failure));
+        try std.testing.expectEqual(diagnostics.Code.@"io.file_not_found", failure.primary().?.code());
+        try std.testing.expect(!failure.work_complete and !failure.complete);
+        try std.testing.expectEqual(.not_started, failure.outputs.stdout.state);
+        try std.testing.expectEqual(.not_attempted, failure.outputs.stdout.final_flush);
+        vtable.operate = Fault.discard;
+        try stats.runStats(std.testing.allocator, fault_io, "tests/data/simple.fasta", .{ .format = format }, &failure);
+        try std.testing.expect(failure.work_complete and failure.complete);
+        try std.testing.expect(failure.primary() == null);
+        try std.testing.expectEqual(.succeeded, failure.outputs.stdout.final_flush);
+    }
 }
 
 test "[cli] - [stats]: ties go to the first indexed record, and an out-of-order .fai reports the same values" {

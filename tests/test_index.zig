@@ -3771,7 +3771,6 @@ test "[failure] - [index]: a FIFO or a directory as the FASTA names its kind in 
             &.{ ZFASTA_BIN, "index", case.path },
             &.{ ZFASTA_BIN, "index", "--emit-fai", case.path },
             &.{ ZFASTA_BIN, "get", case.path, "a" },
-            &.{ ZFASTA_BIN, "stats", case.path },
             &.{ ZFASTA_BIN, "validate", "--index", case.path },
         }) |argv| try support.expectCliFailureCode(allocator, argv, .@"io.invalid_path");
         var failure: diagnostics.Failure = undefined;
@@ -3779,7 +3778,10 @@ test "[failure] - [index]: a FIFO or a directory as the FASTA names its kind in 
         try std.testing.expectError(error.Io, main.index_format.loadIndex(allocator, io, case.path, .automatic, .lookup_full_map, &failure));
         try std.testing.expectEqual(case.reason, failure.primary().?.details.@"io.invalid_path".reason);
     }
-    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "validate", directory }, .@"io.invalid_path");
+    for ([_][]const []const u8{
+        &.{ ZFASTA_BIN, "validate", directory },
+        &.{ ZFASTA_BIN, "stats", directory },
+    }) |argv| try support.expectCliFailureCode(allocator, argv, .@"io.invalid_path");
 }
 
 test "[failure] - [index]: every command refuses gzip input, with or without an index beside it" {

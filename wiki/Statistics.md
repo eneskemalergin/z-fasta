@@ -65,7 +65,7 @@ Composition:
   lowercase: 4 4.00%
 ```
 
-[Which records count](#which-records-count) | [Lengths](#lengths) | [N50 and its relatives](#n50-and-its-relatives) | [Composition](#composition) | [Without an index](#without-an-index) | [Using the report](#using-the-report)
+[Which records count](#which-records-count) | [Lengths](#lengths) | [N50 and its relatives](#n50-and-its-relatives) | [Composition](#composition) | [Without an index](#without-an-index) | [Several files](#several-files) | [For scripts](#for-scripts) | [When the numbers do not add up](#when-the-numbers-do-not-add-up)
 
 ## Which records count
 
@@ -186,16 +186,50 @@ A name that `get` cannot find stops both. In a list of more than 65,536 names, o
 
 Without an index, `stats` refuses what [`index` refuses](Indexing#damaged-files).
 
-## Using the report
+## Several files
 
-The report is made for reading. Its labels may change between versions, so a script that parses it should pin the version of z-fasta it was written for. For comparing two assemblies by eye, `diff` is enough:
+`stats` takes any number of files and prints one report after another. To put them side by side, `--table` makes one row of each:
 
-<!-- run: skip needs two assemblies, which the wiki does not ship -->
 ```console
-$ z-fasta stats assembly-a.fa > a.txt
-$ z-fasta stats assembly-b.fa > b.txt
-$ diff a.txt b.txt
+$ z-fasta stats --table contigs.fa protein.fa | column -t
+path        type          records  total_symbols  shortest_length  mean  longest_length  n50  l50  gc     n
+contigs.fa  nucleotide_t  6        100            3                16    40              25   2    51.55  3
+protein.fa  protein       1        30             30               30    30              30   1    n/a    n/a
 ```
+
+The columns are the labels of the report, and `gc` is in percent. A tab stands between them, so a spreadsheet opens the output as it is; `column` only lines it up for reading.
+
+Compressed files go in the same way, each through a pipe that bash opens for it. The pipes have no names worth showing, so the order says which file is which:
+
+```console
+$ gzip -k contigs.fa protein.fa
+$ z-fasta stats --table <(zcat contigs.fa.gz) <(zcat protein.fa.gz) | cut -f 2-4
+type	records	total_symbols
+nucleotide_t	6	100
+protein	1	30
+```
+
+A file that `stats` cannot read gets its message on standard error. The others are still answered, and the exit status is 1.
+
+## For scripts
+
+The text report is made for reading, and its labels may change between versions. `--json` prints one object for each file, on a line of its own, with the same sections and the same names:
+
+```console
+$ z-fasta stats --json contigs.fa | jq -c '.stats.nx'
+{"n50":"25","l50":"2","n90":"12","l90":"4","aun":"26.28"}
+$ z-fasta stats --json contigs.fa protein.fa | jq -r '[.stats.file.path.value, .stats.lengths.total_symbols] | @tsv'
+contigs.fa	100
+protein.fa	30
+```
+
+- Every number is a string, and a letter has its count alone, without the percentage.
+- `index` is `zfi` or `fai`, or `null` when `stats` read the whole file.
+- `gc` and `gc_skew` are `null` when there is nothing to divide by, as in a sequence of N.
+
+[Error diagnostics](Error-Diagnostics#reading-the-object) describes the object around `stats`, which every command shares.
+
+## When the numbers do not add up
 
 Before it prints, `stats` checks that the letters add up to the lengths. If they do not, the index does not fit the file, and it fails instead of reporting numbers that look right. With a `.zfi` the report describes the FASTA as it was indexed, so the rules for [stale indexes](Index-Formats#stale-indexes) hold here too.
 

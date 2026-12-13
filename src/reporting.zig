@@ -17,6 +17,12 @@ pub const Options = struct {
     accepted: bool = false,
     metrics: ?GetMetrics = null,
     validation: ?*const Validation = null,
+    stats: ?Body = null,
+};
+
+pub const Body = struct {
+    context: *const anyopaque,
+    write: *const fn (*const anyopaque, *std.json.Stringify) std.Io.Writer.Error!void,
 };
 
 pub const Validation = struct {
@@ -154,6 +160,10 @@ pub fn writeJson(writer: *std.Io.Writer, failure: *const diagnostics.Failure, op
     try field(&json, "accepted", options.accepted and failure.complete and !failure.has_primary);
     try json.objectField("validation");
     if (options.validation) |validation| try jsonValidation(&json, failure, validation) else try json.write(null);
+    if (options.stats) |stats| {
+        try json.objectField("stats");
+        try stats.write(stats.context, &json);
+    }
     try json.objectField("sources");
     try json.beginArray();
     const sources = sourceMask(failure);
@@ -433,6 +443,11 @@ fn jsonValue(json: *std.json.Stringify, failure: *const diagnostics.Failure, val
         .@"enum", .bool => try json.write(value),
         else => @compileError("diagnostic type requires an explicit JSON encoding: " ++ @typeName(T)),
     }
+}
+
+pub fn writeIdentifier(json: *std.json.Stringify, bytes: []const u8) std.Io.Writer.Error!void {
+    const shown = bytes[0..@min(bytes.len, diagnostics.PREVIEW_BYTES)];
+    return writeOpaque(json, shown, bytes.len, false, shown.len != bytes.len);
 }
 
 fn writeOpaque(json: *std.json.Stringify, bytes: []const u8, original: u128, lower_bound: bool, truncated: bool) std.Io.Writer.Error!void {
@@ -851,7 +866,7 @@ fn textHint(writer: *std.Io.Writer, failure: *const diagnostics.Failure, primary
         .@"io.file_not_found" => return writer.writeAll("Check the name and the folder."),
         .@"io.invalid_path" => |facts| return writer.writeAll(switch (facts.reason) {
             .directory => "Name a file, not a folder.",
-            .not_regular_file => "Name a file on disk. Only validate and stats read a pipe, as -.",
+            .not_regular_file => "Name a file on disk. Only validate and stats read a pipe.",
             else => actionText(.inspect_io),
         }),
         .@"input.unsupported_format" => if (isGzipName(failure)) "Decompress it first: gunzip -k " else return writer.writeAll("Decompress it first, for example with gunzip."),

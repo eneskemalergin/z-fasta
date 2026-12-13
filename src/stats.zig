@@ -2,8 +2,9 @@
 //! letters of the whole file, so only the headers of the shortest and longest records are read from
 //! the FASTA. With a `.fai`, each record's span is read once, in file order, through one fixed
 //! window; records listed out of file order are scanned after the stream, from the loaded index.
-//! Without an index, or from standard input, the scanner of `index` reads the FASTA once and gives
+//! Without an index, or from a pipe, the scanner of `index` reads the FASTA once and gives
 //! the same report as a `.zfi`. Names and the path are escaped, as diagnostics escape them.
+//! `describe` lists the values once, and a sink prints them as text, a table row, or JSON.
 
 const std = @import("std");
 
@@ -14,7 +15,15 @@ const platform = @import("platform.zig");
 const reporting = @import("reporting.zig");
 const diagnostics = @import("diagnostics");
 
-pub fn runStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, failure: *diagnostics.Failure) diagnostics.Error!void {
+pub const Format = enum { text, table, json };
+
+pub const Options = struct {
+    format: Format = .text,
+    follows_output: bool = false,
+    producer_version: ?[]const u8 = null,
+};
+
+pub fn runStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, options: Options, failure: *diagnostics.Failure) diagnostics.Error!void {
     failure.reset(.stats);
     failure.sources.set(.stdout, .{ .label = .{ .borrowed = "stdout" }, .kind = .stream });
     var diag = Diagnostics{ .failure = failure };
@@ -32,7 +41,7 @@ pub fn runStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8
             }
         }
     }
-    try writeComputedReport(&stdout_fw.interface, fasta_path, &computed, &diag);
+    try writeReport(&stdout_fw.interface, fasta_path, &computed, options, &diag);
     if (diagnostics.flushOutput(&stdout_fw, &failure.outputs.stdout)) |cause| return diag.fail(.{ .@"io.flush_failed" = {} }, .flush, .stdout, null, cause);
     failure.succeed();
 }
@@ -398,94 +407,193 @@ fn summarizeComposition(letters: *const fasta.Letters, total: u64, diag: *Diagno
     return .{ .protein = .{ .categories = categories, .gap = counts['-'], .stop = counts['*'], .invalid = @intCast(total - assigned) } };
 }
 
-fn writeCountPercent(writer: *std.Io.Writer, key: []const u8, count: u64, total: u64) std.Io.Writer.Error!void {
-    try writer.print("  {s}: {d} ", .{ key, count });
-    try writeFixedUnsigned(writer, @as(u128, count) * 100, total, 2);
-    try writer.writeAll("%\n");
+const Value = union(enum) {
+    count: u64,
+    share: u64,
+    fixed: Fixed,
+    percent: Fixed,
+    word: []const u8,
+    bytes: []const u8,
+    index: struct { path: []const u8, source: ?index_format.LoadedIndex.IndexSource },
+    unavailable,
+};
+
+const Fixed = struct { numerator: i128, denominator: u128, decimals: u8 };
+
+const Section = enum {
+    file,
+    lengths,
+    nx,
+    composition,
+
+    fn title(self: Section) []const u8 {
+        return switch (self) {
+            .file => "File",
+            .lengths => "Lengths",
+            .nx => "Nx",
+            .composition => "Composition",
+        };
+    }
+};
+
+fn describe(fasta_path: []const u8, computed: *const ComputedStats, sink: anytype) std.Io.Writer.Error!void {
+    const path = if (isStdin(fasta_path)) "stdin" else fasta_path;
+    const lengths = &computed.summary;
+    try sink.section(.file);
+    try sink.field("path", .{ .bytes = path });
+    try sink.field("index", .{ .index = .{ .path = path, .source = computed.source } });
+    try sink.field("size_bytes", .{ .count = computed.fasta_size });
+    try sink.section(.lengths);
+    try sink.field("records", .{ .count = lengths.record_count });
+    try sink.field("total_symbols", .{ .count = lengths.total_symbols });
+    try sink.field("shortest_length", .{ .count = lengths.shortest_length });
+    try sink.field("shortest_name", .{ .bytes = computed.shortest_name });
+    try sink.field("longest_length", .{ .count = lengths.longest_length });
+    try sink.field("longest_name", .{ .bytes = computed.longest_name });
+    try sink.field("mean", .{ .count = lengths.mean });
+    try sink.field("q1", .{ .count = lengths.q1 });
+    try sink.field("median", .{ .count = lengths.median });
+    try sink.field("q3", .{ .count = lengths.q3 });
+    try sink.field("range", .{ .count = lengths.range });
+    try sink.section(.nx);
+    try sink.field("n50", .{ .count = lengths.n50 });
+    try sink.field("l50", .{ .count = lengths.l50 });
+    try sink.field("n90", .{ .count = lengths.n90 });
+    try sink.field("l90", .{ .count = lengths.l90 });
+    try sink.field("aun", .{ .fixed = .{ .numerator = @intCast(lengths.aun_numerator), .denominator = lengths.total_symbols, .decimals = 2 } });
+    try sink.section(.composition);
+    try sink.field("type", .{ .word = switch (computed.composition) {
+        .nucleotide => |nucleotide| nucleotide.type_name,
+        .protein => "protein",
+    } });
+    try sink.field("percent_denominator", .{ .word = "total_symbols" });
+    switch (computed.composition) {
+        .nucleotide => |*nucleotide| try describeNucleotide(nucleotide, sink),
+        .protein => |*protein| {
+            inline for (PROTEIN_FIELDS, &protein.categories) |field, *count| try sink.field(field.key, .{ .share = count.* });
+            try sink.field("gap", .{ .share = protein.gap });
+            try sink.field("stop", .{ .share = protein.stop });
+            try sink.field("invalid", .{ .share = protein.invalid });
+        },
+    }
+    try sink.field("lowercase", .{ .share = computed.lowercase });
 }
 
-fn writeNucleotide(writer: *std.Io.Writer, summary: NucleotideSummary, total: u64, lowercase: u64) std.Io.Writer.Error!void {
-    try writer.print("  type: {s}\n  percent_denominator: total_symbols\n", .{summary.type_name});
+fn describeNucleotide(summary: *const NucleotideSummary, sink: anytype) std.Io.Writer.Error!void {
     const keys = [_][]const u8{ "a", "c", "g", "t", "u", "n", "iupac_ambiguous", "gap", "stop", "invalid" };
-    for (keys, summary.categories) |key, count| try writeCountPercent(writer, key, count, total);
-    if (summary.canonical == 0) {
-        try writer.writeAll("  gc: n/a\n");
-    } else {
-        try writer.writeAll("  gc: ");
-        try writeFixedUnsigned(writer, @as(u128, summary.gc_total) * 100, summary.canonical, 2);
-        try writer.writeAll("%\n");
+    for (keys, summary.categories) |key, count| try sink.field(key, .{ .share = count });
+    try sink.field("gc", if (summary.canonical == 0) .unavailable else .{ .percent = .{ .numerator = @as(i128, summary.gc_total) * 100, .denominator = summary.canonical, .decimals = 2 } });
+    const skew = @as(i128, summary.categories[2]) - @as(i128, summary.categories[1]);
+    try sink.field("gc_skew", if (summary.gc_total == 0) .unavailable else .{ .fixed = .{ .numerator = skew, .denominator = summary.gc_total, .decimals = 3 } });
+}
+
+fn writeValue(writer: *std.Io.Writer, value: Value) std.Io.Writer.Error!void {
+    switch (value) {
+        .count, .share => |count| try writer.print("{d}", .{count}),
+        .fixed, .percent => |fixed| try writeFixedSigned(writer, fixed.numerator, fixed.denominator, fixed.decimals),
+        .word => |word| try writer.writeAll(word),
+        .bytes => |bytes| try reporting.writeEscapedBytes(writer, bytes),
+        .index => |index| if (index.source) |source| {
+            try reporting.writeEscapedBytes(writer, index.path);
+            try writer.writeAll(if (source == .zfi) ".zfi" else ".fai");
+        } else try writer.writeAll("none"),
+        .unavailable => try writer.writeAll("n/a"),
     }
-    if (summary.gc_total == 0) {
-        try writer.writeAll("  gc_skew: n/a\n");
-    } else {
-        try writer.writeAll("  gc_skew: ");
-        try writeFixedSigned(
-            writer,
-            @as(i128, summary.categories[2]) - @as(i128, summary.categories[1]),
-            summary.gc_total,
-            3,
-        );
+}
+
+const TextSink = struct {
+    writer: *std.Io.Writer,
+    total: u64,
+    follows_output: bool,
+
+    fn section(self: *TextSink, next: Section) std.Io.Writer.Error!void {
+        if (self.follows_output) try self.writer.writeByte('\n');
+        self.follows_output = true;
+        try self.writer.print("{s}:\n", .{next.title()});
+    }
+
+    fn field(self: *TextSink, key: []const u8, value: Value) std.Io.Writer.Error!void {
+        try self.writer.print("  {s}: ", .{key});
+        try writeValue(self.writer, value);
+        if (value == .share) {
+            try self.writer.writeByte(' ');
+            try writeFixedSigned(self.writer, @as(i128, value.share) * 100, self.total, 2);
+        }
+        try self.writer.writeAll(if (value == .share or value == .percent) "%\n" else "\n");
+    }
+};
+
+const TableSink = struct {
+    const COLUMNS = [_][]const u8{ "type", "records", "total_symbols", "shortest_length", "mean", "longest_length", "n50", "l50", "gc", "n" };
+    const CELL_BYTES = 48;
+
+    writer: *std.Io.Writer,
+    cells: [COLUMNS.len][CELL_BYTES]u8 = undefined,
+    used: [COLUMNS.len]usize = @splat(0),
+
+    fn writeHead(writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeAll("path");
+        for (COLUMNS) |column| try writer.print("\t{s}", .{column});
         try writer.writeByte('\n');
     }
-    try writeCountPercent(writer, "lowercase", lowercase, total);
-}
 
-fn writeProtein(writer: *std.Io.Writer, summary: ProteinSummary, total: u64, lowercase: u64) std.Io.Writer.Error!void {
-    try writer.writeAll("  type: protein\n  percent_denominator: total_symbols\n");
-    for (PROTEIN_FIELDS, summary.categories) |field, count| {
-        try writeCountPercent(writer, field.key, count, total);
+    fn section(_: *TableSink, _: Section) std.Io.Writer.Error!void {}
+
+    fn field(self: *TableSink, key: []const u8, value: Value) std.Io.Writer.Error!void {
+        if (std.mem.eql(u8, key, "path")) return writeValue(self.writer, value);
+        for (COLUMNS, &self.cells, &self.used) |column, *cell, *used| {
+            if (!std.mem.eql(u8, key, column)) continue;
+            var writer = std.Io.Writer.fixed(cell);
+            try writeValue(&writer, value);
+            used.* = writer.end;
+        }
     }
-    try writeCountPercent(writer, "gap", summary.gap, total);
-    try writeCountPercent(writer, "stop", summary.stop, total);
-    try writeCountPercent(writer, "invalid", summary.invalid, total);
-    try writeCountPercent(writer, "lowercase", lowercase, total);
-}
 
-fn renderReport(
-    writer: *std.Io.Writer,
+    fn finish(self: *TableSink) std.Io.Writer.Error!void {
+        for (&self.cells, self.used) |*cell, used| try self.writer.print("\t{s}", .{if (used == 0) "n/a" else cell[0..used]});
+        try self.writer.writeByte('\n');
+    }
+};
+
+const JsonSink = struct {
     fasta_path: []const u8,
-    index_extension: ?[]const u8,
-    fasta_size: u64,
-    summary: LengthSummary,
-    shortest_name: []const u8,
-    longest_name: []const u8,
-    lowercase: u64,
-    composition: CompositionSummary,
-) std.Io.Writer.Error!void {
-    const label = if (isStdin(fasta_path)) "stdin" else fasta_path;
-    try writer.writeAll("File:\n  path: ");
-    try reporting.writeEscapedBytes(writer, label);
-    try writer.writeAll("\n  index: ");
-    if (index_extension) |extension| {
-        try reporting.writeEscapedBytes(writer, label);
-        try writer.writeAll(extension);
-    } else try writer.writeAll("none");
-    try writer.print("\n  size_bytes: {d}\n\n", .{fasta_size});
-    try writer.print("Lengths:\n  records: {d}\n  total_symbols: {d}\n  shortest_length: {d}\n  shortest_name: ", .{ summary.record_count, summary.total_symbols, summary.shortest_length });
-    try reporting.writeEscapedBytes(writer, shortest_name);
-    try writer.print("\n  longest_length: {d}\n  longest_name: ", .{summary.longest_length});
-    try reporting.writeEscapedBytes(writer, longest_name);
-    try writer.print(
-        "\n  mean: {d}\n  q1: {d}\n  median: {d}\n  q3: {d}\n  range: {d}\n\n",
-        .{
-            summary.mean,
-            summary.q1,
-            summary.median,
-            summary.q3,
-            summary.range,
-        },
-    );
-    try writer.print(
-        "Nx:\n  n50: {d}\n  l50: {d}\n  n90: {d}\n  l90: {d}\n  aun: ",
-        .{ summary.n50, summary.l50, summary.n90, summary.l90 },
-    );
-    try writeFixedUnsigned(writer, summary.aun_numerator, summary.total_symbols, 2);
-    try writer.writeAll("\n\nComposition:\n");
-    switch (composition) {
-        .nucleotide => |nucleotide| try writeNucleotide(writer, nucleotide, summary.total_symbols, lowercase),
-        .protein => |protein| try writeProtein(writer, protein, summary.total_symbols, lowercase),
+    computed: *const ComputedStats,
+
+    const Fields = struct {
+        json: *std.json.Stringify,
+        is_open: bool = false,
+
+        fn section(self: *Fields, next: Section) std.Io.Writer.Error!void {
+            if (self.is_open) try self.json.endObject();
+            self.is_open = true;
+            try self.json.objectField(@tagName(next));
+            try self.json.beginObject();
+        }
+
+        fn field(self: *Fields, key: []const u8, value: Value) std.Io.Writer.Error!void {
+            if (std.mem.eql(u8, key, "percent_denominator")) return;
+            try self.json.objectField(key);
+            var number: [TableSink.CELL_BYTES]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&number);
+            switch (value) {
+                .bytes => |bytes| return reporting.writeIdentifier(self.json, bytes),
+                .index => |index| return if (index.source) |source| self.json.write(@tagName(source)) else self.json.write(null),
+                .unavailable => return self.json.write(null),
+                else => try writeValue(&writer, value),
+            }
+            try self.json.write(writer.buffered());
+        }
+    };
+
+    fn write(context: *const anyopaque, json: *std.json.Stringify) std.Io.Writer.Error!void {
+        const self: *const JsonSink = @ptrCast(@alignCast(context));
+        try json.beginObject();
+        var fields = Fields{ .json = json };
+        try describe(self.fasta_path, self.computed, &fields);
+        try json.endObject();
+        try json.endObject();
     }
-}
+};
 
 const ComputedStats = struct {
     summary: LengthSummary,
@@ -506,8 +614,14 @@ fn isStdin(fasta_path: []const u8) bool {
     return std.mem.eql(u8, fasta_path, "-");
 }
 
+fn cannotHaveIndex(io: std.Io, fasta_path: []const u8) bool {
+    if (isStdin(fasta_path)) return true;
+    const stat = std.Io.Dir.cwd().statFile(io, fasta_path, .{}) catch return false;
+    return stat.kind != .file;
+}
+
 fn computeStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, computed: *ComputedStats, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
-    if (isStdin(fasta_path)) return computeWithoutIndex(allocator, io, fasta_path, computed, buffer, diag);
+    if (cannotHaveIndex(io, fasta_path)) return computeWithoutIndex(allocator, io, fasta_path, computed, buffer, diag);
     const stream = allocator.create(index_format.EntryStream) catch return diag.oom(.reader_buffer);
     defer allocator.destroy(stream);
     const unblamed = diag.failure.*;
@@ -593,6 +707,8 @@ fn computeWithoutIndex(allocator: std.mem.Allocator, io: std.Io, fasta_path: []c
     diag.failure.sources.set(.fasta, if (from_stdin) .{ .label = .{ .borrowed = "stdin" }, .kind = .stream } else .{ .label = .{ .borrowed = fasta_path }, .kind = .path });
     const file = if (from_stdin) std.Io.File.stdin() else platform.openWithoutWaiting(io, fasta_path) catch |err| return diag.fail(diagnostics.openFailure(err), .open, .fasta, null, err);
     defer if (!from_stdin) file.close(io);
+    const stat = file.stat(io) catch |err| return diag.fail(.{ .@"io.stat_failed" = {} }, .stat, .fasta, null, err);
+    if (stat.kind == .directory) return diag.fail(.{ .@"io.invalid_path" = .{ .reason = .directory } }, .stat, .fasta, null, null);
     const counter = allocator.create(fasta.LetterCounter) catch return diag.oom(.reader_buffer);
     defer allocator.destroy(counter);
     counter.* = .{ .allocator = allocator };
@@ -662,10 +778,6 @@ fn scanOutOfOrder(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const 
     diag.record = null;
 }
 
-fn writeComputedReport(writer: *std.Io.Writer, fasta_path: []const u8, computed: *const ComputedStats, diag: *Diagnostics) diagnostics.Error!void {
-    try writeReport(writer, fasta_path, if (computed.source) |source| if (source == .zfi) ".zfi" else ".fai" else null, computed.fasta_size, computed.summary, computed.shortest_name, computed.longest_name, computed.lowercase, computed.composition, diag);
-}
-
 fn checkTotal(indexed: u64, observed: u64, diag: *Diagnostics) diagnostics.Error!void {
     if (observed != indexed) return diag.fail(.{ .@"pair.total_length_mismatch" = .{
         .indexed_total = indexed,
@@ -673,12 +785,31 @@ fn checkTotal(indexed: u64, observed: u64, diag: *Diagnostics) diagnostics.Error
     } }, .scan, if (diag.index_source == .zfi) .zfi else .fasta, null, null);
 }
 
-fn writeReport(writer: *std.Io.Writer, fasta_path: []const u8, extension: ?[]const u8, size: u64, summary: LengthSummary, shortest: []const u8, longest: []const u8, lowercase: u64, composition: CompositionSummary, diag: *Diagnostics) diagnostics.Error!void {
+fn writeReport(writer: *std.Io.Writer, fasta_path: []const u8, computed: *const ComputedStats, options: Options, diag: *Diagnostics) diagnostics.Error!void {
     const output = if (diag.output_source == .stdout) &diag.failure.outputs.stdout else &diag.failure.outputs.file;
     output.state = .streaming;
     output.may_be_partial = true;
-    renderReport(writer, fasta_path, extension, size, summary, shortest, longest, lowercase, composition) catch |err|
-        return diag.fail(.{ .@"io.write_failed" = {} }, .write, diag.output_source, null, err);
+    renderReport(writer, fasta_path, computed, options, diag.failure) catch |err| return diag.fail(.{ .@"io.write_failed" = {} }, .write, diag.output_source, null, err);
+}
+
+fn renderReport(writer: *std.Io.Writer, fasta_path: []const u8, computed: *const ComputedStats, options: Options, failure: *diagnostics.Failure) std.Io.Writer.Error!void {
+    switch (options.format) {
+        .text => {
+            var sink = TextSink{ .writer = writer, .total = computed.summary.total_symbols, .follows_output = options.follows_output };
+            try describe(fasta_path, computed, &sink);
+        },
+        .table => {
+            if (!options.follows_output) try TableSink.writeHead(writer);
+            var sink = TableSink{ .writer = writer };
+            try describe(fasta_path, computed, &sink);
+            try sink.finish();
+        },
+        .json => {
+            failure.succeed();
+            const body = JsonSink{ .fasta_path = fasta_path, .computed = computed };
+            try reporting.writeJson(writer, failure, .{ .version = options.producer_version, .accepted = true, .stats = .{ .context = &body, .write = JsonSink.write } });
+        },
+    }
 }
 
 const STATS_READ_BUFFER_BYTES: usize = 256 * 1024;
@@ -764,7 +895,7 @@ fn checkStatsAllocationFailure(allocator: std.mem.Allocator, path: []const u8, s
     };
     defer computed.deinit(allocator);
     var writer = std.Io.Writer.fixed(buffer[0..8192]);
-    try writeComputedReport(&writer, path, &computed, &diag);
+    try writeReport(&writer, path, &computed, .{}, &diag);
     try std.testing.expect(failure.work_complete and !failure.complete);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "Composition:\n") != null);
 }
@@ -1077,9 +1208,6 @@ test "[unit] - [stats report]: rounds fixed decimals exactly" {
 }
 
 test "[failure] - [stats report]: propagates a full destination" {
-    var failure: diagnostics.Failure = undefined;
-    failure.reset(.stats);
-    var diag = Diagnostics{ .failure = &failure };
     const summary = LengthSummary{
         .record_count = 1,
         .total_symbols = 4,
@@ -1100,28 +1228,21 @@ test "[failure] - [stats report]: propagates a full destination" {
     };
     var letters = fasta.Letters{};
     letters.counts['A'] = 4;
-    var buffer: [1]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
+    for (std.enums.values(Format)) |format| {
+        var failure: diagnostics.Failure = undefined;
+        failure.reset(.stats);
+        var diag = Diagnostics{ .failure = &failure };
+        var name = "x".*;
+        const computed = ComputedStats{ .summary = summary, .lowercase = 0, .composition = try summarizeComposition(&letters, 4, &diag), .shortest_name = &name, .longest_name = &name, .fasta_size = 8, .source = .zfi };
+        var buffer: [1]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
 
-    try std.testing.expectError(
-        error.Io,
-        writeReport(
-            &writer,
-            "x.fa",
-            ".zfi",
-            8,
-            summary,
-            "x",
-            "x",
-            0,
-            try summarizeComposition(&letters, 4, &diag),
-            &diag,
-        ),
-    );
-    try std.testing.expectEqual(diagnostics.Code.@"io.write_failed", failure.primary().?.code());
-    try std.testing.expectEqual(error.WriteFailed, failure.primary().?.cause.?.zig);
-    try std.testing.expect(failure.outputs.stdout.may_be_partial);
-    try std.testing.expectEqual(.not_attempted, failure.outputs.stdout.final_flush);
+        try std.testing.expectError(error.Io, writeReport(&writer, "x.fa", &computed, .{ .format = format }, &diag));
+        try std.testing.expectEqual(diagnostics.Code.@"io.write_failed", failure.primary().?.code());
+        try std.testing.expectEqual(error.WriteFailed, failure.primary().?.cause.?.zig);
+        try std.testing.expect(failure.outputs.stdout.may_be_partial and !failure.complete);
+        try std.testing.expectEqual(.not_attempted, failure.outputs.stdout.final_flush);
+    }
 }
 
 test "[failure] - [stats composition]: rejects letters that do not fit the total" {

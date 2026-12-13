@@ -26,7 +26,7 @@ I built z-fasta around the four FASTA jobs I use most. One CLI, also usable as a
 - `index`: Build the default `.zfi` index or emit a samtools-compatible `.fai` for representable FASTA.
 - `get`: Extract records, regions, names files, or BED intervals with optional strand and orientation transforms.
 - `validate`: Check structure, identifiers, alphabet, and layout in one streaming pass, compare with an index, or write a repaired copy.
-- `stats`: Report length, Nx, and DNA, RNA, or protein statistics at once from the index, or in one pass over a FASTA or a pipe.
+- `stats`: Report length, Nx, and DNA, RNA, or protein statistics at once from the index, or in one pass over a FASTA or a pipe, as text, a table, or JSON.
 - [Zig package](https://github.com/eneskemalergin/z-fasta/wiki/Library): `IndexedReader`, `RecordReader`, and `validation` give other Zig programs the same rules without the CLI.
 
 z-fasta accepts uncompressed FASTA and writes FASTA or reports. It does not handle gzip or BGZF; for FASTQ, see [z-fastq](https://github.com/eneskemalergin/z-fastq).

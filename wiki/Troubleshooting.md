@@ -103,7 +103,7 @@ The message gives the row and the column.
 
 ### The path is not a file
 
-`io.invalid_path`: the path is a folder, or a pipe where z-fasta needs a file. `index` and `get` jump around in the FASTA, which a pipe cannot do. `validate` and `stats` read a pipe when the name is `-`.
+`io.invalid_path`: the path is a folder, or a pipe where z-fasta needs a file. `index` and `get` jump around in the FASTA, which a pipe cannot do. `validate` and `stats` can read one.
 
 ### The file changed while it was read
 

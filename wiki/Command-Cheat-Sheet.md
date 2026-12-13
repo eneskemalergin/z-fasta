@@ -5,11 +5,11 @@ Every command, option, and exit status on one page. The command pages explain th
 ```text
 z-fasta index    [--emit-fai] FASTA
 z-fasta get      FASTA [options] REGION...  |  --names FILE  |  --bed FILE
-z-fasta stats    FASTA
+z-fasta stats    [options] FASTA...
 z-fasta validate [options] FASTA
 ```
 
-Options may come before or after the FASTA. `-` reads standard input as the FASTA of `validate` and as the file of `--names` and `--bed`.
+Options may come before or after the FASTA. `-` reads standard input as the FASTA of `validate` and `stats`, and as the file of `--names` and `--bed`.
 
 ## index
 
@@ -62,7 +62,12 @@ Options may come before or after the FASTA. `-` reads standard input as the FAST
 
 [Statistics](Statistics)
 
-- `z-fasta stats genome.fa` prints one report. It has no options of its own.
+`z-fasta stats genome.fa` prints one report, from the index beside the file or from the file itself. Several files give several reports.
+
+| Option    | Effect                                     |
+| --------- | ------------------------------------------ |
+| `--table` | one tab-separated row for each file        |
+| `--json`  | one JSON object for each file, on one line |
 
 ## Every command
 

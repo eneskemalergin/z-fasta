@@ -78,7 +78,7 @@ $ z-fasta get example.fa chr1 --summary --error-format=json 2>&1 >/dev/null | jq
 }
 ```
 
-`validate --json` prints the same kind of object to standard output, with the report under `validation` ([Validation and repair](Validation-and-Repair#for-scripts)).
+`validate --json` and `stats --json` print the same kind of object to standard output, with the report under [`validation`](Validation-and-Repair#for-scripts) or [`stats`](Statistics#for-scripts).
 
 If the option itself is misspelled, z-fasta cannot know which form you wanted, and answers in text. A full disk or a closed pipe can also stop a report from arriving, so treat a missing object together with a nonzero status as a failure, not as success.
 

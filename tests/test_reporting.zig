@@ -224,7 +224,7 @@ test "[unit] - [reporting]: a common mistake has a hint of its own" {
     const cases = [_]Case{
         .{ .details = .{ .@"io.file_not_found" = {} }, .hint = "Check the name and the folder." },
         .{ .details = .{ .@"io.invalid_path" = .{ .reason = .directory } }, .hint = "Name a file, not a folder." },
-        .{ .details = .{ .@"io.invalid_path" = .{ .reason = .not_regular_file } }, .hint = "Name a file on disk. Only validate and stats read a pipe, as -." },
+        .{ .details = .{ .@"io.invalid_path" = .{ .reason = .not_regular_file } }, .hint = "Name a file on disk. Only validate and stats read a pipe." },
         .{ .details = .{ .@"io.invalid_path" = .{ .reason = .too_long } }, .hint = "Look at the file and the cause named above." },
         .{ .details = .{ .@"input.unsupported_format" = .{ .detected = .gzip } }, .hint = "Decompress it first: gunzip -k a.fa.gz", .path = "a.fa.gz" },
         .{ .details = .{ .@"input.unsupported_format" = .{ .detected = .gzip } }, .hint = "Decompress it first, for example with gunzip." },

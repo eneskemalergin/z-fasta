@@ -47,8 +47,11 @@ const HELP_STDOUT =
     \\  Positional regions: max 1024 per invocation. Names and BED input stream.
     \\
     \\Stats usage:
-    \\  z-fasta stats <file.fasta|->
-    \\  Reads the index beside the file, .zfi first, or the whole FASTA when there is none
+    \\  z-fasta stats [options] <file.fasta|->...
+    \\  --table      One tab-separated row for each file, under a header line
+    \\  --json       One JSON object for each file, on a line of its own
+    \\  Reads the index beside a file, .zfi first, or the whole FASTA when there is none.
+    \\  A file that fails is reported, and the others are still answered.
     \\
     \\Validate usage:
     \\  z-fasta validate [options] <file.fasta|->
@@ -75,6 +78,7 @@ const HELP_STDOUT =
     \\  z-fasta get genome.fa --bed regions.bed --strand-aware --summary
     \\  z-fasta stats genome.fa                  Show stats with composition
     \\  zcat genome.fa.gz | z-fasta stats -      Show them for a compressed file
+    \\  z-fasta stats --table *.fa               Compare several files
     \\  z-fasta validate genome.fa               Check FASTA validity
     \\  z-fasta validate --json genome.fa
     \\
