@@ -460,8 +460,10 @@ fn runGetCmd(cli: *Cli) diagnostics.Error!u8 {
 }
 
 fn runStatsCmd(cli: *Cli) diagnostics.Error!u8 {
+    var on_stack = std.heap.stackFallback(1024, command_allocator);
+    const allocator = on_stack.get();
     var paths: std.ArrayList([]const u8) = .empty;
-    defer paths.deinit(command_allocator);
+    defer paths.deinit(allocator);
     var options = stats.Options{ .producer_version = VERSION };
     while (cli.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return cli.stdout(commandHelp(STATS_USAGE, STATS_EXAMPLES));
@@ -480,7 +482,7 @@ fn runStatsCmd(cli: *Cli) diagnostics.Error!u8 {
             continue;
         }
         if (!std.mem.eql(u8, arg, "-")) try cli.positional(arg);
-        paths.append(command_allocator, arg) catch return cli.fail(.{ .@"resource.out_of_memory" = .{ .allocation_role = .requests } });
+        paths.append(allocator, arg) catch return cli.fail(.{ .@"resource.out_of_memory" = .{ .allocation_role = .requests } });
     }
     if (paths.items.len == 0) return cli.fail(.{ .@"usage.missing_argument" = .{ .argument = .fasta_path } });
     var status: u8 = 0;

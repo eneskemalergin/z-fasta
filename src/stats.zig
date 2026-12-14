@@ -1,9 +1,9 @@
-//! Computes `z-fasta stats`. Record lengths are kept, one number each. A `.zfi` gives them and the
-//! letters of the whole file, so only the headers of the shortest and longest records are read from
-//! the FASTA. With a `.fai`, each record's span is read once, in file order, through one fixed
-//! window; records listed out of file order are scanned after the stream, from the loaded index.
-//! Without an index, or from a pipe, the scanner of `index` reads the FASTA once and gives
-//! the same report as a `.zfi`. Names and the path are escaped, as diagnostics escape them.
+//! Computes `z-fasta stats` in memory that does not grow with the number of records: lengths are
+//! counted, not kept, and gaps are split while they are read. A `.zfi` gives the lengths, the
+//! letters, and the runs of N, so only the headers of the shortest and longest records are read
+//! from the FASTA. With a `.fai`, each record's span is read once, in the order of its rows.
+//! Without an index, or from a pipe, the scanner of `index` reads the FASTA once and gives the
+//! same report as a `.zfi`. Names and the path are escaped, as diagnostics escape them.
 //! `describe` lists the values once, and a sink prints them as text, a table row, or JSON.
 
 const std = @import("std");
@@ -107,21 +107,28 @@ const Diagnostics = struct {
 };
 
 const LengthSummary = struct {
-    record_count: usize,
-    total_symbols: u64,
-    shortest_length: u64,
-    longest_length: u64,
-    shortest_ordinal: usize,
-    longest_ordinal: usize,
-    mean: u64,
-    q1: u64,
-    median: u64,
-    q3: u64,
-    range: u64,
-    nx: Marks,
-    ngx: Marks,
-    aun_numerator: u128,
+    count: u64 = 0,
+    total: u64 = 0,
+    shortest: u64 = 0,
+    longest: u64 = 0,
+    mean: u64 = 0,
+    q1: u64 = 0,
+    median: u64 = 0,
+    q3: u64 = 0,
+    nx: Marks = .{},
+    ngx: Marks = .{},
+    squares: u128 = 0,
+    at_least: [SIZE_MARKS.len]Tally = @splat(.{}),
 };
+
+const SIZE_MARKS = [_]u32{ 1_000, 5_000, 10_000, 25_000, 50_000 };
+
+const Tally = struct {
+    count: u64 = 0,
+    symbols: u64 = 0,
+};
+
+const Counted = struct { length: u64, count: u64 };
 
 const Marks = struct {
     n50: ?u64 = null,
@@ -129,25 +136,32 @@ const Marks = struct {
     n90: ?u64 = null,
     l90: ?u64 = null,
 
-    fn of(comptime T: type, sorted: []const T, size: u64) Marks {
+    fn of(ascending: []const Counted, size: u64) Marks {
         const half = (@as(u128, size) * 50 + 99) / 100;
         const most = (@as(u128, size) * 90 + 99) / 100;
         var marks = Marks{};
         var seen: u128 = 0;
-        for (1..sorted.len + 1) |rank| {
-            const length = sorted[sorted.len - rank];
-            seen += length;
-            if (marks.l50 == null and seen >= half) {
-                marks.n50 = length;
-                marks.l50 = rank;
+        var rank: u64 = 0;
+        var descending = std.mem.reverseIterator(ascending);
+        while (descending.next()) |step| {
+            const symbols = @as(u128, step.length) * step.count;
+            if (marks.l50 == null and seen + symbols >= half) {
+                marks.n50 = step.length;
+                marks.l50 = rank + recordsFor(half - seen, step.length);
             }
-            if (seen >= most) {
-                marks.n90 = length;
-                marks.l90 = rank;
+            if (seen + symbols >= most) {
+                marks.n90 = step.length;
+                marks.l90 = rank + recordsFor(most - seen, step.length);
                 break;
             }
+            seen += symbols;
+            rank += step.count;
         }
         return marks;
+    }
+
+    fn recordsFor(symbols: u128, length: u64) u64 {
+        return @intCast((symbols + length - 1) / length);
     }
 };
 
@@ -204,153 +218,190 @@ const PROTEIN_FIELDS = [_]ProteinField{
     .{ .key = "o_pyrrolysine", .code = 'O' },
 };
 
-fn medianSorted(comptime T: type, values: []const T) u64 {
-    const middle = values.len / 2;
-    if (values.len % 2 == 1) return values[middle];
-    const lower: u64 = values[middle - 1];
-    return lower + (values[middle] - lower) / 2;
-}
-
 const Lengths = struct {
-    narrow: std.ArrayList(u32) = .empty,
-    wide: std.ArrayList(u64) = .empty,
+    allocator: std.mem.Allocator,
+    short: ?*[SHORT]u64 = null,
+    recent: std.ArrayList(u64) = .empty,
+    counted: std.ArrayList(Counted) = .empty,
+    count: u64 = 0,
+    total: u128 = 0,
 
-    fn deinit(self: *Lengths, allocator: std.mem.Allocator) void {
-        self.narrow.deinit(allocator);
-        self.wide.deinit(allocator);
+    const SHORT = 4096;
+    const FEW = 2048;
+    const RECENT = 32 * 1024;
+
+    fn deinit(self: *Lengths) void {
+        if (self.short) |short| self.allocator.destroy(short);
+        self.recent.deinit(self.allocator);
+        self.counted.deinit(self.allocator);
     }
 
-    fn len(self: *const Lengths) usize {
-        return self.narrow.items.len + self.wide.items.len;
+    inline fn add(self: *Lengths, length: u64) error{OutOfMemory}!void {
+        return self.addBlock(&.{length});
     }
 
-    fn at(self: *const Lengths, ordinal: usize) u64 {
-        return if (self.wide.items.len != 0) self.wide.items[ordinal] else self.narrow.items[ordinal];
-    }
-
-    fn sort(self: *Lengths) void {
-        sortKeys(u32, self.narrow.items);
-        sortKeys(u64, self.wide.items);
-    }
-
-    fn marks(self: *const Lengths, size: u64) Marks {
-        return if (self.wide.items.len != 0) .of(u64, self.wide.items, size) else .of(u32, self.narrow.items, size);
-    }
-
-    inline fn append(self: *Lengths, allocator: std.mem.Allocator, length: u64, diag: *Diagnostics) diagnostics.Error!void {
-        if (length > std.math.maxInt(u32) or self.wide.items.len != 0 or self.narrow.items.len == self.narrow.capacity) return self.appendAndGrow(allocator, length, diag);
-        self.narrow.appendAssumeCapacity(@intCast(length));
-    }
-
-    fn appendAndGrow(self: *Lengths, allocator: std.mem.Allocator, length: u64, diag: *Diagnostics) diagnostics.Error!void {
-        if (self.wide.items.len == 0) {
-            if (std.math.cast(u32, length)) |narrow| {
-                self.narrow.append(allocator, narrow) catch return diag.oom(.lengths);
-                return;
-            }
-            self.wide.ensureTotalCapacityPrecise(allocator, self.narrow.items.len + 1) catch return diag.oom(.lengths);
-            for (self.narrow.items) |value| self.wide.appendAssumeCapacity(value);
-            self.narrow.clearAndFree(allocator);
+    inline fn addBlock(self: *Lengths, block: []const u64) error{OutOfMemory}!void {
+        const short = self.short orelse try self.keepFew(block) orelse return;
+        var total: u128 = 0;
+        for (block) |length| {
+            total += length;
+            if (length < SHORT) short[@intCast(length)] += 1 else try self.addLong(length);
         }
-        self.wide.append(allocator, length) catch return diag.oom(.lengths);
+        self.total += total;
+        self.count += block.len;
     }
 
-    fn appendBlock(self: *Lengths, allocator: std.mem.Allocator, block: []const u64, diag: *Diagnostics) diagnostics.Error!void {
-        var bits: u64 = 0;
-        for (block) |length| bits |= length;
-        if (self.wide.items.len != 0 or bits > std.math.maxInt(u32)) {
-            for (block) |length| try self.append(allocator, length, diag);
-            return;
+    fn keepFew(self: *Lengths, block: []const u64) error{OutOfMemory}!?*[SHORT]u64 {
+        try self.recent.ensureTotalCapacityPrecise(self.allocator, RECENT);
+        if (block.len <= FEW - self.recent.items.len) {
+            self.recent.appendSliceAssumeCapacity(block);
+            for (block) |length| self.total += length;
+            self.count += block.len;
+            return null;
         }
-        const kept = self.narrow.addManyAsSlice(allocator, block.len) catch return diag.oom(.lengths);
-        for (kept, block) |*narrow, length| narrow.* = @intCast(length);
+        const short = try self.allocator.create([SHORT]u64);
+        self.short = short;
+        @memset(short, 0);
+        var long: usize = 0;
+        for (self.recent.items) |length| if (length < SHORT) {
+            short[@intCast(length)] += 1;
+        } else {
+            self.recent.items[long] = length;
+            long += 1;
+        };
+        self.recent.shrinkRetainingCapacity(long);
+        return short;
     }
 
-    fn summarize(self: *Lengths, genome_size: ?u64, diag: *Diagnostics) diagnostics.Error!LengthSummary {
-        if (self.wide.items.len != 0) return summarizeLengths(u64, self.wide.items, genome_size, diag);
-        return summarizeLengths(u32, self.narrow.items, genome_size, diag);
+    fn addLong(self: *Lengths, length: u64) error{OutOfMemory}!void {
+        if (self.recent.items.len == RECENT) try self.settle(0);
+        self.recent.appendAssumeCapacity(length);
+    }
+
+    fn settle(self: *Lengths, front: usize) error{OutOfMemory}!void {
+        const recent = self.recent.items;
+        const known = self.counted.items;
+        sortKeys(recent);
+        var distinct: usize = 0;
+        for (recent, 0..) |length, i| distinct += @intFromBool(i == 0 or length != recent[i - 1]);
+        var merged = try std.ArrayList(Counted).initCapacity(self.allocator, front + known.len + distinct);
+        merged.items.len = front;
+        var i: usize = 0;
+        var j: usize = 0;
+        while (i < known.len or j < recent.len) {
+            var step = if (j == recent.len or (i < known.len and known[i].length <= recent[j])) known[i] else Counted{ .length = recent[j], .count = 0 };
+            if (step.count != 0) i += 1;
+            while (j < recent.len and recent[j] == step.length) : (j += 1) step.count += 1;
+            merged.appendAssumeCapacity(step);
+        }
+        self.counted.deinit(self.allocator);
+        self.counted = merged;
+        self.recent.clearRetainingCapacity();
+    }
+
+    fn summarize(self: *Lengths, genome_size: ?u64) error{OutOfMemory}!LengthSummary {
+        var front: usize = 0;
+        if (self.short) |short| for (short) |count| {
+            front += @intFromBool(count != 0);
+        };
+        try self.settle(front);
+        const ascending = self.counted.items;
+        var next: usize = 0;
+        if (self.short) |short| for (short, 0..) |count, length| if (count != 0) {
+            ascending[next] = .{ .length = length, .count = count };
+            next += 1;
+        };
+        return summarizeCounts(ascending, self.count, @intCast(self.total), genome_size);
     }
 };
+
+fn summarizeCounts(ascending: []const Counted, count: u64, total: u64, genome_size: ?u64) LengthSummary {
+    if (total == 0) return .{ .count = count };
+    const part = @max(count / 2, 1);
+    const q1, const median, const q3 = medians(ascending, .{ .{ 0, part }, .{ 0, count }, .{ count - part, part } });
+    var summary = LengthSummary{
+        .count = count,
+        .total = total,
+        .shortest = ascending[0].length,
+        .longest = ascending[ascending.len - 1].length,
+        .mean = total / count,
+        .q1 = q1,
+        .median = median,
+        .q3 = q3,
+        .nx = .of(ascending, total),
+        .ngx = if (genome_size) |size| .of(ascending, size) else .{},
+    };
+    for (ascending) |step| {
+        summary.squares += @as(u128, step.length) * step.length * step.count;
+        for (SIZE_MARKS, &summary.at_least) |mark, *tally| if (step.length >= mark) {
+            tally.count += step.count;
+            tally.symbols += step.length * step.count;
+        };
+    }
+    return summary;
+}
+
+fn medians(ascending: []const Counted, parts: [3][2]u64) [3]u64 {
+    var found: [parts.len][2]u64 = undefined;
+    for (parts, &found) |part, *pair| {
+        const first, const len = part;
+        for ([_]u64{ first + (len - 1) / 2, first + len / 2 }, pair) |rank, *length| {
+            var seen: u64 = 0;
+            length.* = for (ascending) |step| {
+                seen += step.count;
+                if (rank < seen) break step.length;
+            } else unreachable;
+        }
+    }
+    var values: [parts.len]u64 = undefined;
+    for (found, &values) |pair, *value| value.* = pair[0] + (pair[1] - pair[0]) / 2;
+    return values;
+}
 
 const SHORTEST_GAP = 10;
 
-const SIZE_MARKS = [_]u32{ 1_000, 5_000, 10_000, 25_000, 50_000 };
+const Assembly = struct { gaps: Tally, contigs: LengthSummary };
 
-const Tally = struct {
-    count: u64 = 0,
-    symbols: u64 = 0,
-
-    fn add(self: *Tally, length: u64) void {
-        self.count += 1;
-        self.symbols += length;
-    }
-};
-
-const Pieces = struct {
-    all: Tally = .{},
-    at_least: [SIZE_MARKS.len]Tally = @splat(.{}),
-
-    fn add(self: *Pieces, length: u64) void {
-        self.all.add(length);
-        for (SIZE_MARKS, &self.at_least) |mark, *tally| if (length >= mark) tally.add(length);
-    }
-};
-
-const Assembly = struct {
-    records: Pieces = .{},
+const Contigs = struct {
+    lengths: Lengths,
     gaps: Tally = .{},
-    contigs: Pieces = .{},
-    longest: u64 = 0,
-    squares: u128 = 0,
-    nx: Marks = .{},
-    ngx: Marks = .{},
+    run_start: u64 = 0,
+    run_end: u64 = 0,
+    start: u64 = 0,
 
-    fn of(allocator: std.mem.Allocator, records: *const Lengths, runs: []const fasta.NRun, genome_size: ?u64, diag: *Diagnostics) diagnostics.Error!Assembly {
-        var self = Assembly{};
-        var contigs = Lengths{};
-        defer contigs.deinit(allocator);
-        contigs.narrow.ensureTotalCapacityPrecise(allocator, records.len() + runs.len) catch return diag.oom(.lengths);
-        var next: usize = 0;
-        for (0..records.len()) |ordinal| {
-            const length = records.at(ordinal);
-            if (length > std.math.maxInt(u64) - self.records.all.symbols) return diag.overflow(.total_symbols, self.records.all.symbols, length, std.math.maxInt(u64), diag.index_source);
-            self.records.add(length);
-            var start: u64 = 0;
-            while (next < runs.len and runs[next].record == ordinal) {
-                const gap_start = runs[next].start;
-                var gap_end = gap_start;
-                while (next < runs.len and runs[next].record == ordinal and runs[next].start == gap_end and gap_end < length) : (next += 1) gap_end +|= runs[next].length;
-                if (gap_start < start or gap_end > length or gap_end == gap_start) return diag.damagedRuns();
-                if (gap_end - gap_start < SHORTEST_GAP) continue;
-                self.gaps.add(gap_end - gap_start);
-                if (gap_start != start) try self.addContig(allocator, &contigs, gap_start - start, diag);
-                start = gap_end;
-            }
-            if (start != length) try self.addContig(allocator, &contigs, length - start, diag);
+    fn addRun(self: *Contigs, start: u64, length: u64) error{OutOfMemory}!void {
+        if (start != self.run_end) {
+            try self.endRun();
+            self.run_start = start;
         }
-        if (next != runs.len) return diag.damagedRuns();
-        contigs.sort();
-        self.nx = contigs.marks(self.contigs.all.symbols);
-        if (genome_size) |size| self.ngx = contigs.marks(size);
-        return self;
+        self.run_end = start + length;
     }
 
-    fn addContig(self: *Assembly, allocator: std.mem.Allocator, contigs: *Lengths, length: u64, diag: *Diagnostics) diagnostics.Error!void {
-        self.contigs.add(length);
-        self.longest = @max(self.longest, length);
-        self.squares += @as(u128, length) * length;
-        try contigs.append(allocator, length, diag);
+    fn endRun(self: *Contigs) error{OutOfMemory}!void {
+        const length = self.run_end - self.run_start;
+        if (length < SHORTEST_GAP) return;
+        self.gaps.count += 1;
+        self.gaps.symbols += length;
+        if (self.run_start != self.start) try self.lengths.add(self.run_start - self.start);
+        self.start = self.run_end;
+    }
+
+    fn endRecord(self: *Contigs, length: u64) error{OutOfMemory}!void {
+        try self.endRun();
+        if (length != self.start) try self.lengths.add(length - self.start);
+        self.run_start = 0;
+        self.run_end = 0;
+        self.start = 0;
     }
 };
 
-fn sortKeys(comptime T: type, keys: []T) void {
-    var used: T = 0;
+fn sortKeys(keys: []u64) void {
+    var used: u64 = 0;
     for (keys) |key| used |= key;
-    if (used == 0) return;
-    sortByte(T, keys, @intCast((@bitSizeOf(T) - 1 - @clz(used)) / 8 * 8));
+    if (used != 0) sortByte(keys, @intCast((63 - @clz(used)) / 8 * 8));
 }
 
-fn sortByte(comptime T: type, keys: []T, shift: std.math.Log2Int(T)) void {
+fn sortByte(keys: []u64, shift: u6) void {
     if (keys.len <= 32) {
         for (1..keys.len) |i| {
             const key = keys[i];
@@ -387,50 +438,9 @@ fn sortByte(comptime T: type, keys: []T, shift: std.math.Log2Int(T)) void {
     if (shift == 0) return;
     var start: usize = 0;
     for (ends) |end| {
-        if (end - start > 1) sortByte(T, keys[start..end], shift - 8);
+        if (end - start > 1) sortByte(keys[start..end], shift - 8);
         start = end;
     }
-}
-
-fn summarizeLengths(comptime T: type, lengths: []T, genome_size: ?u64, diag: *Diagnostics) diagnostics.Error!LengthSummary {
-    if (lengths.len == 0) return diag.consistency(.record_reservation);
-    var total: u64 = 0;
-    var shortest_index: usize = 0;
-    var longest_index: usize = 0;
-    var aun_numerator: u128 = 0;
-    for (lengths, 0..) |narrow, i| {
-        const length: u64 = narrow;
-        diag.record = i + 1;
-        total = std.math.add(u64, total, length) catch return diag.overflow(.total_symbols, total, length, std.math.maxInt(u64), diag.index_source);
-        if (narrow < lengths[shortest_index]) shortest_index = i;
-        if (narrow > lengths[longest_index]) longest_index = i;
-        aun_numerator += @as(u128, length) * length;
-    }
-    const shortest_length: u64 = lengths[shortest_index];
-    const longest_length: u64 = lengths[longest_index];
-
-    diag.record = null;
-    sortKeys(T, lengths);
-    const half = lengths.len / 2;
-    const q1: u64 = if (lengths.len == 1) lengths[0] else medianSorted(T, lengths[0..half]);
-    const q3: u64 = if (lengths.len == 1) lengths[0] else medianSorted(T, lengths[lengths.len - half ..]);
-
-    return .{
-        .record_count = lengths.len,
-        .total_symbols = total,
-        .shortest_length = shortest_length,
-        .longest_length = longest_length,
-        .shortest_ordinal = shortest_index,
-        .longest_ordinal = longest_index,
-        .mean = total / lengths.len,
-        .q1 = q1,
-        .median = medianSorted(T, lengths),
-        .q3 = q3,
-        .range = longest_length - shortest_length,
-        .nx = .of(T, lengths, total),
-        .ngx = if (genome_size) |size| .of(T, lengths, size) else .{},
-        .aun_numerator = aun_numerator,
-    };
 }
 
 fn writeFixedUnsigned(writer: *std.Io.Writer, numerator: u128, denominator: u128, decimals: u8) std.Io.Writer.Error!void {
@@ -556,19 +566,19 @@ fn describe(fasta_path: []const u8, computed: *const ComputedStats, sink: *Sink)
     try sink.field("index", .{ .index = .{ .path = path, .source = computed.source } });
     try sink.field("size_bytes", .{ .count = computed.fasta_size });
     try sink.section(.lengths);
-    try sink.field("records", .{ .count = lengths.record_count });
-    try sink.field("total_symbols", .{ .count = lengths.total_symbols });
-    try sink.field("shortest_length", .{ .count = lengths.shortest_length });
+    try sink.field("records", .{ .count = lengths.count });
+    try sink.field("total_symbols", .{ .count = lengths.total });
+    try sink.field("shortest_length", .{ .count = lengths.shortest });
     try sink.field("shortest_name", .{ .bytes = computed.shortest_name });
-    try sink.field("longest_length", .{ .count = lengths.longest_length });
+    try sink.field("longest_length", .{ .count = lengths.longest });
     try sink.field("longest_name", .{ .bytes = computed.longest_name });
     try sink.field("mean", .{ .count = lengths.mean });
     try sink.field("q1", .{ .count = lengths.q1 });
     try sink.field("median", .{ .count = lengths.median });
     try sink.field("q3", .{ .count = lengths.q3 });
-    try sink.field("range", .{ .count = lengths.range });
+    try sink.field("range", .{ .count = lengths.longest - lengths.shortest });
     try sink.section(.nx);
-    try describeMarks("", "", lengths.nx, lengths.aun_numerator, lengths.total_symbols, sink);
+    try describeMarks("", "", lengths.nx, lengths.squares, lengths.total, sink);
     try sink.section(.composition);
     try sink.field("type", .{ .word = switch (computed.composition) {
         .nucleotide => |nucleotide| nucleotide.type_name,
@@ -588,24 +598,25 @@ fn describe(fasta_path: []const u8, computed: *const ComputedStats, sink: *Sink)
     if (computed.genome_size) |size| {
         try sink.section(.genome_size);
         try sink.field("genome_size", .{ .count = size });
-        try sink.field("span_ratio", .{ .fixed = .{ .numerator = lengths.total_symbols, .denominator = size, .decimals = 4 } });
-        try describeMarks("", "g", lengths.ngx, lengths.aun_numerator, size, sink);
+        try sink.field("span_ratio", .{ .fixed = .{ .numerator = lengths.total, .denominator = size, .decimals = 4 } });
+        try describeMarks("", "g", lengths.ngx, lengths.squares, size, sink);
     }
-    if (computed.assembly) |*assembly| try describeAssembly(assembly, computed.genome_size, sink);
+    if (computed.assembly) |*assembly| try describeAssembly(assembly, lengths, computed.genome_size, sink);
 }
 
-fn describeAssembly(assembly: *const Assembly, genome_size: ?u64, sink: *Sink) std.Io.Writer.Error!void {
+fn describeAssembly(assembly: *const Assembly, records: *const LengthSummary, genome_size: ?u64, sink: *Sink) std.Io.Writer.Error!void {
+    const contigs = &assembly.contigs;
     try sink.section(.assembly);
     try sink.field("gap_min_length", .{ .count = SHORTEST_GAP });
     try sink.field("gaps", .{ .count = assembly.gaps.count });
     try sink.field("gap_symbols", .{ .count = assembly.gaps.symbols });
-    try sink.field("contigs", .{ .count = assembly.contigs.all.count });
-    try sink.field("contig_symbols", .{ .count = assembly.contigs.all.symbols });
-    try sink.field("longest_contig", .{ .count = assembly.longest });
-    try describeMarks("contig_", "", assembly.nx, assembly.squares, assembly.contigs.all.symbols, sink);
-    if (genome_size) |size| try describeMarks("contig_", "g", assembly.ngx, assembly.squares, size, sink);
-    inline for (.{ "records", "contigs" }, .{ &assembly.records, &assembly.contigs }) |kind, pieces| {
-        inline for (SIZE_MARKS, 0..) |mark, i| try sink.field(std.fmt.comptimePrint("{s}_at_least_{d}", .{ kind, mark }), .{ .tally = pieces.at_least[i] });
+    try sink.field("contigs", .{ .count = contigs.count });
+    try sink.field("contig_symbols", .{ .count = contigs.total });
+    try sink.field("longest_contig", .{ .count = contigs.longest });
+    try describeMarks("contig_", "", contigs.nx, contigs.squares, contigs.total, sink);
+    if (genome_size) |size| try describeMarks("contig_", "g", contigs.ngx, contigs.squares, size, sink);
+    inline for (.{ "records", "contigs" }, .{ records, contigs }) |kind, lengths| {
+        inline for (SIZE_MARKS, 0..) |mark, i| try sink.field(std.fmt.comptimePrint("{s}_at_least_{d}", .{ kind, mark }), .{ .tally = lengths.at_least[i] });
     }
 }
 
@@ -793,85 +804,129 @@ fn computeStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8
     };
     defer stream.close();
     const index = &stream.index;
-    const runs: []const fasta.NRun = if (options.assembly) try index.readNRuns(allocator, diag.failure) orelse {
+    var runs = if (options.assembly) try index.nRuns(diag.failure) orelse {
         diag.failure.* = unblamed;
         return computeWithoutIndex(allocator, io, fasta_path, options, computed, buffer, diag);
-    } else &.{};
-    defer allocator.free(runs);
+    } else null;
     diag.index_source = if (index.source == .zfi) .zfi else .fai;
     computed.source = index.source;
     computed.fasta_size = index.fasta_size;
 
-    var population = Population{ .allocator = allocator, .diag = diag };
+    var population = Population.init(allocator, options, diag);
     defer population.deinit();
-    if (stream.recordCount()) |count| {
-        population.lengths.narrow.ensureTotalCapacityPrecise(allocator, count) catch return diag.oom(.lengths);
-        while (true) {
-            const block = try stream.nextLengths();
-            if (block.len == 0) break;
-            try population.lengths.appendBlock(allocator, block, diag);
-        }
-    }
     var letters: fasta.Letters = undefined;
-    if (!try index.readLetters(&letters, diag.failure)) try scanLetters(allocator, io, fasta_path, stream, &population, &letters, buffer, diag);
-    if (options.assembly) {
-        var symbols: u64 = 0;
-        for (runs) |run| symbols +|= run.length;
-        if (symbols != letters.counts['N']) return diag.damagedRuns();
-        computed.assembly = try .of(allocator, &population.lengths, runs, options.genome_size, diag);
-    }
-    computed.summary = try population.lengths.summarize(computed.genome_size, diag);
-    if (index.source == .zfi) {
-        try keepName(allocator, &population.shortest, try index.recordName(computed.summary.shortest_ordinal, diag.failure), diag);
-        try keepName(allocator, &population.longest, try index.recordName(computed.summary.longest_ordinal, diag.failure), diag);
-    }
-    try finishStats(computed, &letters, &population, diag);
-}
-
-fn finishStats(computed: *ComputedStats, letters: *const fasta.Letters, population: *Population, diag: *Diagnostics) diagnostics.Error!void {
-    const allocator = population.allocator;
-    try checkTotal(computed.summary.total_symbols, letters.total(), diag);
-    computed.composition = try summarizeComposition(letters, computed.summary.total_symbols, diag);
-    computed.lowercase = letters.lowercase;
-    computed.shortest_name = population.shortest.toOwnedSlice(allocator) catch return diag.oom(.retained_names);
-    computed.longest_name = population.longest.toOwnedSlice(allocator) catch {
-        allocator.free(computed.shortest_name);
-        return diag.oom(.retained_names);
-    };
-    diag.failure.work_complete = true;
+    if (try index.readLetters(&letters, diag.failure))
+        try readIndex(stream, if (runs) |*found| found else null, letters.counts['N'], &population, buffer, diag)
+    else
+        try scanLetters(allocator, io, stream, &population, &letters, buffer, diag);
+    try population.finish(computed, &letters);
 }
 
 const Population = struct {
     allocator: std.mem.Allocator,
     diag: *Diagnostics,
-    lengths: Lengths = .{},
-    shortest: std.ArrayList(u8) = .empty,
-    longest: std.ArrayList(u8) = .empty,
-    fewest: u64 = std.math.maxInt(u64),
-    most: u64 = 0,
+    lengths: Lengths,
+    contigs: ?Contigs = null,
+    counter: ?*fasta.LetterCounter = null,
+    shortest: Extreme = .{ .length = std.math.maxInt(u64) },
+    longest: Extreme = .{ .length = 0 },
+
+    const Extreme = struct { length: u64, ordinal: usize = 0, name: std.ArrayList(u8) = .empty };
+
+    fn init(allocator: std.mem.Allocator, options: Options, diag: *Diagnostics) Population {
+        return .{ .allocator = allocator, .diag = diag, .lengths = .{ .allocator = allocator }, .contigs = if (options.assembly) .{ .lengths = .{ .allocator = allocator } } else null };
+    }
 
     fn deinit(self: *Population) void {
-        self.lengths.deinit(self.allocator);
-        self.shortest.deinit(self.allocator);
-        self.longest.deinit(self.allocator);
+        self.lengths.deinit();
+        if (self.contigs) |*contigs| contigs.lengths.deinit();
+        self.shortest.name.deinit(self.allocator);
+        self.longest.name.deinit(self.allocator);
+    }
+
+    fn addBlock(self: *Population, block: []const u64, first: usize) diagnostics.Error!void {
+        self.lengths.addBlock(block) catch return self.diag.oom(.lengths);
+        const least, const most = std.mem.minMax(u64, block);
+        if (least < self.shortest.length) self.shortest = .{ .length = least, .ordinal = first + std.mem.findScalar(u64, block, least).? };
+        if (most > self.longest.length) self.longest = .{ .length = most, .ordinal = first + std.mem.findScalar(u64, block, most).? };
     }
 
     fn add(self: *Population, length: u64, name: []const u8) diagnostics.Error!void {
-        try self.lengths.append(self.allocator, length, self.diag);
-        if (length < self.fewest) {
-            self.fewest = length;
-            try keepName(self.allocator, &self.shortest, name, self.diag);
+        self.lengths.add(length) catch return self.diag.oom(.lengths);
+        if (length < self.shortest.length) {
+            self.shortest.length = length;
+            try self.keepName(&self.shortest, name);
         }
-        if (length > self.most) {
-            self.most = length;
-            try keepName(self.allocator, &self.longest, name, self.diag);
+        if (length > self.longest.length) {
+            self.longest.length = length;
+            try self.keepName(&self.longest, name);
         }
+    }
+
+    fn keepName(self: *Population, extreme: *Extreme, name: []const u8) diagnostics.Error!void {
+        extreme.name.clearRetainingCapacity();
+        extreme.name.appendSlice(self.allocator, name) catch return self.diag.oom(.retained_names);
     }
 
     fn addScanned(self: *Population, record: fasta.ScannedRecord) !void {
         try self.add(record.seq_len, record.name);
+        const contigs = if (self.contigs) |*contigs| contigs else return;
+        if (self.counter.?.n_runs) |*runs| {
+            takeRuns(self, runs.items) catch return self.diag.oom(.lengths);
+            runs.clearRetainingCapacity();
+        }
+        contigs.endRecord(record.seq_len) catch return self.diag.oom(.lengths);
+    }
+
+    fn takeRuns(context: *anyopaque, runs: []const fasta.NRun) error{OutOfMemory}!void {
+        const self: *Population = @ptrCast(@alignCast(context));
+        for (runs) |run| try self.contigs.?.addRun(run.start, run.length);
+    }
+
+    fn finish(self: *Population, computed: *ComputedStats, letters: *const fasta.Letters) diagnostics.Error!void {
+        const diag = self.diag;
+        if (self.lengths.count == 0) return diag.consistency(.record_reservation);
+        const total = std.math.cast(u64, self.lengths.total) orelse return diag.overflow(.total_symbols, 0, self.lengths.total, std.math.maxInt(u64), diag.index_source);
+        try checkTotal(total, letters.total(), diag);
+        computed.summary = self.lengths.summarize(computed.genome_size) catch return diag.oom(.lengths);
+        if (self.contigs) |*contigs| computed.assembly = .{ .gaps = contigs.gaps, .contigs = contigs.lengths.summarize(computed.genome_size) catch return diag.oom(.lengths) };
+        computed.composition = try summarizeComposition(letters, total, diag);
+        computed.lowercase = letters.lowercase;
+        computed.shortest_name = self.shortest.name.toOwnedSlice(self.allocator) catch return diag.oom(.retained_names);
+        computed.longest_name = self.longest.name.toOwnedSlice(self.allocator) catch {
+            self.allocator.free(computed.shortest_name);
+            return diag.oom(.retained_names);
+        };
+        diag.failure.work_complete = true;
     }
 };
+
+fn readIndex(stream: *index_format.EntryStream, runs: ?*index_format.NRunStream, n_symbols: u64, population: *Population, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
+    var ordinal: usize = 0;
+    var waiting: []align(1) const fasta.NRun = &.{};
+    var symbols: u64 = 0;
+    while (true) {
+        const block = try stream.nextLengths();
+        if (block.len == 0) break;
+        try population.addBlock(block, ordinal);
+        if (runs) |found| for (block, ordinal..) |length, record| {
+            const contigs = &population.contigs.?;
+            while (true) {
+                if (waiting.len == 0) waiting = try found.next(buffer, diag.failure);
+                if (waiting.len == 0 or waiting[0].record != record) break;
+                const run = waiting[0];
+                if (run.length == 0 or run.start < contigs.run_end or run.start > length or run.length > length - run.start) return diag.damagedRuns();
+                contigs.addRun(run.start, run.length) catch return diag.oom(.lengths);
+                symbols += run.length;
+                waiting = waiting[1..];
+            }
+            contigs.endRecord(length) catch return diag.oom(.lengths);
+        };
+        ordinal += block.len;
+    }
+    if (runs != null and (waiting.len != 0 or symbols != n_symbols)) return diag.damagedRuns();
+    for ([_]*Population.Extreme{ &population.shortest, &population.longest }) |extreme| try population.keepName(extreme, try stream.index.recordName(extreme.ordinal, diag.failure));
+}
 
 fn computeWithoutIndex(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, options: Options, computed: *ComputedStats, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
     diag.index_source = .fasta;
@@ -881,12 +936,17 @@ fn computeWithoutIndex(allocator: std.mem.Allocator, io: std.Io, fasta_path: []c
     defer if (!from_stdin) file.close(io);
     const stat = file.stat(io) catch |err| return diag.fail(.{ .@"io.stat_failed" = {} }, .stat, .fasta, null, err);
     if (stat.kind == .directory) return diag.fail(.{ .@"io.invalid_path" = .{ .reason = .directory } }, .stat, .fasta, null, null);
+    var population = Population.init(allocator, options, diag);
+    defer population.deinit();
     const counter = allocator.create(fasta.LetterCounter) catch return diag.oom(.reader_buffer);
     defer allocator.destroy(counter);
-    counter.* = .{ .allocator = allocator, .n_runs = if (options.assembly) .empty else null, .n_runs_limit = std.math.maxInt(usize), .shortest_run = SHORTEST_GAP };
+    counter.* = .{ .allocator = allocator };
     defer counter.deinit();
-    var population = Population{ .allocator = allocator, .diag = diag };
-    defer population.deinit();
+    if (options.assembly) {
+        counter.n_runs = .empty;
+        counter.drain = .{ .context = &population, .take = Population.takeRuns };
+        population.counter = counter;
+    }
     var reader = file.readerStreaming(io, &.{});
     const count = indexer.scanFastaReader(allocator, &reader.interface, buffer, .{ .require_initial_header = true, .refuse_damage = true, .letters = counter, .failure = diag.failure }, &population, Population.addScanned) catch |err| {
         diagnostics.retainReaderCause(diag.failure, &reader);
@@ -896,63 +956,24 @@ fn computeWithoutIndex(allocator: std.mem.Allocator, io: std.Io, fasta_path: []c
     if (count == 0) return diag.fail(.{ .@"index.no_indexable_records" = {} }, .scan, .fasta, null, null);
     const letters = counter.finish();
     if (letters.counts['>'] != 0) return diag.fail(.{ .@"fasta.sequence_header_marker" = {} }, .scan, .fasta, null, null);
+    if (options.assembly and counter.n_runs == null) return diag.fail(.{ .@"usage.option_requires" = .{ .option = .assembly, .required = .nucleotides } }, .scan, .fasta, null, null);
     computed.source = null;
     computed.fasta_size = reader.logicalPos();
-    if (options.assembly) {
-        const runs = counter.n_runs orelse return diag.fail(.{ .@"usage.option_requires" = .{ .option = .assembly, .required = .nucleotides } }, .scan, .fasta, null, null);
-        computed.assembly = try .of(allocator, &population.lengths, runs.items, options.genome_size, diag);
-    }
-    computed.summary = try population.lengths.summarize(computed.genome_size, diag);
-    try finishStats(computed, letters, &population, diag);
+    try population.finish(computed, letters);
 }
 
-fn keepName(allocator: std.mem.Allocator, kept: *std.ArrayList(u8), name: []const u8, diag: *Diagnostics) diagnostics.Error!void {
-    kept.clearRetainingCapacity();
-    kept.appendSlice(allocator, name) catch return diag.oom(.retained_names);
-}
-
-fn scanLetters(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, stream: *index_format.EntryStream, population: *Population, letters: *fasta.Letters, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
+fn scanLetters(allocator: std.mem.Allocator, io: std.Io, stream: *index_format.EntryStream, population: *Population, letters: *fasta.Letters, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
     const counter = allocator.create(fasta.LetterCounter) catch return diag.oom(.reader_buffer);
     defer allocator.destroy(counter);
     counter.* = .{ .allocator = allocator };
     var reader = BoundedFastaReader{ .io = io, .file = stream.index.fasta_file, .file_size = stream.index.fasta_size, .buffer = buffer, .diag = diag };
-    var in_file_order = true;
-    var previous_offset: u64 = 0;
     while (try stream.next()) |entry| {
-        const record = entry.record;
-        try population.add(record.seq_len, entry.name);
-        if (!in_file_order or record.seq_offset < previous_offset) {
-            in_file_order = false;
-            continue;
-        }
-        previous_offset = record.seq_offset;
+        try population.add(entry.record.seq_len, entry.name);
         diag.record = entry.ordinal;
-        try scanRecord(&reader, record, counter);
+        try scanRecord(&reader, entry.record, counter);
     }
     diag.record = null;
-    if (!in_file_order) {
-        counter.* = .{ .allocator = allocator };
-        try scanOutOfOrder(allocator, io, fasta_path, buffer, counter, diag);
-    }
     letters.* = counter.finish().*;
-}
-
-fn scanOutOfOrder(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, buffer: []u8, counter: *fasta.LetterCounter, diag: *Diagnostics) diagnostics.Error!void {
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const fai_path = std.fmt.bufPrint(&path_buffer, "{s}.fai", .{fasta_path}) catch return diag.consistency(.reader_buffer);
-    var index = try index_format.loadIndex(allocator, io, fasta_path, .{ .fai = fai_path }, .stats_scan, diag.failure);
-    defer index.deinit();
-    const order = allocator.alloc(u128, index.records.len()) catch return diag.oom(.traversal_order);
-    defer allocator.free(order);
-    for (order, 0..) |*key, i| key.* = @as(u128, index.records.get(i).seq_offset) << 64 | i;
-    sortKeys(u128, order);
-    var reader = BoundedFastaReader{ .io = io, .file = index.fasta_file, .file_size = index.fasta_size, .buffer = buffer, .diag = diag };
-    for (order) |key| {
-        const ordinal: usize = @intCast(key & std.math.maxInt(u64));
-        diag.record = ordinal + 1;
-        try scanRecord(&reader, index.records.get(ordinal), counter);
-    }
-    diag.record = null;
 }
 
 fn checkTotal(indexed: u64, observed: u64, diag: *Diagnostics) diagnostics.Error!void {
@@ -972,7 +993,7 @@ fn writeReport(writer: *std.Io.Writer, fasta_path: []const u8, computed: *const 
 fn renderReport(writer: *std.Io.Writer, fasta_path: []const u8, computed: *const ComputedStats, options: Options, failure: *diagnostics.Failure) std.Io.Writer.Error!void {
     switch (options.format) {
         .text => {
-            var sink = Sink{ .text = .{ .writer = writer, .total = computed.summary.total_symbols, .follows_output = options.follows_output } };
+            var sink = Sink{ .text = .{ .writer = writer, .total = computed.summary.total, .follows_output = options.follows_output } };
             try describe(fasta_path, computed, &sink);
         },
         .table => {
@@ -998,7 +1019,10 @@ const BoundedFastaReader = struct {
     buffer: []u8,
     start: u64 = 0,
     len: usize = 0,
+    ahead: usize = 0,
     diag: *Diagnostics,
+
+    const NEAR_BYTES = 64 * 1024;
 
     fn read(self: *BoundedFastaReader, offset: u64, limit: u64) diagnostics.Error![]const u8 {
         if (self.buffer.len == 0) return self.diag.consistency(.reader_buffer);
@@ -1013,7 +1037,9 @@ const BoundedFastaReader = struct {
             return self.buffer[relative..][0..take];
         }
 
-        const wanted: usize = @intCast(@min(@as(u64, self.buffer.len), self.file_size - offset));
+        const is_next = offset >= buffered_end and offset - buffered_end < NEAR_BYTES;
+        self.ahead = if (!is_next) 0 else if (self.len == 0) self.buffer.len else @min(self.buffer.len, @max(self.ahead, NEAR_BYTES / 16) * 2);
+        const wanted: usize = @intCast(@min(@max(limit, self.ahead), self.buffer.len, self.file_size - offset));
         const got = std.Io.File.readPositionalAll(
             self.file,
             self.io,
@@ -1234,76 +1260,64 @@ test "[failure] - [stats composition]: propagates positional read failure" {
     try std.testing.expectError(error.Io, reader.read(0, 1));
 }
 
-test "[property] - [stats lengths]: narrow and widened lengths sort and summarize as u64" {
-    const allocator = std.testing.allocator;
-    var prng = std.Random.DefaultPrng.init(0x1e9);
-    const random = prng.random();
-    for ([_]bool{ false, true }) |widen| {
-        for ([_]usize{ 1, 2, 7, 4095, 4096, 9000 }) |count| {
-            var failure: diagnostics.Failure = undefined;
-            failure.reset(.stats);
-            var diag = Diagnostics{ .failure = &failure };
-            var lengths: Lengths = .{};
-            defer lengths.deinit(allocator);
-            const reference = try allocator.alloc(u64, count);
-            defer allocator.free(reference);
-            for (reference, 0..) |*value, i| {
-                value.* = if (widen and i == count / 2) (1 << 40) + random.uintLessThan(u64, 1000) else random.uintLessThan(u64, 1 << 30);
-                try lengths.append(allocator, value.*, &diag);
-            }
-            const expected = try summarizeLengths(u64, reference, null, &diag);
-            const actual = try lengths.summarize(null, &diag);
-            try std.testing.expectEqualDeep(expected, actual);
-            try std.testing.expect(std.sort.isSorted(u64, reference, {}, std.sort.asc(u64)));
-            if (widen) {
-                try std.testing.expectEqualSlices(u64, reference, lengths.wide.items);
-            } else {
-                for (reference, lengths.narrow.items) |want, got| try std.testing.expectEqual(want, got);
+fn summarizeKept(sorted: []const u64, genome_size: u64) LengthSummary {
+    const middle = struct {
+        fn of(values: []const u64) u64 {
+            const n = values.len;
+            return @intCast((@as(u128, values[(n - 1) / 2]) + values[n / 2]) / 2);
+        }
+    }.of;
+    var summary = LengthSummary{ .count = sorted.len, .shortest = sorted[0], .longest = sorted[sorted.len - 1], .median = middle(sorted) };
+    const part = @max(sorted.len / 2, 1);
+    summary.q1 = middle(sorted[0..part]);
+    summary.q3 = middle(sorted[sorted.len - part ..]);
+    for (sorted) |length| {
+        summary.total += length;
+        summary.squares += @as(u128, length) * length;
+        for (SIZE_MARKS, &summary.at_least) |mark, *tally| if (length >= mark) {
+            tally.count += 1;
+            tally.symbols += length;
+        };
+    }
+    summary.mean = summary.total / sorted.len;
+    for ([_]u64{ summary.total, genome_size }, [_]*Marks{ &summary.nx, &summary.ngx }) |size, marks| {
+        for ([_]u8{ 50, 90 }, [_]*?u64{ &marks.n50, &marks.n90 }, [_]*?u64{ &marks.l50, &marks.l90 }) |percent, length, rank| {
+            var held: u128 = 0;
+            for (1..sorted.len + 1) |place| {
+                held += sorted[sorted.len - place];
+                if (held * 100 < @as(u128, size) * percent) continue;
+                length.* = sorted[sorted.len - place];
+                rank.* = place;
+                break;
             }
         }
     }
+    return summary;
 }
 
-test "[property] - [stats lengths]: quartiles and Nx match a direct reference" {
+test "[property] - [stats lengths]: counted lengths give the summary of every length kept" {
     const allocator = std.testing.allocator;
-    var prng = std.Random.DefaultPrng.init(0x4e78);
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     const random = prng.random();
-    for ([_]usize{ 1, 2, 3, 4, 5, 10, 11, 101, 1000 }) |count| {
-        var failure: diagnostics.Failure = undefined;
-        failure.reset(.stats);
-        var diag = Diagnostics{ .failure = &failure };
-        const lengths = try allocator.alloc(u64, count);
-        defer allocator.free(lengths);
-        for (lengths) |*value| value.* = random.intRangeAtMost(u64, 1, if (random.boolean()) 20 else 1_000_000);
-        const sorted = try allocator.dupe(u64, lengths);
-        defer allocator.free(sorted);
-        std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
-        var total: u64 = 0;
-        for (sorted) |value| total += value;
-        const genome_size = random.intRangeAtMost(u64, 1, total * 2);
-        const summary = try summarizeLengths(u64, lengths, genome_size, &diag);
-
-        const median = struct {
-            fn of(values: []const u64) u64 {
-                const n = values.len;
-                if (n % 2 == 1) return values[n / 2];
-                return @intCast((@as(u128, values[n / 2 - 1]) + values[n / 2]) / 2);
-            }
-        }.of;
-        try std.testing.expectEqual(median(sorted), summary.median);
-        const half = count / 2;
-        try std.testing.expectEqual(if (count == 1) sorted[0] else median(sorted[0..half]), summary.q1);
-        try std.testing.expectEqual(if (count == 1) sorted[0] else median(sorted[count - half ..]), summary.q3);
-        for ([_]u64{ total, genome_size }, [_]Marks{ summary.nx, summary.ngx }) |size, marks| {
-            for ([_]u8{ 50, 90 }) |percent| {
-                var held: u128 = 0;
-                const rank: ?usize = for (1..count + 1) |rank| {
-                    held += sorted[count - rank];
-                    if (held * 100 >= @as(u128, size) * percent) break rank;
-                } else null;
-                try std.testing.expectEqual(rank, if (percent == 50) marks.l50 else marks.l90);
-                try std.testing.expectEqual(if (rank) |reached| sorted[count - reached] else null, if (percent == 50) marks.n50 else marks.n90);
-            }
+    const limits = [_]u64{ 1, 3, 200, Lengths.SHORT - 1, Lengths.SHORT + 1, 60_000, 1 << 33, 1 << 40 };
+    for ([_]usize{ 1, 2, 3, 4, 5, 10, 11, 101, 1000, Lengths.FEW, Lengths.FEW + 1, Lengths.RECENT + 1, 3 * Lengths.RECENT }) |count| {
+        for (limits) |limit| {
+            errdefer std.debug.print("seed={d} count={d} limit={d}\n", .{ std.testing.random_seed, count, limit });
+            const kept = try allocator.alloc(u64, count);
+            defer allocator.free(kept);
+            const few = random.boolean();
+            for (kept) |*length| length.* = if (few) limit - random.uintLessThan(u64, @min(limit, 5)) else random.intRangeAtMost(u64, 1, limit);
+            var lengths = Lengths{ .allocator = allocator };
+            defer lengths.deinit();
+            const alone = random.uintAtMost(usize, count);
+            for (kept[0..alone]) |length| try lengths.add(length);
+            try lengths.addBlock(kept[alone..]);
+            std.mem.sort(u64, kept, {}, std.sort.asc(u64));
+            var total: u64 = 0;
+            for (kept) |length| total += length;
+            const genome_size = random.intRangeAtMost(u64, 1, total * 2);
+            try std.testing.expectEqualDeep(summarizeKept(kept, genome_size), try lengths.summarize(genome_size));
+            try std.testing.expect(lengths.recent.capacity <= Lengths.RECENT);
         }
     }
 }
@@ -1312,60 +1326,54 @@ test "[property] - [stats lengths]: in-place sort matches a reference sort" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x50a7);
     const random = prng.random();
-    inline for (.{ u32, u64, u128 }) |T| {
-        for ([_]usize{ 0, 1, 32, 33, 257, 5000 }) |count| {
-            for ([_]T{ 1, 40, 70_000, std.math.maxInt(T) }) |bound| {
-                const keys = try allocator.alloc(T, count);
-                defer allocator.free(keys);
-                const expected = try allocator.alloc(T, count);
-                defer allocator.free(expected);
-                for (keys, expected) |*key, *want| {
-                    key.* = random.uintAtMost(T, bound);
-                    want.* = key.*;
-                }
-                std.mem.sortUnstable(T, expected, {}, std.sort.asc(T));
-                sortKeys(T, keys);
-                try std.testing.expectEqualSlices(T, expected, keys);
-            }
+    for ([_]usize{ 0, 1, 32, 33, 257, 5000 }) |count| {
+        for ([_]u64{ 1, 40, 70_000, std.math.maxInt(u64) }) |bound| {
+            const keys = try allocator.alloc(u64, count);
+            defer allocator.free(keys);
+            for (keys) |*key| key.* = random.uintAtMost(u64, bound);
+            const expected = try allocator.dupe(u64, keys);
+            defer allocator.free(expected);
+            std.mem.sortUnstable(u64, expected, {}, std.sort.asc(u64));
+            sortKeys(keys);
+            try std.testing.expectEqualSlices(u64, expected, keys);
         }
     }
 }
 
 test "[edge] - [stats lengths]: computes a near-maximum median without overflow" {
-    const near_max = [_]u64{ std.math.maxInt(u64) - 1, std.math.maxInt(u64) };
+    const near_max = [_]Counted{ .{ .length = std.math.maxInt(u64) - 1, .count = 1 }, .{ .length = std.math.maxInt(u64), .count = 1 } };
 
-    try std.testing.expectEqual(std.math.maxInt(u64) - 1, medianSorted(u64, &near_max));
+    try std.testing.expectEqual([3]u64{ std.math.maxInt(u64) - 1, std.math.maxInt(u64) - 1, std.math.maxInt(u64) }, medians(&near_max, .{ .{ 0, 1 }, .{ 0, 2 }, .{ 1, 1 } }));
 }
 
 test "[failure] - [stats lengths]: rejects total-symbol overflow" {
     var failure: diagnostics.Failure = undefined;
     failure.reset(.stats);
     var diag = Diagnostics{ .failure = &failure };
-    var lengths = [_]u64{ std.math.maxInt(u64), 1 };
+    var population = Population.init(std.testing.allocator, .{}, &diag);
+    defer population.deinit();
+    for ([_]u64{ std.math.maxInt(u64), 1 }) |length| try population.add(length, "a");
+    var computed: ComputedStats = undefined;
 
-    try std.testing.expectError(error.CountOverflow, summarizeLengths(u64, &lengths, null, &diag));
+    try std.testing.expectError(error.CountOverflow, population.finish(&computed, &.{}));
     const primary = failure.primary().?;
     const detail = primary.details.@"resource.count_overflow";
     try std.testing.expectEqual(diagnostics.Counter.total_symbols, detail.counter);
-    try std.testing.expectEqual(@as(?u128, std.math.maxInt(u64)), detail.current);
-    try std.testing.expectEqual(@as(?u128, 1), detail.increment);
-    try std.testing.expectEqual(@as(?u64, 2), primary.at.record);
+    try std.testing.expectEqual(@as(?u128, 1 << 64), detail.increment);
     try std.testing.expectEqual(@as(?diagnostics.SourceId, .zfi), primary.at.source);
 }
 
 test "[edge] - [stats lengths]: accumulates and formats auN above u64" {
-    var failure: diagnostics.Failure = undefined;
-    failure.reset(.stats);
-    var diag = Diagnostics{ .failure = &failure };
-    const length: u64 = 1 << 32;
-    var lengths = [_]u64{ length, length };
-    const summary = try summarizeLengths(u64, &lengths, null, &diag);
-    try std.testing.expectEqual(@as(u64, 1) << 33, summary.total_symbols);
-    try std.testing.expectEqual(@as(u128, 1) << 65, summary.aun_numerator);
+    var lengths = Lengths{ .allocator = std.testing.allocator };
+    defer lengths.deinit();
+    for (0..2) |_| try lengths.add(1 << 32);
+    const summary = try lengths.summarize(null);
+    try std.testing.expectEqual(@as(u64, 1) << 33, summary.total);
+    try std.testing.expectEqual(@as(u128, 1) << 65, summary.squares);
 
     var buffer: [32]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try writeFixedUnsigned(&writer, summary.aun_numerator, summary.total_symbols, 2);
+    try writeFixedUnsigned(&writer, summary.squares, summary.total, 2);
     try std.testing.expectEqualStrings("4294967296.00", writer.buffered());
 }
 
@@ -1386,22 +1394,7 @@ test "[unit] - [stats report]: rounds fixed decimals exactly" {
 }
 
 test "[failure] - [stats report]: propagates a full destination" {
-    const summary = LengthSummary{
-        .record_count = 1,
-        .total_symbols = 4,
-        .shortest_length = 4,
-        .longest_length = 4,
-        .shortest_ordinal = 0,
-        .longest_ordinal = 0,
-        .mean = 4,
-        .q1 = 4,
-        .median = 4,
-        .q3 = 4,
-        .range = 0,
-        .nx = .{ .n50 = 4, .l50 = 1, .n90 = 4, .l90 = 1 },
-        .ngx = .{},
-        .aun_numerator = 16,
-    };
+    const summary = LengthSummary{ .count = 1, .total = 4, .shortest = 4, .longest = 4, .mean = 4, .q1 = 4, .median = 4, .q3 = 4, .nx = .{ .n50 = 4, .l50 = 1, .n90 = 4, .l90 = 1 }, .squares = 16 };
     var letters = fasta.Letters{};
     letters.counts['A'] = 4;
     for (std.enums.values(Format)) |format| {
@@ -1488,7 +1481,7 @@ test "[failure] - [stats diagnostics]: reports the indexed and observed totals" 
     try std.testing.expect(failure.primary().?.at.record == null);
 }
 
-test "[failure] - [stats diagnostics]: releases required lengths and unsorted traversal storage" {
+test "[failure] - [stats diagnostics]: releases the lengths of an index in any order" {
     var seen: u64 = 0;
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkStatsAllocationFailure, .{ "tests/data/simple.fasta", .{}, &seen });
     var tmp = std.testing.tmpDir(.{});
@@ -1505,7 +1498,6 @@ test "[failure] - [stats diagnostics]: releases required lengths and unsorted tr
     fai.close(std.testing.io);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkStatsAllocationFailure, .{ path, .{}, &seen });
     try std.testing.expect(seen & (@as(u64, 1) << @intFromEnum(diagnostics.AllocationRole.lengths)) != 0);
-    try std.testing.expect(seen & (@as(u64, 1) << @intFromEnum(diagnostics.AllocationRole.traversal_order)) != 0);
 }
 
 test "[failure] - [stats diagnostics]: releases the runs of N and the contigs" {
@@ -1524,6 +1516,7 @@ test "[failure] - [stats diagnostics]: releases the runs of N and the contigs" {
         }
         seen = 0;
         try std.testing.checkAllAllocationFailures(std.testing.allocator, checkStatsAllocationFailure, .{ path, .{ .assembly = true, .genome_size = 30 }, &seen });
-        for ([_]diagnostics.AllocationRole{ .n_runs, .lengths, .retained_names }) |role| try std.testing.expect(seen & (@as(u64, 1) << @intFromEnum(role)) != 0);
+        for ([_]diagnostics.AllocationRole{ .lengths, .retained_names }) |role| try std.testing.expect(seen & (@as(u64, 1) << @intFromEnum(role)) != 0);
+        try std.testing.expectEqual(indexed, seen & (@as(u64, 1) << @intFromEnum(diagnostics.AllocationRole.n_runs)) == 0);
     }
 }

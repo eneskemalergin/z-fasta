@@ -258,15 +258,7 @@ pub fn reverseInto(dst: []u8, src: []const u8, do_complement: bool) void {
     }
 }
 
-pub const NRun = extern struct {
-    start: u64,
-    record: u32,
-    length: u32,
-
-    pub fn touches(self: NRun, record: u32, start: u64) bool {
-        return self.record == record and self.start +| self.length == start;
-    }
-};
+pub const NRun = extern struct { start: u64, record: u32, length: u32 };
 
 pub const Foreign = struct { kind: SequenceType, symbols: u64 };
 
@@ -309,8 +301,7 @@ pub const LetterCounter = struct {
     allocator: std.mem.Allocator,
     letters: Letters = .{},
     n_runs: ?std.ArrayList(NRun) = null,
-    n_runs_limit: usize = N_RUNS_LIMIT,
-    shortest_run: u32 = 1,
+    drain: ?Drain = null,
     record: u32 = 0,
     expects_nucleotides: bool = true,
     soft_masked: bool = false,
@@ -322,7 +313,10 @@ pub const LetterCounter = struct {
     staged_len: usize = 0,
     staged: [BLOCK_BYTES]u8 = undefined,
 
+    pub const Drain = struct { context: *anyopaque, take: *const fn (*anyopaque, []const NRun) error{OutOfMemory}!void };
+
     pub const N_RUNS_LIMIT = 1 << 18;
+    const DRAINED_RUNS = 1 << 12;
     const BLOCK_BYTES = 255 * SIMD_CHUNK_SIZE;
     const STAGED_BELOW_BYTES = 1024;
     const GROUP = 5;
@@ -530,23 +524,22 @@ pub const LetterCounter = struct {
         }
     }
 
-    fn continuesRun(runs: []const NRun) bool {
-        const last = runs[runs.len - 1];
-        return runs.len > 1 and runs[runs.len - 2].touches(last.record, last.start);
-    }
-
     fn addRun(self: *LetterCounter, start: u64, length: u64) error{OutOfMemory}!void {
         const runs = if (self.n_runs) |*runs| runs else return;
         if (length == 0) return;
         if (runs.items.len != 0) {
             const last = &runs.items[runs.items.len - 1];
-            if (last.touches(self.record, start) and length <= std.math.maxInt(u32) - last.length) {
+            if (last.record == self.record and last.start + last.length == start and length <= std.math.maxInt(u32) - last.length) {
                 last.length += @intCast(length);
                 return;
             }
-            if (last.length < self.shortest_run and !last.touches(self.record, start) and !continuesRun(runs.items)) runs.items.len -= 1;
         }
-        if (runs.items.len == self.n_runs_limit) return self.deinit();
+        if (self.drain) |drain| {
+            if (runs.items.len == DRAINED_RUNS) {
+                try drain.take(drain.context, runs.items);
+                runs.clearRetainingCapacity();
+            }
+        } else if (runs.items.len == N_RUNS_LIMIT) return self.deinit();
         try runs.append(self.allocator, .{ .start = start, .record = self.record, .length = @intCast(length) });
     }
 };
@@ -2350,17 +2343,29 @@ test "[property] - [fasta scanner]: matches scalar structural boundaries" {
     }
 }
 
-test "[edge] - [letters]: a run of N past four billion keeps its last piece, and a short run gives way" {
-    var counter = LetterCounter{ .allocator = std.testing.allocator, .n_runs = .empty, .shortest_run = 10 };
-    defer counter.deinit();
+test "[edge] - [letters]: a run of N past four billion is split, and a drain takes every run in order" {
     const most: u64 = std.math.maxInt(u32);
-    for ([_][2]u64{ .{ 0, 3 }, .{ 20, 4 }, .{ 24, 6 }, .{ 40, 9 }, .{ 100, most }, .{ 100 + most, 5 }, .{ 200 + most, 1 }, .{ 300 + most, 12 } }) |run| try counter.addRun(run[0], run[1]);
-    try std.testing.expectEqualSlices(NRun, &.{
-        .{ .start = 20, .record = 0, .length = 10 },
-        .{ .start = 100, .record = 0, .length = most },
-        .{ .start = 100 + most, .record = 0, .length = 5 },
-        .{ .start = 300 + most, .record = 0, .length = 12 },
-    }, counter.n_runs.?.items);
+    const Taken = struct {
+        runs: std.ArrayList(NRun) = .empty,
+
+        fn take(context: *anyopaque, runs: []const NRun) error{OutOfMemory}!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            try self.runs.appendSlice(std.testing.allocator, runs);
+        }
+    };
+    var taken = Taken{};
+    defer taken.runs.deinit(std.testing.allocator);
+    var counter = LetterCounter{ .allocator = std.testing.allocator, .n_runs = .empty, .drain = .{ .context = &taken, .take = Taken.take } };
+    defer counter.deinit();
+    for ([_][2]u64{ .{ 0, 3 }, .{ 3, 4 }, .{ 100, most }, .{ 100 + most, 5 } }) |run| try counter.addRun(run[0], run[1]);
+    try std.testing.expectEqualSlices(NRun, &.{ .{ .start = 0, .record = 0, .length = 7 }, .{ .start = 100, .record = 0, .length = most }, .{ .start = 100 + most, .record = 0, .length = 5 } }, counter.n_runs.?.items);
+    for (0..3 * LetterCounter.DRAINED_RUNS) |i| {
+        try counter.addRun(200 + most + 2 * i, 1);
+        try std.testing.expect(counter.n_runs.?.items.len <= LetterCounter.DRAINED_RUNS);
+    }
+    try taken.runs.appendSlice(std.testing.allocator, counter.n_runs.?.items);
+    try std.testing.expectEqual(3 + 3 * LetterCounter.DRAINED_RUNS, taken.runs.items.len);
+    for (taken.runs.items[3..], 0..) |run, i| try std.testing.expectEqual(NRun{ .start = 200 + most + 2 * i, .record = 0, .length = 1 }, run);
 }
 
 test "[edge] - [fasta scanner]: a header that ends where a full line would ends the run" {

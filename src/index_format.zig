@@ -432,7 +432,6 @@ pub const IndexSelection = union(enum) {
 pub const LoadMode = union(enum) {
     lookup_full_map,
     catalog,
-    stats_scan,
     requested: []const []const u8,
     stream,
     on_access,
@@ -535,10 +534,14 @@ pub const LoadedIndex = struct {
         return true;
     }
 
-    pub fn readNRuns(self: *const LoadedIndex, allocator: std.mem.Allocator, failure: *diagnostics.Failure) diagnostics.Error!?[]const fasta.NRun {
+    pub fn nRuns(self: *const LoadedIndex, failure: *diagnostics.Failure) diagnostics.Error!?NRunStream {
         const zfi = self.zfi orelse return null;
-        var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi } };
-        return zfi.readNRuns(allocator, &context);
+        const section = zfi.layout.sections.get(.n_runs);
+        if (section.len == 0) return null;
+        var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi, .location = .{ .offset = section.start } } };
+        if (section.len % @sizeOf(fasta.NRun) != CHECK_BYTES) return context.damaged(.n_runs);
+        var check: [CHECK_BYTES]u8 = undefined;
+        return .{ .zfi = zfi, .check = std.mem.readInt(u64, (try zfi.read(section.start, &check, &context))[0..CHECK_BYTES], .little), .read = CHECK_BYTES };
     }
 
     pub fn fastaBytesAt(self: *const LoadedIndex, start: u64) ?[]const u8 {
@@ -832,23 +835,6 @@ const Zfi = struct {
         if (!encoded.decode(letters)) return context.damaged(.letters);
     }
 
-    fn readNRuns(self: *Zfi, allocator: std.mem.Allocator, context: *Diagnostics) diagnostics.Error!?[]const fasta.NRun {
-        const section = self.layout.sections.get(.n_runs);
-        if (section.len == 0) return null;
-        context.at = .{ .source = .zfi, .location = .{ .offset = section.start } };
-        if (section.len % @sizeOf(fasta.NRun) != CHECK_BYTES) return context.damaged(.n_runs);
-        var check: [CHECK_BYTES]u8 = undefined;
-        check = (try self.read(section.start, &check, context))[0..CHECK_BYTES].*;
-        const count = std.math.cast(usize, section.len / @sizeOf(fasta.NRun)) orelse return context.damaged(.n_runs);
-        const runs = allocator.alloc(fasta.NRun, count) catch return context.allocation(.n_runs, section.len);
-        errdefer allocator.free(runs);
-        const bytes = std.mem.sliceAsBytes(runs);
-        const got = try self.read(section.start + CHECK_BYTES, bytes, context);
-        if (got.ptr != bytes.ptr) @memcpy(bytes, got);
-        if (checksum(0, bytes) != std.mem.readInt(u64, &check, .little)) return context.damaged(.n_runs);
-        return runs;
-    }
-
     fn sideTable(self: *Zfi, offset: u64, seq_len: u64, context: *Diagnostics) diagnostics.Error![]const LineRun {
         if (self.side_tables.get(offset)) |table| if (table.seq_len == seq_len) return table.runs;
         const section = self.layout.sections.get(.side_tables);
@@ -1128,6 +1114,30 @@ fn radixSort(keys: []u64, scratch: []u64, low_bit: u7) void {
     }
     if (source.ptr != keys.ptr) @memcpy(keys, source);
 }
+
+pub const NRunStream = struct {
+    zfi: *Zfi,
+    check: u64,
+    read: u64,
+    hasher: std.hash.XxHash3 = .init(0),
+    is_checked: bool = false,
+
+    pub fn next(self: *NRunStream, buffer: []u8, failure: *diagnostics.Failure) diagnostics.Error![]align(1) const fasta.NRun {
+        if (self.is_checked) return &.{};
+        const section = self.zfi.layout.sections.get(.n_runs);
+        var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi, .location = .{ .offset = section.start } } };
+        const wanted = buffer[0..@intCast(@min(buffer.len / @sizeOf(fasta.NRun) * @sizeOf(fasta.NRun), section.len - self.read))];
+        if (wanted.len == 0) {
+            if (self.hasher.final() != self.check) return context.damaged(.n_runs);
+            self.is_checked = true;
+            return &.{};
+        }
+        const bytes = try self.zfi.read(section.start + self.read, wanted, &context);
+        self.hasher.update(bytes);
+        self.read += bytes.len;
+        return std.mem.bytesAsSlice(fasta.NRun, bytes);
+    }
+};
 
 pub const EntryStream = struct {
     index: LoadedIndex,
@@ -1592,13 +1602,7 @@ fn tryLoadFai(
         return rows;
     }
 
-    const streamed_mode: ?StreamedFaiMode = switch (mode) {
-        .stats_scan => .stats_scan,
-        .requested => |names| .{ .requested = names },
-        .lookup_full_map, .catalog, .on_access => null,
-        .stream => unreachable,
-    };
-    if (streamed_mode) |selected| return @as(?LoadedIndex, try loadFaiStreamed(backing_allocator, io, fai_file, fasta_file, fasta_stat, selected, context));
+    if (mode == .requested) return try loadFaiStreamed(backing_allocator, io, fai_file, fasta_file, fasta_stat, mode.requested, context);
 
     const fai_size = std.math.cast(usize, fai_stat.size) orelse return context.capacity(.map_bytes, std.math.maxInt(usize), fai_stat.size);
     var fai_map = platform.mapFileReadOnly(io, fai_file, fai_size) catch |err| return context.mapping(fai_stat.size, err);
@@ -1707,18 +1711,13 @@ fn loadFaiLazy(allocator: std.mem.Allocator, data: []const u8, context: *Diagnos
     return .{ .lines = lines.items, .names = .{ .slots = names.finish(), .row_count = row_count }, .checked = checked };
 }
 
-const StreamedFaiMode = union(enum) {
-    stats_scan,
-    requested: []const []const u8,
-};
-
 fn loadFaiStreamed(
     backing_allocator: std.mem.Allocator,
     io: std.Io,
     fai_file: std.Io.File,
     fasta_file: std.Io.File,
     fasta_stat: std.Io.File.Stat,
-    mode: StreamedFaiMode,
+    names: []const []const u8,
     context: *Diagnostics,
 ) diagnostics.Error!LoadedIndex {
     var arena = std.heap.ArenaAllocator.init(backing_allocator);
@@ -1726,29 +1725,19 @@ fn loadFaiStreamed(
     const allocator = arena.allocator();
 
     var records_list: std.ArrayList(IndexRecord) = .empty;
-    const records_allocator = if (mode == .stats_scan) backing_allocator else allocator;
-    defer if (mode == .stats_scan) records_list.deinit(backing_allocator);
     var slices_list: std.ArrayList([]const u8) = .empty;
-    const single_name = switch (mode) {
-        .requested => |names| if (names.len == 1) names[0] else null,
-        .stats_scan => null,
-    };
+    const single_name = if (names.len == 1) names[0] else null;
     var requested: std.StringHashMapUnmanaged(u32) = .empty;
     var maybe_requested: ?*NamePrefilter = null;
-    switch (mode) {
-        .requested => |names| {
-            if (single_name == null) {
-                requested = try requestedNameMap(allocator, names, context);
-                maybe_requested = allocator.create(NamePrefilter) catch return context.allocation(.name_map, @sizeOf(NamePrefilter));
-                maybe_requested.?.* = .{};
-                for (names) |name| maybe_requested.?.add(name);
-            }
-            const count = if (single_name != null) 1 else requested.count();
-            records_list.ensureTotalCapacityPrecise(allocator, count) catch return context.allocation(.records, @as(u64, count) * @sizeOf(IndexRecord));
-            slices_list.ensureTotalCapacityPrecise(allocator, count) catch return context.allocation(.name_slices, @as(u64, count) * @sizeOf([]const u8));
-        },
-        .stats_scan => {},
+    if (single_name == null) {
+        requested = try requestedNameMap(allocator, names, context);
+        maybe_requested = allocator.create(NamePrefilter) catch return context.allocation(.name_map, @sizeOf(NamePrefilter));
+        maybe_requested.?.* = .{};
+        for (names) |name| maybe_requested.?.add(name);
     }
+    const count = if (single_name != null) 1 else requested.count();
+    records_list.ensureTotalCapacityPrecise(allocator, count) catch return context.allocation(.records, @as(u64, count) * @sizeOf(IndexRecord));
+    slices_list.ensureTotalCapacityPrecise(allocator, count) catch return context.allocation(.name_slices, @as(u64, count) * @sizeOf([]const u8));
 
     const buffers = backing_allocator.alloc(u8, 2 * FAI_READER_BUFFER_BYTES) catch return context.allocation(.reader_buffer, 2 * FAI_READER_BUFFER_BYTES);
     defer backing_allocator.free(buffers);
@@ -1759,42 +1748,41 @@ fn loadFaiStreamed(
     var row_number: u64 = 0;
     var record_number: u64 = 0;
     while (true) {
-        const current_offset = file_reader.logicalPos();
-        context.at.location.offset = current_offset;
-        context.at.location.line = try context.nextOrdinal(row_number, .physical_lines);
-        context.at.location.column = 1;
-        context.at.record = null;
-        var long_fields: ?FaiLineFields = null;
-        const available = file_reader.interface.buffered();
-        var name_end: ?usize = null;
-        const maybe_line = if (@call(.always_inline, faiLineBreaks, .{available})) |breaks| buffered: {
-            file_reader.interface.toss(breaks.end + 1);
-            name_end = breaks.tab orelse breaks.end;
-            break :buffered available[0..breaks.end];
-        } else file_reader.interface.takeDelimiter('\n') catch |err| switch (err) {
-            error.ReadFailed => return context.ioFailure(.read, file_reader.err orelse err),
-            error.StreamTooLong => long: {
-                context.at.record = try context.nextOrdinal(record_number, .records);
-                const parsed = try takeLongFaiLine(&file_reader, long_line_buffer, context);
-                long_fields = parsed.fields;
-                break :long parsed.name;
-            },
-        };
-        const line = maybe_line orelse break;
+        const offset = file_reader.logicalPos();
         row_number += 1;
+        const available = file_reader.interface.buffered();
+        var long_fields: ?FaiLineFields = null;
+        const name, const line = if (@call(.always_inline, faiLineBreaks, .{available})) |breaks| buffered: {
+            file_reader.interface.toss(breaks.end + 1);
+            break :buffered .{ available[0 .. breaks.tab orelse breaks.end], available[0..breaks.end] };
+        } else unbuffered: {
+            context.at.location = .{ .offset = offset, .line = row_number, .column = 1 };
+            context.at.record = null;
+            const line = file_reader.interface.takeDelimiter('\n') catch |err| switch (err) {
+                error.ReadFailed => return context.ioFailure(.read, file_reader.err orelse err),
+                error.StreamTooLong => {
+                    context.at.record = record_number + 1;
+                    const parsed = try takeLongFaiLine(&file_reader, long_line_buffer, context);
+                    long_fields = parsed.fields;
+                    break :unbuffered .{ parsed.name, parsed.name };
+                },
+            } orelse break;
+            break :unbuffered .{ line[0 .. std.mem.findScalar(u8, line, '\t') orelse line.len], line };
+        };
         if (line.len == 0 and long_fields == null) continue;
-        record_number = try context.nextOrdinal(record_number, .records);
-        context.at.record = record_number;
+        record_number += 1;
         saw_record = true;
 
         var matched: ?std.StringHashMapUnmanaged(u32).Entry = null;
-        if (mode != .stats_scan) {
-            const name = if (long_fields != null) line else line[0 .. name_end orelse std.mem.findScalar(u8, line, '\t') orelse line.len];
-            if (single_name == null and maybe_requested.?.mayHold(name)) matched = requested.getEntry(name);
-            const wanted = if (single_name) |only| std.mem.eql(u8, name, only) else if (matched) |entry| entry.value_ptr.* == UNMATCHED_RECORD_INDEX else false;
-            if (!wanted) continue;
+        if (single_name) |only| {
+            if (!std.mem.eql(u8, name, only)) continue;
+        } else {
+            if (maybe_requested.?.mayHold(name)) matched = requested.getEntry(name);
+            if ((matched orelse continue).value_ptr.* != UNMATCHED_RECORD_INDEX) continue;
         }
 
+        context.at.location = .{ .offset = offset, .line = row_number, .column = 1 };
+        context.at.record = record_number;
         const fields = long_fields orelse try parseFaiIndexLine(line, context);
 
         const rec = IndexRecord{
@@ -1807,42 +1795,24 @@ fn loadFaiStreamed(
         };
         try checkUniformGeometry(rec, fasta_stat.size, context);
 
-        const rec_index = records_list.items.len;
-        switch (mode) {
-            .requested => {
-                const name = if (matched) |entry| entry.key_ptr.* else single_name.?;
-                slices_list.append(allocator, name) catch return context.allocation(.name_slices, null);
-                if (matched) |entry| entry.value_ptr.* = @intCast(rec_index);
-            },
-            .stats_scan => {},
-        }
-        records_list.append(records_allocator, rec) catch return context.allocation(.records, null);
-        if (mode != .stats_scan and records_list.items.len == if (single_name != null) 1 else requested.count()) break;
+        slices_list.append(allocator, if (matched) |entry| entry.key_ptr.* else single_name.?) catch return context.allocation(.name_slices, null);
+        if (matched) |entry| entry.value_ptr.* = @intCast(records_list.items.len);
+        records_list.append(allocator, rec) catch return context.allocation(.records, null);
+        if (records_list.items.len == count) break;
     }
 
     if (!saw_record) return context.fail(.{ .@"index.no_records" = .{ .format = .fai } });
 
-    if (mode != .stats_scan and single_name == null) discardUnmatchedNames(&requested, slices_list.allocatedSlice(), records_list.items.len);
+    if (single_name == null) discardUnmatchedNames(&requested, slices_list.allocatedSlice(), records_list.items.len);
 
-    const owned_records = if (mode == .stats_scan)
-        allocator.dupe(IndexRecord, records_list.items) catch return context.allocation(.records, null)
-    else
-        records_list.toOwnedSlice(allocator) catch return context.allocation(.records, null);
-    const owned_slices: []const []const u8 = switch (mode) {
-        .requested => slices_list.toOwnedSlice(allocator) catch return context.allocation(.name_slices, null),
-        .stats_scan => &.{},
-    };
-
-    const name_map: ?std.StringHashMapUnmanaged(u32) = switch (mode) {
-        .requested => if (single_name != null) null else requested,
-        .stats_scan => null,
-    };
+    const owned_records = records_list.toOwnedSlice(allocator) catch return context.allocation(.records, null);
+    const owned_slices = slices_list.toOwnedSlice(allocator) catch return context.allocation(.name_slices, null);
 
     return LoadedIndex{
         .io = io,
         .fasta_file = fasta_file,
         .records = .{ .owned = owned_records },
-        .name_map = name_map,
+        .name_map = if (single_name != null) null else requested,
         .name_slices = owned_slices,
         .fasta_size = fasta_stat.size,
         .source = .fai,

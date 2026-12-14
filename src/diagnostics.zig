@@ -227,7 +227,6 @@ pub const AllocationRole = enum {
     request_names,
     request_collection,
     lengths,
-    traversal_order,
     validation_identifiers,
     validation_report,
     output_buffer,

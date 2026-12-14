@@ -364,6 +364,60 @@ test "[edge] - [stats report]: an assembly of N alone has no contigs, and runs p
     try std.testing.expect(std.mem.find(u8, read, "  gaps: 1\n  gap_symbols: 12\n  contigs: 2\n  contig_symbols: 524290\n  longest_contig: 524289\n") != null);
 }
 
+test "[property] - [stats report]: gaps and contigs equal a walk over every base, by index and by file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    for (0..40) |case| {
+        _ = arena.reset(.retain_capacity);
+        errdefer std.debug.print("seed={d} case={d}\n", .{ std.testing.random_seed, case });
+        var data = std.Io.Writer.Allocating.init(allocator);
+        var gaps = [2]u64{ 0, 0 };
+        var contigs = [2]u64{ 0, 0 };
+        var longest: u64 = 0;
+        const many = case % 10 == 0;
+        for (0..if (many) 3000 else random.intRangeAtMost(usize, 1, 6)) |record| {
+            try data.writer.print(">r{d}\n", .{record});
+            const width = ([_]u64{ 1, 7, 60, 61, 1 << 40 })[random.uintLessThan(usize, 5)];
+            var at: u64 = 0;
+            var contig: u64 = 0;
+            var before_n = true;
+            const pieces = if (many) 2 else ([_]usize{ 1, 3, 40, 9000 })[random.uintLessThan(usize, 4)];
+            for (0..pieces) |_| {
+                const is_n = !before_n or (at == 0 and random.boolean());
+                before_n = is_n;
+                const length: u64 = if (is_n) ([_]u64{ 1, 9, 10, 11, 70 })[random.uintLessThan(usize, 5)] else random.intRangeAtMost(u64, 1, if (pieces > 100) 9 else 1500);
+                for (0..length) |_| {
+                    try data.writer.writeByte(if (is_n) "Nn"[random.uintLessThan(usize, 2)] else "ACGTacgtRY"[random.uintLessThan(usize, 10)]);
+                    at += 1;
+                    if (at % width == 0) try data.writer.writeByte('\n');
+                }
+                if (!is_n or length < 10) {
+                    contig += length;
+                    continue;
+                }
+                gaps = .{ gaps[0] + 1, gaps[1] + length };
+                if (contig != 0) contigs = .{ contigs[0] + 1, contigs[1] + contig };
+                longest = @max(longest, contig);
+                contig = 0;
+            }
+            if (contig != 0) contigs = .{ contigs[0] + 1, contigs[1] + contig };
+            longest = @max(longest, contig);
+            if (at % width != 0) try data.writer.writeByte('\n');
+        }
+        var file = try support.ZfiFile.create(allocator, "stats-gaps", data.written());
+        defer file.remove();
+        const expected = try std.fmt.allocPrint(allocator, "\n  gaps: {d}\n  gap_symbols: {d}\n  contigs: {d}\n  contig_symbols: {d}\n  longest_contig: {d}\n", .{ gaps[0], gaps[1], contigs[0], contigs[1], longest });
+        const indexed = try captureStats(allocator, &.{ ZFASTA_BIN, "stats", "--assembly", "--genome-size", "9999", file.fasta_path });
+        try std.testing.expect(std.mem.find(u8, indexed, expected) != null);
+        try std.Io.Dir.cwd().deleteFile(io, file.zfi_path);
+        const read = try captureStats(allocator, &.{ ZFASTA_BIN, "stats", "--assembly", "--genome-size", "9999", file.fasta_path });
+        try std.testing.expectEqualStrings(try std.mem.replaceOwned(u8, allocator, indexed, try std.fmt.allocPrint(allocator, "  index: {s}\n", .{file.zfi_path}), "  index: none\n"), read);
+    }
+}
+
 test "[cli] - [stats]: an assembly needs nucleotides" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -159,13 +159,13 @@ feature_readme() {
     local name
     readme_head "Statistics" "\`z-fasta stats\` against $((${#LANES[@]} - 3)) other tools that summarize a FASTA."
     cat <<MD
-A report on a FASTA has two halves: the lengths, with everything made from them such as N50, and the composition, for which every base has to be read and counted once. So the time follows the size of the file, and the memory follows the number of records, since a median needs every length. The comparison is on files without an index, which every tool here reads from start to end. A \`.zfi\` holds both halves already, and z-fasta answers from it without reading a base.
+A report on a FASTA has two halves: the lengths, with everything made from them such as N50, and the composition, for which every base has to be read and counted once. So the time follows the size of the file. A median needs every length, which costs most tools memory for each record; z-fasta counts equal lengths instead of keeping them. The comparison is on files without an index, which every tool here reads from start to end. A \`.zfi\` holds both halves already, and z-fasta answers from it without reading a base.
 
 ## Findings
 
 - **A genome:** the full report on 3.1 billion bases takes $(rep value full human-genome z-fasta time). The fastest other tool with the same fields is $(rep lead full human-genome), and SeqKit, with fewer, takes $(rep value full human-genome seqkit time).
 - **Many records:** Swiss-Prot, 575,748 proteins, takes $(rep value full swissprot z-fasta time); the fastest full report by another tool is $(rep lead full swissprot).
-- **Memory:** $(rep range full z-fasta memory real) on the real files and $(rep value full records-1m z-fasta memory) with 1,000,000 records. It grows with the records and not with the bases.
+- **Memory:** $(rep range full z-fasta memory real) on the real files and $(rep value full records-1m z-fasta memory) with 1,000,000 records. Neither the bases nor the records make it grow.
 - **With an index:** a \`.zfi\` answers for the genome in $(rep value full human-genome z-fasta-zfi time) and for Swiss-Prot in $(rep value full swissprot z-fasta-zfi time). A \`.fai\` holds no letters, so the genome still takes $(rep value full human-genome z-fasta-fai time).
 
 $(picture isocost "Time and peak memory of each tool relative to z-fasta")

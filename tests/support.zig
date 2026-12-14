@@ -10,7 +10,7 @@ pub const ZFASTA_BIN = if (std.fs.path.isAbsolute(test_options.binary_path)) tes
 
 pub fn loadIndex(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, mode: main.index_format.LoadMode) diagnostics.Error!main.index_format.LoadedIndex {
     var failure: diagnostics.Failure = undefined;
-    failure.reset(if (mode == .stats_scan) .stats else .get);
+    failure.reset(.get);
     return main.index_format.loadIndex(allocator, io, fasta_path, .automatic, mode, &failure);
 }
 
