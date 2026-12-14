@@ -41,7 +41,7 @@ while read -r name path pin light dark shape label; do
 done <<'TABLE'
 z-fasta zig-out/bin/z-fasta - #f7a41d #f7a41d circle z-fasta
 z-fasta-fai zig-out/bin/z-fasta - #f7a41d #f7a41d hexagon z-fasta .fai
-z-fasta-zfi zig-out/bin/z-fasta - #f7a41d #f7a41d hexagon z-fasta .zfi
+z-fasta-zfi zig-out/bin/z-fasta - #f7a41d #f7a41d triangle-right z-fasta .zfi
 z-fasta-package zig-out/bin/z-fasta-library - #f7a41d #f7a41d hexagon z-fasta package
 noodles bench/cache/adapters/noodles-adapter NOODLES_VERSION #e74d0a #fa5654 diamond noodles
 rust-bio bench/cache/adapters/rust-bio-adapter RUSTBIO_VERSION #8d2b00 #aa4e00 triangle rust-bio

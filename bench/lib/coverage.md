@@ -12,7 +12,9 @@ Every option of the command line and every call of the package, with the Zig tes
   - `--strand-aware`, `--honor-strand`, `--rc`, `--complement-only`, `--reverse-only`, and their combinations: `test_get.zig`. Real files: 1,000,000 bases turned each way. Random commands: all of them, on every line layout and both index formats.
   - `--annotate-rc`, `--summary`: `test_get.zig`. Random commands: half of them.
 - **`stats`**
-  - The report: `test_stats.zig`. Real files: every field, through a `.zfi` and a `.fai`, against `bench/lib/facts.py`.
+  - The report: `test_stats.zig`. Real files: every field, without an index, through a `.zfi`, and through a `.fai`, against `bench/lib/facts.py`.
+  - `--genome-size`, `--assembly`: `test_stats.zig`. Real files: every value, from the file, its index, and a pipe, against `bench/lib/assembly.py`.
+  - `--table`, `--json`, several files: `test_stats.zig`. Real files: the table and the JSON hold the values of the text.
 - **`validate`**, all on the four real files by `bench/lib/findings.py`, except where a file is too large for a second pass
   - The report, its codes, and the exit status: `test_validate.zig`. Copies with one defect each: 13 made for the exact set of codes, and 600 in the defect sweep.
   - `--strict`, `--json`: `test_validate.zig`. One copy with a warning, which has to become an error, and every check reads the JSON.

@@ -7,10 +7,11 @@ and edges.tsv. Each figure is written per theme as an SVG and as the PNG the
 README shows. SPEC names what it shows:
 
   isocost  time against peak memory, both relative to z-fasta, one panel per
-           family; SPEC is FAMILY/PANEL TITLE, separated by semicolons. A small
-           mark per case, a large one at their median with its 95% confidence
-           interval on both axes, and curves of equal cost, the mean of the two
-           ratios
+           family; SPEC is FAMILY/PANEL TITLE, or FAMILY/PANEL TITLE/LANE to
+           leave out a lane that does another job, separated by semicolons. A
+           small mark per case, a large one at their median with its 95%
+           confidence interval on both axes, and curves of equal cost, the mean
+           of the two ratios
   sweep    time and peak memory against the number of records or bytes of the
            file; SPEC is FAMILY/X/SOURCES, X being records or bytes
   vary     time against the parameter a family varies, one panel per source, or
@@ -45,9 +46,9 @@ THEMES = {
     "light": dict(bg="#ffffff", ink="#1f2328", soft="#59636e", faint="#818b98", grid="#e4e8ec", win="#fff4e0"),
     "dark": dict(bg="#0d1117", ink="#f0f6fc", soft="#9198a1", faint="#656c76", grid="#262c36", win="#2a1f0c"),
 }
-MARKERS = dict(zip(("circle", "square", "diamond", "triangle", "triangle-down", "plus", "star", "cross", "pentagon", "hexagon"), "osD^vP*XpH"))
+MARKERS = dict(zip(("circle", "square", "diamond", "triangle", "triangle-down", "triangle-right", "plus", "star", "cross", "pentagon", "hexagon"), "osD^v>P*XpH"))
 # Drawn at one size, the shapes do not look the same size.
-SCALE = {"star": 1.45, "plus": 1.15, "cross": 1.15, "triangle": 1.15, "triangle-down": 1.15, "pentagon": 1.2, "hexagon": 1.5}
+SCALE = {"star": 1.45, "plus": 1.15, "cross": 1.15, "triangle": 1.15, "triangle-down": 1.15, "triangle-right": 1.35, "pentagon": 1.2, "hexagon": 1.5}
 SUBJECT = "z-fasta"
 # What a cell of the edge matrix says about its tool: color and strength per theme.
 VERDICTS = {
@@ -89,7 +90,7 @@ def mib_text(mib):
 
 
 def ratio_text(r):
-    return f"{r:,.0f}x" if r >= 10 else f"{r:.1f}x"
+    return f"{r:,.0f}x" if r >= 10 else f"{r:.1f}x" if r >= 0.095 else f"{r:.1g}x"
 
 
 def ms_tick(v):
@@ -257,15 +258,15 @@ class Figures:
 
     def isocost(self, stem, title, spec, theme):
         t = THEMES[theme]
-        panels = [p.split("/", 1) for p in spec.split(";")]
+        panels = [(*p.split("/"), None)[:3] for p in spec.split(";")]
         fig, axes = self.frame(theme, 1, len(panels), 11.5, 5.6)
         shown = {SUBJECT}
-        for ax, (family, name) in zip(axes[0], panels):
+        for ax, (family, name, left_out) in zip(axes[0], panels):
             data, cases = {}, [k for k in self.rows if k[0] == family and SUBJECT in self.rows[k]]
             for key in cases:
                 own = self.rows[key][SUBJECT]
                 for lane, v in self.rows[key].items():
-                    if lane != SUBJECT:
+                    if lane not in (SUBJECT, left_out):
                         data.setdefault(lane, []).append((v["ms"] / own["ms"], v["mib"] / own["mib"]))
             self.plane(ax, data, theme)
             ax.set_title(f"{name}: {len(cases)} cases", loc="left", fontsize=10, color=t["ink"], fontweight="bold", pad=8)

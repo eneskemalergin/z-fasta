@@ -271,9 +271,9 @@ $(main_picture bench/get/results/figures/lookup "Time and peak memory of getting
 
 ### Stats
 
-The full report, lengths and composition:
+The full report, lengths and composition, from a file without an index, and from one with a \`.zfi\`:
 
-$(of stats times full z-fasta z-fasta-fai noodles rust-bio seqkit)
+$(of stats times full z-fasta z-fasta-zfi noodles rust-bio seqkit)
 
 [Everything about stats](bench/stats/README.md)
 
