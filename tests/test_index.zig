@@ -1259,6 +1259,20 @@ test "[property] - [letters]: counts and runs of N equal a walk over every byte,
         try std.testing.expectEqual(walked.n_runs == null, counter.n_runs == null);
         if (walked.n_runs) |runs| try std.testing.expectEqualSlices(NRun, runs.items, counter.n_runs.?.items);
         try std.testing.expectEqualDeep(try scanRecords(allocator, data.written()), counted);
+        const shortest = ([_]u32{ 2, 10, 71 })[random.uintLessThan(usize, 3)];
+        var long_runs = LetterCounter{ .allocator = std.testing.allocator, .n_runs = .empty, .shortest_run = shortest };
+        defer long_runs.deinit();
+        _ = try scanRecordsWith(allocator, data.written(), try allocator.alloc(u8, read_bytes), &failure, &long_runs);
+        _ = long_runs.finish();
+        try std.testing.expectEqual(walked.n_runs == null, long_runs.n_runs == null);
+        if (walked.n_runs) |runs| {
+            var kept: usize = 0;
+            for (runs.items) |run| if (run.length >= shortest) {
+                try std.testing.expectEqual(run, long_runs.n_runs.?.items[kept]);
+                kept += 1;
+            };
+            for (long_runs.n_runs.?.items[kept..], 0..) |run, i| try std.testing.expect(i == 0 and run.length < shortest);
+        }
     }
 }
 
@@ -3781,6 +3795,7 @@ test "[failure] - [index]: a FIFO or a directory as the FASTA names its kind in 
     for ([_][]const []const u8{
         &.{ ZFASTA_BIN, "validate", directory },
         &.{ ZFASTA_BIN, "stats", directory },
+        &.{ ZFASTA_BIN, "stats", "--assembly", directory },
     }) |argv| try support.expectCliFailureCode(allocator, argv, .@"io.invalid_path");
 }
 

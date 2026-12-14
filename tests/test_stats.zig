@@ -269,6 +269,158 @@ test "[cli] - [stats report]: a genome size adds its marks, and one that is not 
     try expectCliFailure(allocator, &.{ ZFASTA_BIN, "stats", path, "--genome-size" }, 1, "error [usage.missing_option_value] stats: A required option value is missing. option=genome_size expected=positive_usize\nhint: Correct the command arguments; use --help for accepted options.\n");
 }
 
+const SCAFFOLDS = ">s1\nnnnnnNNNNNACGTACGTACNNNNNNNNNACGT\nNNNNNNNNNNNN\n>s2\nNNNNNACGTACGNNNN\nNNNNNNTTT\n>empty\n>s3\nNNNNNNNNNNN\n>s4\n" ++
+    "A" ** 1000 ++ "\n>s5\n" ++ "C" ** 4000 ++ "N" ** 15 ++ "G" ** 5000 ++ "\n";
+
+test "[cli] - [stats report]: an assembly splits at 10 or more N, by index, file, and pipe" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const path = try support.writeFastaArtifact(allocator, "stats-assembly", SCAFFOLDS);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    const added =
+        \\
+        \\Genome size:
+        \\  genome_size: 20000
+        \\  span_ratio: 0.5048
+        \\  ng50: 1000
+        \\  lg50: 2
+        \\  ng90: n/a
+        \\  lg90: n/a
+        \\  aung: 4113.65
+        \\
+        \\Assembly:
+        \\  gap_min_length: 10
+        \\  gaps: 5
+        \\  gap_symbols: 58
+        \\  contigs: 6
+        \\  contig_symbols: 10038
+        \\  longest_contig: 5000
+        \\  contig_n50: 4000
+        \\  contig_l50: 2
+        \\  contig_n90: 1000
+        \\  contig_l90: 3
+        \\  contig_aun: 4184.17
+        \\  contig_ng50: 1000
+        \\  contig_lg50: 3
+        \\  contig_ng90: n/a
+        \\  contig_lg90: n/a
+        \\  contig_aung: 2100.03
+        \\  records_at_least_1000: 2 10015
+        \\  records_at_least_5000: 1 9015
+        \\  records_at_least_10000: 0 0
+        \\  records_at_least_25000: 0 0
+        \\  records_at_least_50000: 0 0
+        \\  contigs_at_least_1000: 3 10000
+        \\  contigs_at_least_5000: 1 5000
+        \\  contigs_at_least_10000: 0 0
+        \\  contigs_at_least_25000: 0 0
+        \\  contigs_at_least_50000: 0 0
+        \\
+    ;
+    const options = [_][]const u8{ "--assembly", "--genome-size", "20000" };
+    const plain = try runStatsAndCapture(allocator, path);
+    const direct = try std.mem.concat(allocator, u8, &.{ plain, added });
+    try support.expectCliSuccess(allocator, &(.{ ZFASTA_BIN, "stats", path } ++ options), direct);
+    try expectSameReport(allocator, direct, try captureStats(allocator, &(.{ ZFASTA_BIN, "stats", "--json", path } ++ options)));
+    const piped = try std.mem.replaceOwned(u8, allocator, direct, try std.fmt.allocPrint(allocator, "  path: {s}\n", .{path}), "  path: stdin\n");
+    try support.expectCliStdinResult(allocator, &(.{ ZFASTA_BIN, "stats", "-" } ++ options), SCAFFOLDS, 0, piped, "");
+
+    const table = try captureStats(allocator, &(.{ ZFASTA_BIN, "stats", "--table", path } ++ options));
+    try std.testing.expect(std.mem.find(u8, table, "\tn\tng50\tlg50\tgaps\tcontigs\tcontig_n50\tcontig_l50\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, table, "\t1000\t2\t5\t6\t4000\t2\n"));
+
+    const fai = try std.fmt.allocPrint(allocator, "{s}.fai", .{path});
+    defer std.Io.Dir.cwd().deleteFile(io, fai) catch {};
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai, .data = "not an index\n" });
+    try support.expectCliSuccess(allocator, &(.{ ZFASTA_BIN, "stats", path } ++ options), direct);
+
+    const zfi = try std.fmt.allocPrint(allocator, "{s}.zfi", .{path});
+    defer std.Io.Dir.cwd().deleteFile(io, zfi) catch {};
+    try support.writeZfi(allocator, path, SCAFFOLDS);
+    const indexed = try std.mem.replaceOwned(u8, allocator, direct, "  index: none\n", try std.fmt.allocPrint(allocator, "  index: {s}\n", .{zfi}));
+    try support.expectCliSuccess(allocator, &(.{ ZFASTA_BIN, "stats", path } ++ options), indexed);
+}
+
+test "[edge] - [stats report]: an assembly of N alone has no contigs, and runs past the index's limit are read from the file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var unread = try support.ZfiFile.create(allocator, "stats-only-n", ">a\nNNNNNNNNNNNN\n>b\nNNN\nNNNNNNN\n");
+    defer unread.remove();
+    const report = try captureStats(allocator, &.{ ZFASTA_BIN, "stats", "--assembly", "--genome-size", "22", unread.fasta_path });
+    try std.testing.expect(std.mem.find(u8, report, "  gaps: 2\n  gap_symbols: 22\n  contigs: 0\n  contig_symbols: 0\n  longest_contig: 0\n  contig_n50: n/a\n  contig_l50: n/a\n  contig_n90: n/a\n  contig_l90: n/a\n  contig_aun: n/a\n  contig_ng50: n/a\n") != null);
+    try std.testing.expect(std.mem.find(u8, report, "  contig_aung: 0.00\n  records_at_least_1000: 0 0\n") != null);
+
+    var data = std.Io.Writer.Allocating.init(allocator);
+    try data.writer.writeAll(">a\n");
+    try data.writer.splatBytesAll("AN", main.fasta.LetterCounter.N_RUNS_LIMIT);
+    try data.writer.writeAll("ANNNNNNNNNNNNA\n");
+    var crowded = try support.ZfiFile.create(allocator, "stats-many-runs", data.written());
+    defer crowded.remove();
+    try std.testing.expect(crowded.section("NRUN") == null);
+    const read = try captureStats(allocator, &.{ ZFASTA_BIN, "stats", "--assembly", crowded.fasta_path });
+    try std.testing.expect(std.mem.find(u8, read, "  index: none\n") != null);
+    try std.testing.expect(std.mem.find(u8, read, "  gaps: 1\n  gap_symbols: 12\n  contigs: 2\n  contig_symbols: 524290\n  longest_contig: 524289\n") != null);
+}
+
+test "[cli] - [stats]: an assembly needs nucleotides" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_][]const u8{ ">p\nMKVLNNNNNNNNNNNNLL\n", ">x\nACGTACGTACGTNNNNNNNNNNNNACGTX\n" }) |data| {
+        var file = try support.ZfiFile.create(allocator, "stats-assembly-refused", data);
+        defer file.remove();
+        const refusal = try std.fmt.allocPrint(allocator, "error [usage.option_requires] stats: {s}: An option prerequisite is missing. option=assembly required=nucleotides\nhint: Contigs are pieces of DNA or RNA, and this file holds other symbols. See what it holds with: z-fasta validate {s}\n", .{ try support.textLabel(allocator, file.fasta_path), file.fasta_path });
+        try expectCliFailure(allocator, &.{ ZFASTA_BIN, "stats", "--assembly", file.fasta_path }, 1, refusal);
+        try std.Io.Dir.cwd().deleteFile(io, file.zfi_path);
+        try expectCliFailure(allocator, &.{ ZFASTA_BIN, "stats", "--assembly", file.fasta_path }, 1, refusal);
+    }
+}
+
+test "[failure] - [stats]: runs of N that do not fit the records stop an assembly, and nothing else" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const NRun = main.fasta.NRun;
+    const right = [2]NRun{ .{ .start = 2, .record = 0, .length = 10 }, .{ .start = 2, .record = 1, .length = 11 } };
+    var file = try support.ZfiFile.create(allocator, "stats-runs", ">a\nACNNNNNNNNNNGT\n>b\nTTNNNNNNNNNNNAA\n>c\nACGT\n");
+    defer file.remove();
+    const plain = try runStatsAndCapture(allocator, file.fasta_path);
+    const argv = [_][]const u8{ ZFASTA_BIN, "stats", "--assembly", file.fasta_path };
+    const stored = file.section("NRUN").?[8..];
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&right), stored);
+    for ([_][2]NRun{
+        .{ .{ .start = 2, .record = 0, .length = 9 }, right[1] },
+        .{ .{ .start = 5, .record = 0, .length = 10 }, right[1] },
+        .{ .{ .start = std.math.maxInt(u64), .record = 0, .length = 10 }, right[1] },
+        .{ .{ .start = 2, .record = 0, .length = 0 }, .{ .start = 2, .record = 1, .length = 21 } },
+        .{ right[0], .{ .start = 3, .record = 0, .length = 11 } },
+        .{ right[0], .{ .start = 2, .record = 3, .length = 11 } },
+        .{ right[1], right[0] },
+    }) |wrong| {
+        errdefer std.debug.print("{any}\n", .{wrong});
+        @memcpy(stored, std.mem.sliceAsBytes(&wrong));
+        file.sealSection("NRUN");
+        try file.save();
+        try support.expectCliFailureCode(allocator, &argv, .@"index.checksum_mismatch");
+    }
+    @memcpy(stored, std.mem.sliceAsBytes(&right));
+    try file.save();
+    try support.expectCliFailureCode(allocator, &argv, .@"index.checksum_mismatch");
+    try std.testing.expectEqualStrings(plain, try runStatsAndCapture(allocator, file.fasta_path));
+    file.sealSection("NRUN");
+    const length = std.mem.find(u8, file.bytes[0..200], "NRUN").? + 8;
+    file.bytes[length] -= 1;
+    file.sealFront();
+    try file.save();
+    try support.expectCliFailureCode(allocator, &argv, .@"index.checksum_mismatch");
+    file.bytes[length] += 1;
+    file.sealFront();
+    try file.save();
+    try std.testing.expect(std.mem.startsWith(u8, try captureStats(allocator, &argv), plain));
+}
+
 fn expectSameReport(allocator: std.mem.Allocator, report: []const u8, line: []const u8) !void {
     const envelope = (try std.json.parseFromSliceLeaky(std.json.Value, allocator, line, .{})).object;
     try std.testing.expect(envelope.get("accepted").?.bool);
@@ -292,7 +444,10 @@ fn expectSameReport(allocator: std.mem.Allocator, report: []const u8, line: []co
         compared += 1;
         switch (section.get(key).?) {
             .null => try std.testing.expect(std.mem.eql(u8, text, "n/a") or std.mem.eql(u8, text, "none")),
-            .object => |name| try std.testing.expectEqualStrings(text, name.get("value").?.string),
+            .object => |object| if (object.get("value")) |name|
+                try std.testing.expectEqualStrings(text, name.string)
+            else
+                try std.testing.expectEqualStrings(text, try std.mem.join(allocator, " ", &.{ object.get("count").?.string, object.get("symbols").?.string })),
             .string => |value| if (std.mem.eql(u8, key, "index"))
                 try std.testing.expect(std.mem.endsWith(u8, text, value))
             else

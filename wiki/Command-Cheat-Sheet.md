@@ -69,6 +69,7 @@ Options may come before or after the FASTA. `-` reads standard input as the FAST
 | `--table`         | one tab-separated row for each file            |
 | `--json`          | one JSON object for each file, on one line     |
 | `--genome-size N` | add NG50, NG90, and auNG for a genome of N     |
+| `--assembly`      | add gaps and contigs; 10 or more N are a gap   |
 
 ## Every command
 

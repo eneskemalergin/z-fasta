@@ -116,6 +116,7 @@ const STATS_USAGE =
     \\  --table          One tab-separated row for each file, under a header line
     \\  --json           One JSON object for each file, on a line of its own
     \\  --genome-size N  Add NG50, LG50, NG90, LG90, and auNG for a genome of N bases
+    \\  --assembly       Add gaps, runs of 10 or more N, and the contigs between them
     \\  Reads the index beside a file, .zfi first, or the whole FASTA when there is none.
     \\  A file that fails is reported, and the others are still answered.
     \\
@@ -466,6 +467,10 @@ fn runStatsCmd(cli: *Cli) diagnostics.Error!u8 {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return cli.stdout(commandHelp(STATS_USAGE, STATS_EXAMPLES));
         if (std.mem.eql(u8, arg, "--genome-size")) {
             options.genome_size = try positiveValue(cli, .genome_size);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--assembly")) {
+            options.assembly = true;
             continue;
         }
         const format: ?stats.Format = if (std.mem.eql(u8, arg, "--table")) .table else if (std.mem.eql(u8, arg, "--json")) .json else null;

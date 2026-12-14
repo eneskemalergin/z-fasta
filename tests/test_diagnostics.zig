@@ -51,6 +51,7 @@ const HELP_STDOUT =
     \\  --table          One tab-separated row for each file, under a header line
     \\  --json           One JSON object for each file, on a line of its own
     \\  --genome-size N  Add NG50, LG50, NG90, LG90, and auNG for a genome of N bases
+    \\  --assembly       Add gaps, runs of 10 or more N, and the contigs between them
     \\  Reads the index beside a file, .zfi first, or the whole FASTA when there is none.
     \\  A file that fails is reported, and the others are still answered.
     \\

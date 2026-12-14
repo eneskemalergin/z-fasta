@@ -8,7 +8,7 @@ The expected answer never comes from z-fasta or from a tool it is compared with.
 
 - **`index`:** every `.fai` row is compared with one computed from the text of the file, which matches `samtools faidx` on all four real files. A `.zfi` is decoded from its bytes, and each record and line in it is held against the FASTA.
 - **`get`:** the bases of every region are cut from the FASTA beforehand. Another check sends about 4,000 random requests through every source, transform, line layout, and index format.
-- **`stats`:** every field is compared with a separate count, on files up to the human genome.
+- **`stats`:** every field is compared with a separate count, on files up to the human genome. NG50 and its relatives equal what QUAST works out from the same lengths, and the contig N50 of GRCh38, 57,879,411, is the one NCBI publishes.
 - **`validate`:** real records get one defect each, in fifteen ways, and every one has to be noticed. Repaired copies must hold the same bases.
 - **Damaged input:** indexes that are cut short, stale, or point past the end of the file must be refused, by z-fasta and as a comparison by the others.
 

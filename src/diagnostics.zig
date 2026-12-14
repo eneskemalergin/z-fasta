@@ -205,11 +205,12 @@ pub const Argument = enum {
     index,
     table,
     genome_size,
+    assembly,
     read_buffer,
 };
 pub const Arguments = std.EnumSet(Argument);
 pub const Expected = enum { path, request_source, schema, alphabet, sequence_type, positive_usize, nonempty_buffer, index_path };
-pub const Requirement = enum { bed, transform_or_strand, fix, output, fasta_file };
+pub const Requirement = enum { bed, transform_or_strand, fix, output, fasta_file, nucleotides };
 pub const AllocationRole = enum {
     records,
     names,

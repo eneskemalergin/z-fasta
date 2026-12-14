@@ -535,6 +535,12 @@ pub const LoadedIndex = struct {
         return true;
     }
 
+    pub fn readNRuns(self: *const LoadedIndex, allocator: std.mem.Allocator, failure: *diagnostics.Failure) diagnostics.Error!?[]const fasta.NRun {
+        const zfi = self.zfi orelse return null;
+        var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi } };
+        return zfi.readNRuns(allocator, &context);
+    }
+
     pub fn fastaBytesAt(self: *const LoadedIndex, start: u64) ?[]const u8 {
         const zfi = self.zfi orelse return null;
         return zfi.headers.from(start);
@@ -824,6 +830,23 @@ const Zfi = struct {
         const got = try self.read(section.start, wanted, context);
         if (got.ptr != wanted.ptr) @memcpy(wanted, got);
         if (!encoded.decode(letters)) return context.damaged(.letters);
+    }
+
+    fn readNRuns(self: *Zfi, allocator: std.mem.Allocator, context: *Diagnostics) diagnostics.Error!?[]const fasta.NRun {
+        const section = self.layout.sections.get(.n_runs);
+        if (section.len == 0) return null;
+        context.at = .{ .source = .zfi, .location = .{ .offset = section.start } };
+        if (section.len % @sizeOf(fasta.NRun) != CHECK_BYTES) return context.damaged(.n_runs);
+        var check: [CHECK_BYTES]u8 = undefined;
+        check = (try self.read(section.start, &check, context))[0..CHECK_BYTES].*;
+        const count = std.math.cast(usize, section.len / @sizeOf(fasta.NRun)) orelse return context.damaged(.n_runs);
+        const runs = allocator.alloc(fasta.NRun, count) catch return context.allocation(.n_runs, section.len);
+        errdefer allocator.free(runs);
+        const bytes = std.mem.sliceAsBytes(runs);
+        const got = try self.read(section.start + CHECK_BYTES, bytes, context);
+        if (got.ptr != bytes.ptr) @memcpy(bytes, got);
+        if (checksum(0, bytes) != std.mem.readInt(u64, &check, .little)) return context.damaged(.n_runs);
+        return runs;
     }
 
     fn sideTable(self: *Zfi, offset: u64, seq_len: u64, context: *Diagnostics) diagnostics.Error![]const LineRun {
@@ -1254,6 +1277,13 @@ pub const EntryStream = struct {
         }
     }
 };
+
+pub fn hasZfiBeside(io: std.Io, fasta_path: []const u8) bool {
+    var buffer: [4096]u8 = undefined;
+    const path = std.fmt.bufPrint(&buffer, "{s}.zfi", .{fasta_path}) catch return false;
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
 
 pub fn loadIndex(
     allocator: std.mem.Allocator,

@@ -129,7 +129,9 @@ flowchart LR
 
 <p align="center"><sub><b>Figure 3.</b> A <code>.zfi</code> that is present is always the one used. There is no arrow from a bad <code>.zfi</code> to the <code>.fai</code>.</sub></p>
 
-That missing arrow is deliberate. If z-fasta quietly fell back to an older `.fai`, a damaged index would go unnoticed. It stops instead, even with a good `.fai` right there:
+`stats` is the one command that can do without: where neither index exists, it reads the whole FASTA instead of stopping ([Statistics](Statistics#without-an-index)).
+
+The arrow that is missing is missing on purpose. If z-fasta quietly fell back to an older `.fai`, a damaged index would go unnoticed. It stops instead, even with a good `.fai` right there:
 
 ```console
 $ z-fasta index --emit-fai example.fa > example.fa.fai

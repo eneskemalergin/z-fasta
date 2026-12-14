@@ -65,7 +65,7 @@ Composition:
   lowercase: 4 4.00%
 ```
 
-[Which records count](#which-records-count) | [Lengths](#lengths) | [N50 and its relatives](#n50-and-its-relatives) | [Against a genome size](#against-a-genome-size) | [Composition](#composition) | [Without an index](#without-an-index) | [Several files](#several-files) | [For scripts](#for-scripts) | [When the numbers do not add up](#when-the-numbers-do-not-add-up)
+[Which records count](#which-records-count) | [Lengths](#lengths) | [N50 and its relatives](#n50-and-its-relatives) | [Against a genome size](#against-a-genome-size) | [Gaps and contigs](#gaps-and-contigs) | [Composition](#composition) | [Without an index](#without-an-index) | [Several files](#several-files) | [For scripts](#for-scripts) | [When the numbers do not add up](#when-the-numbers-do-not-add-up)
 
 ## Which records count
 
@@ -113,6 +113,55 @@ Genome size:
 The halfway point is now at 60 bases, still in the second contig. Ninety percent is at 108, and all six contigs together are 100, so there is no NG90. `aung` is the sum of squares from above, divided by 120.
 
 `span_ratio` is the length of all records over the genome size. It is not completeness: sequence that is in the file twice raises it, and repeats that were collapsed into one lower it. The size is your estimate, and `stats` takes it as it is, for every file on the line.
+
+## Gaps and contigs
+
+An assembler that knows two contigs belong together, but not what lies between them, joins them with a run of N. `--assembly` takes such records apart again: 10 or more N in a row are a gap, and what lies between two gaps is a contig.
+
+<!-- file: scaffolds.fa -->
+```text
+>scaffold1
+ACGTACGTACGTACGTACGTNNNNNNNNNNNN
+NNNACGTACGTACGT
+>scaffold2
+GGCCATATNNGGCCATAT
+```
+
+```console
+$ z-fasta index scaffolds.fa
+wrote scaffolds.fa.zfi (2 sequences)
+$ z-fasta stats --assembly scaffolds.fa | sed -n '/^Assembly/,$p'
+Assembly:
+  gap_min_length: 10
+  gaps: 1
+  gap_symbols: 15
+  contigs: 3
+  contig_symbols: 50
+  longest_contig: 20
+  contig_n50: 18
+  contig_l50: 2
+  contig_n90: 12
+  contig_l90: 3
+  contig_aun: 17.36
+  records_at_least_1000: 0 0
+  records_at_least_5000: 0 0
+  records_at_least_10000: 0 0
+  records_at_least_25000: 0 0
+  records_at_least_50000: 0 0
+  contigs_at_least_1000: 0 0
+  contigs_at_least_5000: 0 0
+  contigs_at_least_10000: 0 0
+  contigs_at_least_25000: 0 0
+  contigs_at_least_50000: 0 0
+```
+
+The 15 N of `scaffold1` run over a line end and are one gap. The two in `scaffold2` are bases that could not be read, and its contig goes on through them. The limit of 10 is the one of [NCBI](https://www.ncbi.nlm.nih.gov/genbank/wgs_gapped/) and of QUAST.
+
+- The `at_least` lines give two numbers: how many records or contigs have that many symbols or more, and how many symbols those hold together.
+- With `--genome-size`, the contigs get their own `contig_ng50`, `contig_ng90`, and so on.
+- The `n50` further up is that of the records. For a genome built into chromosomes it is higher than the scaffold N50 that NCBI publishes, because a FASTA does not say where one scaffold ends and the next begins.
+
+A `.zfi` knows where the runs of N are, so this takes milliseconds too. Without one, `stats` reads the file once, and does not use a `.fai`. It does the same for a file with more than 262,144 runs of N, which an index leaves out. A file with anything but nucleotide codes, gaps, and stops in it is refused, because N is asparagine in a protein.
 
 ## Composition
 
@@ -217,7 +266,7 @@ contigs.fa  nucleotide_t  6        100            3                16    40     
 protein.fa  protein       1        30             30               30    30              30   1    n/a    n/a
 ```
 
-The columns are the labels of the report, and `gc` is in percent. A tab stands between them, so a spreadsheet opens the output as it is; `column` only lines it up for reading.
+The columns are the labels of the report, and `gc` is in percent. `--genome-size` adds `ng50` and `lg50`, and `--assembly` adds `gaps`, `contigs`, `contig_n50`, and `contig_l50`. A tab stands between them, so a spreadsheet opens the output as it is; `column` only lines it up for reading.
 
 Compressed files go in the same way, each through a pipe that bash opens for it. The pipes have no names worth showing, so the order says which file is which:
 
@@ -244,8 +293,9 @@ protein.fa	30
 ```
 
 - Every number is a string, and a letter has its count alone, without the percentage.
+- An `at_least` line is an object with `count` and `symbols`.
 - `index` is `zfi` or `fai`, or `null` when `stats` read the whole file.
-- `gc` and `gc_skew` are `null` when there is nothing to divide by, as in a sequence of N.
+- What the text calls `n/a` is `null`: an NG90 that is not reached, or the `gc` of a sequence of N.
 
 [Error diagnostics](Error-Diagnostics#reading-the-object) describes the object around `stats`, which every command shares.
 

@@ -887,7 +887,10 @@ fn textHint(writer: *std.Io.Writer, failure: *const diagnostics.Failure, primary
         .@"request.bed.invalid_interval" => return writer.writeAll("A BED interval stops before its end, so the end has to be the larger number."),
         .@"usage.command_required", .@"usage.unknown_command" => return writer.writeAll("The commands are index, get, stats, and validate."),
         .@"usage.missing_argument" => |facts| return writer.writeAll(if (facts.argument == .request_source) "Say what to get: names or regions, --names FILE, or --bed FILE." else actionText(.correct_arguments)),
-        .@"usage.option_requires" => |facts| return writer.writeAll(if (facts.option == .fix) "Name the copy, as in --fix -o clean.fa." else actionText(.correct_arguments)),
+        .@"usage.option_requires" => |facts| if (facts.required == .nucleotides)
+            "Contigs are pieces of DNA or RNA, and this file holds other symbols. See what it holds with: z-fasta validate "
+        else
+            return writer.writeAll(if (facts.option == .fix) "Name the copy, as in --fix -o clean.fa." else actionText(.correct_arguments)),
         .@"usage.invalid_option_value" => |facts| return writer.writeAll(switch (facts.expected) {
             .sequence_type => "Use auto, dna, rna, protein, or any.",
             .schema => "Use uniprot or refseq.",
