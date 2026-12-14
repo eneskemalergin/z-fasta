@@ -2,8 +2,9 @@
 //! counted, not kept, and gaps are split while they are read. A `.zfi` gives the lengths, the
 //! letters, and the runs of N, so only the headers of the shortest and longest records are read
 //! from the FASTA. With a `.fai`, each record's span is read once, in the order of its rows.
-//! Without an index, or from a pipe, the scanner of `index` reads the FASTA once and gives the
-//! same report as a `.zfi`. Names and the path are escaped, as diagnostics escape them.
+//! Without an index, or from a pipe, the scanner of `index` reads the FASTA once, whatever its line
+//! widths, and gives the same report as a `.zfi`. Names and the path are escaped, as diagnostics
+//! escape them.
 //! `describe` lists the values once, and a sink prints them as text, a table row, or JSON.
 
 const std = @import("std");
@@ -948,7 +949,7 @@ fn computeWithoutIndex(allocator: std.mem.Allocator, io: std.Io, fasta_path: []c
         population.counter = counter;
     }
     var reader = file.readerStreaming(io, &.{});
-    const count = indexer.scanFastaReader(allocator, &reader.interface, buffer, .{ .require_initial_header = true, .refuse_damage = true, .letters = counter, .failure = diag.failure }, &population, Population.addScanned) catch |err| {
+    const count = indexer.scanFastaReader(allocator, &reader.interface, buffer, .{ .require_initial_header = true, .refuse_damage = true, .measures_lines = false, .letters = counter, .failure = diag.failure }, &population, Population.addScanned) catch |err| {
         diagnostics.retainReaderCause(diag.failure, &reader);
         if (diag.failure.primary()) |primary| return diagnostics.metadata(primary.code()).returned_error;
         return diag.fail(.{ .@"internal.consistency_failed" = .{ .component = .stats, .check = .codec_state } }, .scan, .fasta, null, err);

@@ -253,7 +253,7 @@ Lengths:
 
 A name that `get` cannot find stops both. In a list of more than 65,536 names, or a BED file of more than 4,096 rows, `get` may have printed some records by then, and `stats` reports on those. `set -o pipefail` in a script makes the whole line fail.
 
-Without an index, `stats` refuses what [`index` refuses](Indexing#damaged-files).
+Without an index, `stats` refuses the damage that [`index` refuses](Indexing#damaged-files). How the lines are broken makes no difference: uneven widths, blank lines, and a line too long for an index are all counted.
 
 ## Several files
 

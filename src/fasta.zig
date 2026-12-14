@@ -7,7 +7,7 @@
 //! its `shortest`. `RecordReader` streams records by `index`'s rules into storage of the caller,
 //! lent until the next call. `SourceDedupWith` keeps a fingerprint and an offset per name and reads
 //! the source again on a match; `PackedNamesWith` copies names. `RecordScannerWith` is `index`'s
-//! scanner; a record borrows it until the next.
+//! scanner; a record borrows it until the next, and has only a length without `measures_lines`.
 
 const std = @import("std");
 
@@ -56,11 +56,11 @@ pub fn findNameDelimiter(data: []const u8, start: usize) usize {
     var position = start;
     while (data.len - position >= width) : (position += width) {
         const bytes: Vec = data[position..][0..width].*;
-        const separators = (bytes == @as(Vec, @splat(' '))) |
+        const separators: u16 = @bitCast((bytes == @as(Vec, @splat(' '))) |
             (bytes == @as(Vec, @splat('\t'))) |
             (bytes == @as(Vec, @splat('\r'))) |
-            (bytes == @as(Vec, @splat('\n')));
-        if (std.simd.firstTrue(separators)) |offset| return position + offset;
+            (bytes == @as(Vec, @splat('\n'))));
+        if (separators != 0) return position + @ctz(separators);
     }
     while (position < data.len) : (position += 1) {
         if (isNameDelimiter(data[position])) return position;
@@ -932,6 +932,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
         letters: ?*LetterCounter = null,
         skip_long_names: bool = false,
         refuse_damage: bool = false,
+        measures_lines: bool = true,
         name_too_long: bool = false,
         active: bool = false,
         in_header: bool = false,
@@ -1176,6 +1177,30 @@ pub fn RecordScannerWith(comptime Diag: type) type {
             try self.recordSequenceLine(bases, actual_bytes, has_lf, content_len, line_file_offset);
             self.at_line_start = has_lf;
             self.clearPendingLine();
+        }
+
+        fn measuresLine(self: *const Self, data: []const u8) bool {
+            if (self.measures_lines) return true;
+            if (self.line_builder.metrics.line_count != 0 or !self.at_line_start) return false;
+            const near = data[0..@min(data.len, LONG_LINE_BYTES)];
+            return findLineFeed(near, 0, near.len) != near.len and std.mem.findScalarPos(u8, near, 1, '>') == null;
+        }
+
+        fn takeSequence(self: *Self, data: []const u8, offset: u64) !usize {
+            const line_end = findLineFeed(data, 0, data.len);
+            const is_line = !self.at_line_start or line_end >= LONG_LINE_BYTES;
+            const taken = data[0..if (is_line) @min(line_end + 1, data.len) else std.mem.findScalarPos(u8, data, 1, '>') orelse data.len];
+            const start = self.line_builder.metrics.seq_len;
+            self.at_line_start = taken[taken.len - 1] == '\n';
+            var bases: u64 = std.mem.trimEnd(u8, taken, "\r\n").len;
+            const only_bases = is_line and (self.letters.?.addIfDense(taken, bases, start) catch return self.recordDiagnostics().oom(.n_runs, null));
+            if (!only_bases) {
+                bases = countBases(taken);
+                if (bases != taken.len) try self.checkZeroBytes(.@"fasta.sequence_control_byte", taken, offset);
+                try self.countLetters(taken, bases, start);
+            }
+            self.line_builder.metrics.seq_len += bases;
+            return taken.len;
         }
 
         fn clearPendingLine(self: *Self) void {
@@ -1424,7 +1449,7 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                     }
                     if (i >= data.len) return;
                     if (data[i] == '>') continue;
-                    if (data.len - i < line_bytes) {
+                    if (state.measures_lines and data.len - i < line_bytes) {
                         if (findLineFeed(data, i, data.len) >= data.len) {
                             try state.appendPendingFragment(
                                 data[i..],
@@ -1441,6 +1466,11 @@ pub fn RecordScannerWith(comptime Diag: type) type {
                         i += taken;
                         continue;
                     }
+                }
+
+                if (!state.measuresLine(data[i..])) {
+                    i += try state.takeSequence(data[i..], file_offset + i);
+                    continue;
                 }
 
                 const line_start = i;
@@ -1465,6 +1495,8 @@ pub fn RecordScannerWith(comptime Diag: type) type {
         }
     };
 }
+
+const LONG_LINE_BYTES = 4096;
 
 const WHOLE_RECORD_BYTES = 16 * 1024;
 const WHOLE_RECORD_HEADER_BYTES = 512;

@@ -29,6 +29,7 @@ const ScanOptions = struct {
     require_initial_header: bool = false,
     letters: ?*fasta.LetterCounter = null,
     refuse_damage: bool = false,
+    measures_lines: bool = true,
     failure: *diagnostics.Failure,
 };
 
@@ -52,6 +53,7 @@ pub fn scanFastaReader(
         .collect_side_tables = options.collect_side_tables,
         .letters = options.letters,
         .refuse_damage = options.refuse_damage,
+        .measures_lines = options.measures_lines,
         .diag = .{ .failure = options.failure, .format = if (options.collect_side_tables) .zfi else .fai },
     };
     defer state.name.deinit(allocator);
@@ -912,6 +914,120 @@ test "[unit] - [fasta scanner]: gates initial-header validation by option" {
     var checked_reader = std.Io.Reader.fixed(data);
     try std.testing.expectError(error.InvalidIndex, scanFaiReader(std.testing.allocator, &checked_reader, &read_buf, &output.writer, .{ .require_initial_header = true, .failure = &failure }));
     try std.testing.expectEqual(diagnostics.Code.@"index.initial_header_required", failure.primary().?.code());
+}
+
+test "[property] - [fasta scanner]: a scan that measures no lines finds the same records, letters, and damage" {
+    const allocator = std.testing.allocator;
+    const Scan = struct {
+        records: std.Io.Writer.Allocating,
+        counter: fasta.LetterCounter,
+        failure: diagnostics.Failure,
+        outcome: anyerror!u32,
+
+        fn run(self: *@This(), data: []const u8, buffer: []u8, measures_lines: bool) void {
+            self.* = .{ .records = .init(allocator), .counter = .{ .allocator = allocator, .n_runs = .empty }, .failure = undefined, .outcome = undefined };
+            self.failure.reset(.index);
+            var reader = std.Io.Reader.fixed(data);
+            self.outcome = scanFastaReader(allocator, &reader, buffer, .{ .refuse_damage = true, .measures_lines = measures_lines, .letters = &self.counter, .failure = &self.failure }, &self.records.writer, emit);
+            _ = self.counter.finish();
+        }
+
+        fn emit(writer: *std.Io.Writer, record: ScannedRecord) !void {
+            try writer.print("{s} {d} {d}\n", .{ record.name, record.header_offset, record.seq_len });
+        }
+
+        fn deinit(self: *@This()) void {
+            self.records.deinit();
+            self.counter.deinit();
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    var data = std.Io.Writer.Allocating.init(allocator);
+    defer data.deinit();
+    var expected = std.Io.Writer.Allocating.init(allocator);
+    defer expected.deinit();
+    var runs: std.ArrayList(fasta.NRun) = .empty;
+    defer runs.deinit(allocator);
+    const buffer = try allocator.alloc(u8, 30_000);
+    defer allocator.free(buffer);
+    for (0..100) |case| {
+        errdefer std.debug.print("seed={d} case={d}\n", .{ std.testing.random_seed, case });
+        data.clearRetainingCapacity();
+        expected.clearRetainingCapacity();
+        runs.clearRetainingCapacity();
+        var record: u32 = 0;
+        var counts: [256]u64 = @splat(0);
+        const alphabet: []const u8 = ([_][]const u8{ "ACGT", "ACGTacgtNn", "NNNNNNNNNA", "MKVLAGWY*x>" })[random.uintLessThan(usize, 4)];
+        for (0..random.intRangeAtMost(usize, 1, 8)) |i| {
+            const header = data.written().len;
+            const line_end: []const u8 = if (random.boolean()) "\n" else "\r\n";
+            try data.writer.print(">r{d}{s}{s}", .{ i, ([_][]const u8{ "", " text > text", "\ttext" })[random.uintLessThan(usize, 3)], line_end });
+            const width = ([_]usize{ 1, 7, 60, 61, 4095, 4096, 20_000 })[random.uintLessThan(usize, 7)];
+            const lines = random.uintAtMost(usize, @min(100, 20_000 / width));
+            const mess = random.enumValue(enum { none, last_line, every_line, blank_lines, blank_at_end, blank_inside });
+            var bases: u64 = 0;
+            for (0..lines) |line| {
+                const is_short = mess == .every_line or (mess != .none and line + 1 == lines);
+                const length = if (is_short) random.intRangeAtMost(usize, 1, width) else width;
+                for (0..length) |at| {
+                    const letter = alphabet[random.uintLessThan(usize, if (at == 0) 4 else alphabet.len)];
+                    counts[letter] += 1;
+                    if (letter | 0x20 == 'n') {
+                        const start = bases + at;
+                        const last = runs.getLastOrNull() orelse fasta.NRun{ .start = 0, .record = 0, .length = 0 };
+                        if (last.length != 0 and last.record == record and last.start + last.length == start) runs.items[runs.items.len - 1].length += 1 else try runs.append(allocator, .{ .start = start, .record = record, .length = 1 });
+                    }
+                    try data.writer.writeByte(letter);
+                    if (mess == .blank_inside and at == 2) try data.writer.writeByte(' ');
+                }
+                bases += length;
+                if (mess == .blank_at_end) try data.writer.writeByte('\t');
+                try data.writer.writeAll(line_end);
+                if (mess == .blank_lines and random.boolean()) try data.writer.writeAll(line_end);
+            }
+            if (bases == 0) continue;
+            try expected.writer.print("r{d} {d} {d}\n", .{ i, header, bases });
+            record += 1;
+        }
+        const bytes = data.written();
+        const window = buffer[0..([_]usize{ 1, 13, 64, 5000, 17_000, 30_000 })[random.uintLessThan(usize, 6)]];
+        var measured: Scan = undefined;
+        measured.run(bytes, window, true);
+        defer measured.deinit();
+        var unmeasured: Scan = undefined;
+        unmeasured.run(bytes, window, false);
+        defer unmeasured.deinit();
+        for ('a'..'z' + 1) |lower| {
+            counts[std.ascii.toUpper(@intCast(lower))] += counts[lower];
+            counts[lower] = 0;
+        }
+        for ([_]*Scan{ &measured, &unmeasured }) |scan| {
+            _ = try scan.outcome;
+            try std.testing.expectEqualStrings(expected.written(), scan.records.written());
+            try std.testing.expectEqualSlices(u64, &counts, &scan.counter.letters.counts);
+            try std.testing.expectEqual(measured.counter.letters.lowercase, scan.counter.letters.lowercase);
+            if (alphabet[0] != 'M') try std.testing.expectEqualSlices(fasta.NRun, runs.items, scan.counter.n_runs.?.items);
+        }
+
+        const zero = random.uintLessThan(usize, bytes.len);
+        if (zero == 0) continue;
+        bytes[zero] = 0;
+        var refused: Scan = undefined;
+        refused.run(bytes, window, true);
+        defer refused.deinit();
+        var also_refused: Scan = undefined;
+        also_refused.run(bytes, window, false);
+        defer also_refused.deinit();
+        try std.testing.expectEqualStrings(refused.records.written(), also_refused.records.written());
+        const primary = refused.failure.primary() orelse {
+            try std.testing.expectEqual(null, also_refused.failure.primary());
+            continue;
+        };
+        try std.testing.expectEqual(primary.code(), also_refused.failure.primary().?.code());
+        try std.testing.expectEqual(primary.at, also_refused.failure.primary().?.at);
+        try std.testing.expectEqual(zero, primary.at.location.offset.?);
+    }
 }
 
 test "[failure] - [fasta scanner]: rejects sequence lines above u32 geometry" {
