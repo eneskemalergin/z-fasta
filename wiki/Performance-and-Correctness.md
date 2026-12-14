@@ -75,7 +75,7 @@ z-fasta get genome.fa --bed regions.bed > regions.fa
 - **Sequence** passes through fixed buffers in every command, so a longer chromosome takes longer and no more memory. Only a record with uneven lines costs more, for the table of its lines.
 - **`get`** looks up only the names it was asked for. With a `.zfi` it goes straight to them; with a `.fai` it reads the index only until it has found them all. The exception is a list of names from a pipe with a `.fai`: a pipe cannot be read twice, so `get` first makes a table of every name in the index.
 - **`stats`** counts equal lengths instead of keeping them, so its memory stays level however many records there are. With a `.zfi` it reads no sequence. With a `.fai`, or without an index, it reads it once.
-- **`index`** keeps about 5 bytes per record for the table of names, and moves the rest to temporary files when it grows.
+- **`index`** builds its table of names in parts, from a temporary file, so its memory stays level too.
 - **`validate`** remembers every name to find repeats, which makes it the command whose memory grows fastest with the number of records.
 
 [Limits and supported formats](Limits-and-Supported-Formats#memory) has the peaks, measured.

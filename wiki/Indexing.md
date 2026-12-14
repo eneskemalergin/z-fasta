@@ -123,7 +123,7 @@ A `.zfi` is written to a temporary file in the same folder and renamed into plac
 
 `--emit-fai` has the same care: the rows go to a temporary file first and reach standard output only after the whole FASTA has been read.
 
-That file is as large as the `.fai`. A `.zfi` run needs temporary space only above 131,072 records, or 1 MiB of side tables, and then less than the size of the index. Both take the first writable folder of `TMPDIR`, `TEMP`, `TMP`, `/var/tmp`, `/tmp`, and the current folder. `/var/tmp` stands before `/tmp` because many Linux systems keep `/tmp` in memory, where a large temporary file takes memory away from everything else. The file has no name while it is in use, so a run that is stopped leaves none behind.
+That file is as large as the `.fai`. A `.zfi` run needs temporary space only above about 100,000 records, or 1 MiB of side tables, and then less than the size of the index. Both take the first writable folder of `TMPDIR`, `TEMP`, `TMP`, `/var/tmp`, `/tmp`, and the current folder. `/var/tmp` stands before `/tmp` because many Linux systems keep `/tmp` in memory, where a large temporary file takes memory away from everything else. The file has no name while it is in use, so a run that is stopped leaves none behind.
 
 ## Check an index against its FASTA
 

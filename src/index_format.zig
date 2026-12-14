@@ -281,6 +281,10 @@ pub const NameTable = struct {
         return name_hash & ((@as(u64, 1) << @intCast(32 - @as(u7, ordinal_bits))) - 1);
     }
 
+    fn entryFor(name_hash: u64, ordinal_bits: u6, ordinal_plus_one: u64) u32 {
+        return @intCast(fingerprint(name_hash, ordinal_bits) << ordinal_bits | ordinal_plus_one);
+    }
+
     const BLOCK_BYTES = 512;
     const BLOCK_SLOTS = (BLOCK_BYTES - CHECK_BYTES) / @sizeOf(u32);
 
@@ -289,14 +293,125 @@ pub const NameTable = struct {
         return slots * @sizeOf(u32) + (slots + BLOCK_SLOTS - 1) / BLOCK_SLOTS * CHECK_BYTES;
     }
 
-    pub fn write(slots: []const u32, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        var blocks = std.mem.window(u32, slots, BLOCK_SLOTS, BLOCK_SLOTS);
-        var index: u64 = 0;
-        while (blocks.next()) |block| : (index += 1) {
-            const bytes = std.mem.sliceAsBytes(block);
-            try writer.writeInt(u64, checksum(index, bytes), .little);
-            try writer.writeAll(bytes);
+    pub const Writer = struct {
+        output: *std.Io.Writer,
+        index: u64 = 0,
+        started: [BLOCK_SLOTS]u32 = undefined,
+        started_len: usize = 0,
+
+        pub fn write(self: *Writer, slots: []const u32) std.Io.Writer.Error!void {
+            var rest = slots;
+            if (self.started_len != 0) {
+                const taken = rest[0..@min(rest.len, BLOCK_SLOTS - self.started_len)];
+                @memcpy(self.started[self.started_len..][0..taken.len], taken);
+                self.started_len += taken.len;
+                rest = rest[taken.len..];
+                if (self.started_len < BLOCK_SLOTS) return;
+                try self.writeBlock(&self.started);
+            }
+            while (rest.len >= BLOCK_SLOTS) : (rest = rest[BLOCK_SLOTS..]) try self.writeBlock(rest[0..BLOCK_SLOTS]);
+            @memcpy(self.started[0..rest.len], rest);
+            self.started_len = rest.len;
         }
+
+        pub fn finish(self: *Writer) std.Io.Writer.Error!void {
+            if (self.started_len != 0) try self.writeBlock(self.started[0..self.started_len]);
+        }
+
+        fn writeBlock(self: *Writer, block: []const u32) std.Io.Writer.Error!void {
+            const bytes = std.mem.sliceAsBytes(block);
+            try self.output.writeInt(u64, checksum(self.index, bytes), .little);
+            try self.output.writeAll(bytes);
+            self.index += 1;
+            self.started_len = 0;
+        }
+    };
+
+    pub const PARTS = 128;
+
+    pub fn partOf(name_hash: u64) u8 {
+        return @intCast(name_hash >> 64 - std.math.log2(PARTS));
+    }
+
+    fn partStart(part: u64, slots: u64) u64 {
+        return part * slots / PARTS;
+    }
+
+    pub const Name = extern struct { hash: u64 align(2), step: u16 };
+
+    pub const PartBuilder = struct {
+        builder: Builder,
+        room: []u32,
+        slots: u64,
+        first: u64 = 0,
+        incoming: std.ArrayList(u32) = .empty,
+        placed: usize = 0,
+        outgoing: std.ArrayList(u32) = .empty,
+
+        pub fn init(allocator: std.mem.Allocator, record_count: u64) error{OutOfMemory}!PartBuilder {
+            const slots = slotCount(record_count);
+            const room = try allocator.alloc(u32, std.math.cast(usize, slots / PARTS + 1) orelse return error.OutOfMemory);
+            return .{ .builder = .{ .slots = room, .ordinal_bits = ordinalBits(record_count), .allocator = allocator }, .room = room, .slots = slots };
+        }
+
+        pub fn deinit(self: *PartBuilder) void {
+            const allocator = self.builder.allocator;
+            if (self.builder.next) |next| allocator.free(next);
+            allocator.free(self.room);
+            self.incoming.deinit(allocator);
+            self.outgoing.deinit(allocator);
+        }
+
+        pub fn begin(self: *PartBuilder, part: u64) void {
+            self.first = partStart(part, self.slots);
+            self.builder.slots = self.room[0..@intCast(partStart(part + 1, self.slots) - self.first)];
+            clearSlots(self.builder.slots);
+            if (self.builder.next) |next| self.builder.allocator.free(next);
+            self.builder.next = null;
+            self.placed = 0;
+            self.outgoing.clearRetainingCapacity();
+        }
+
+        pub fn add(self: *PartBuilder, first: u32, names: []const Name) error{OutOfMemory}!void {
+            const slots = self.builder.slots;
+            const all = self.slots;
+            const first_slot = self.first;
+            const ordinal_bits = self.builder.ordinal_bits;
+            var ordinal = first;
+            for (names) |name| {
+                const name_hash = name.hash;
+                ordinal += name.step;
+                if (self.placed != self.incoming.items.len) try self.placeBefore(ordinal);
+                const start = home(name_hash, all) - first_slot;
+                const entry = entryFor(name_hash, ordinal_bits, @as(u64, ordinal) + 1);
+                if (start < slots.len and slots[@intCast(start)] == 0) {
+                    slots[@intCast(start)] = entry;
+                } else if (start >= slots.len or !self.builder.placeFrom(@intCast(start), entry)) try self.outgoing.append(self.builder.allocator, entry);
+            }
+        }
+
+        fn placeBefore(self: *PartBuilder, ordinal: u32) error{OutOfMemory}!void {
+            const mask = (@as(u64, 1) << self.builder.ordinal_bits) - 1;
+            while (self.placed != self.incoming.items.len and self.incoming.items[self.placed] & mask <= ordinal) try self.placeIncoming();
+        }
+
+        fn placeIncoming(self: *PartBuilder) error{OutOfMemory}!void {
+            const entry = self.incoming.items[self.placed];
+            self.placed += 1;
+            if (!self.builder.placeFrom(0, entry)) try self.outgoing.append(self.builder.allocator, entry);
+        }
+
+        pub fn finish(self: *PartBuilder) error{OutOfMemory}![]const u32 {
+            while (self.placed != self.incoming.items.len) try self.placeIncoming();
+            std.mem.swap(std.ArrayList(u32), &self.incoming, &self.outgoing);
+            return self.builder.slots;
+        }
+    };
+
+    fn clearSlots(slots: []u32) void {
+        const blocks: [*]align(4) volatile @Vector(16, u32) = @ptrCast(slots.ptr);
+        for (0..slots.len / 16) |i| blocks[i] = @splat(0);
+        @memset(slots[slots.len / 16 * 16 ..], 0);
     }
 
     fn checkedSlots(block: []const u8, index: u64) ?[]const u8 {
@@ -328,9 +443,7 @@ pub const NameTable = struct {
 
         pub fn init(allocator: std.mem.Allocator, record_count: u64) error{OutOfMemory}!Builder {
             const slots = try allocator.alloc(u32, std.math.cast(usize, slotCount(record_count)) orelse return error.OutOfMemory);
-            const blocks: [*]align(4) volatile @Vector(16, u32) = @ptrCast(slots.ptr);
-            for (0..slots.len / 16) |i| blocks[i] = @splat(0);
-            @memset(slots[slots.len / 16 * 16 ..], 0);
+            clearSlots(slots);
             return .{ .slots = slots, .ordinal_bits = ordinalBits(record_count), .allocator = allocator };
         }
 
@@ -374,8 +487,12 @@ pub const NameTable = struct {
         fn place(self: *Builder, name_hash: u64) void {
             std.debug.assert(self.count + 1 < self.slots.len);
             self.count += 1;
-            const entry: u32 = @intCast(fingerprint(name_hash, self.ordinal_bits) << self.ordinal_bits | self.count);
-            var slot: usize = @intCast(home(name_hash, self.slots.len));
+            const entry = entryFor(name_hash, self.ordinal_bits, self.count);
+            if (!self.placeFrom(@intCast(home(name_hash, self.slots.len)), entry)) std.debug.assert(self.placeFrom(0, entry));
+        }
+
+        fn placeFrom(self: *Builder, start: usize, entry: u32) bool {
+            var slot = start;
             var windows: usize = 0;
             const direct_windows: usize = if (self.next == null) LINKED_WALK_SLOTS / 16 else DIRECT_WINDOWS;
             while (slot + 16 <= self.slots.len and windows < direct_windows) : (slot += 16) {
@@ -383,19 +500,21 @@ pub const NameTable = struct {
                 const empty: u16 = @bitCast(window == @as(@Vector(16, u32), @splat(0)));
                 if (empty != 0) {
                     self.slots[slot + @ctz(empty)] = entry;
-                    return;
+                    return true;
                 }
                 windows += 1;
             }
-            if (slot == self.slots.len) slot = 0;
-            self.slots[self.firstEmpty(slot, windows * 16)] = entry;
+            const found = self.firstEmpty(slot, windows * 16);
+            if (found == self.slots.len) return false;
+            self.slots[found] = entry;
+            return true;
         }
 
         fn after(self: *const Builder, slot: usize) usize {
             if (self.next) |next| {
-                if (next[slot] != 0) return next[slot] - 1;
+                if (next[slot] != 0) return next[slot];
             }
-            return if (slot + 1 == self.slots.len) 0 else slot + 1;
+            return slot + 1;
         }
 
         fn links(self: *Builder) ?[]u32 {
@@ -409,13 +528,13 @@ pub const NameTable = struct {
             @branchHint(.unlikely);
             var slot = start;
             var walked: usize = 0;
-            while (self.slots[slot] != 0) : (walked += 1) slot = self.after(slot);
+            while (slot != self.slots.len and self.slots[slot] != 0) : (walked += 1) slot = self.after(slot);
             if (already_walked + walked >= LINKED_WALK_SLOTS and self.next == null) self.next = self.links();
             const next = self.next orelse return slot;
             var walk = start;
             while (walk != slot) {
                 const following = self.after(walk);
-                next[walk] = @intCast(slot + 1);
+                next[walk] = @intCast(slot);
                 walk = following;
             }
             return slot;

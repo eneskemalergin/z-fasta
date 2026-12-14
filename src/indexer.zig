@@ -1,13 +1,13 @@
 //! Builds `.zfi` and `.fai` indexes in one pass through a 256 KiB reader. A header starts with `>`
-//! at line start; names and bases follow `fasta.zig`. Empty records are skipped; every other
-//! record is kept, duplicate names included. A record is uniform when all lines share one width (a
-//! shorter last line is allowed); any other layout gets a side table of line runs, and
-//! `--emit-fai` rejects it. Dense runs of lines are checked in vector blocks; the first odd byte
-//! drops back to the line parser at that byte. A `.zfi` streams its records to a staged file; name
-//! hashes and side tables wait in memory, and from 1 MiB on in temporary files that lose their
-//! name at once, so a killed run leaves none. Output is published only after re-checking the
-//! FASTA's size and mtime and keeps a replaced `.zfi`'s permissions; `.fai` reaches stdout only
-//! once the whole file is accepted. A scanned record borrows the scanner until its callback ends.
+//! at line start; names and bases follow `fasta.zig`. Empty records are skipped; every other record
+//! is kept, duplicate names included. A record is uniform when all lines but the last share one
+//! width; any other layout gets a side table of line runs, and `--emit-fai` rejects it. Dense runs
+//! of lines are checked in vector blocks; the first odd byte drops back to the line parser. Memory
+//! does not grow with the records: a `.zfi` streams them to a staged file, and past a limit side
+//! tables and name hashes wait in temporary files, the hashes in parts, from which the table of
+//! names is built one part at a time. Those files lose their name at once, so a killed run leaves
+//! none. Output is published only after re-checking the FASTA's size and mtime; `.fai` reaches
+//! stdout once the whole file is accepted. A scanned record is valid until its callback ends.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -21,6 +21,8 @@ pub const INDEX_READ_BUFFER_BYTES = 256 * 1024;
 pub const MAX_INDEX_NAME_LEN = fasta.MAX_NAME_BYTES;
 
 const ScannedRecord = fasta.ScannedRecord;
+
+const NameTable = index_format.NameTable;
 
 const ScanOptions = struct {
     collect_side_tables: bool = false,
@@ -632,12 +634,147 @@ const Spool = struct {
     }
 };
 
+const NameHashes = struct {
+    diag: Diagnostics,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: std.process.Environ,
+    kept: std.ArrayList(u64) = .empty,
+    split: ?*Split = null,
+    temporary: ?TemporaryFile = null,
+    owners: std.ArrayList(u8) = .empty,
+    written: usize = 0,
+    count: u32 = 0,
+
+    const KEPT = 1 << 16;
+    const BLOCK_NAMES = 818;
+    const Block = extern struct { first: u32, used: u32, names: [BLOCK_NAMES]NameTable.Name };
+    const Spaced = struct { block: Block, _: [std.atomic.cache_line - @sizeOf(Block) % std.atomic.cache_line + std.atomic.cache_line]u8 };
+    const Split = struct { used: [NameTable.PARTS]u32, last: [NameTable.PARTS]u32, started: [NameTable.PARTS]Spaced, staged: [8]Block, read: Block };
+
+    fn deinit(self: *NameHashes) void {
+        self.kept.deinit(self.allocator);
+        if (self.split) |split| self.allocator.destroy(split);
+        self.owners.deinit(self.allocator);
+        if (self.temporary) |*file| file.deinit(self.io);
+    }
+
+    inline fn add(self: *NameHashes, name_hash: u64) !void {
+        return if (self.split) |split| self.addTo(split, name_hash) else self.keep(name_hash);
+    }
+
+    fn keep(self: *NameHashes, name_hash: u64) !void {
+        if (self.kept.items.len < KEPT) {
+            self.kept.ensureTotalCapacityPrecise(self.allocator, KEPT) catch return self.diag.oom(.names, KEPT * @sizeOf(u64));
+            self.kept.appendAssumeCapacity(name_hash);
+            self.count += 1;
+            return;
+        }
+        const split = self.allocator.create(Split) catch return self.diag.oom(.names, @sizeOf(Split));
+        split.used = @splat(0);
+        self.split = split;
+        self.count = 0;
+        for (self.kept.items) |kept| try self.addTo(split, kept);
+        self.kept.clearAndFree(self.allocator);
+        try self.addTo(split, name_hash);
+    }
+
+    inline fn addTo(self: *NameHashes, split: *Split, name_hash: u64) !void {
+        const part = NameTable.partOf(name_hash);
+        const ordinal = self.count;
+        const step = ordinal -% split.last[part];
+        const used = split.used[part];
+        self.count = ordinal + 1;
+        split.last[part] = ordinal;
+        if (used == 0 or used == BLOCK_NAMES or step > std.math.maxInt(u16)) return self.startBlock(split, part, ordinal, name_hash);
+        split.started[part].block.names[used] = .{ .hash = name_hash, .step = @truncate(step) };
+        split.used[part] = used + 1;
+    }
+
+    fn startBlock(self: *NameHashes, split: *Split, part: u8, ordinal: u32, name_hash: u64) !void {
+        if (split.used[part] != 0) try self.stage(split, part);
+        const started = &split.started[part].block;
+        started.first = ordinal;
+        started.names[0] = .{ .hash = name_hash, .step = 0 };
+        split.used[part] = 1;
+    }
+
+    fn finished(split: *Split, part: usize) *const Block {
+        const started = &split.started[part].block;
+        started.used = split.used[part];
+        return started;
+    }
+
+    fn stage(self: *NameHashes, split: *Split, part: u8) !void {
+        const staged = self.owners.items.len - self.written;
+        if (staged == split.staged.len) {
+            if (self.temporary == null) self.temporary = try openTemporaryFile(self.io, self.environ, self.diag, .name_spool);
+            self.temporary.?.file.writePositionalAll(self.io, std.mem.asBytes(&split.staged), self.written * @sizeOf(Block)) catch |err| return self.diag.fail(.{ .@"io.write_failed" = {} }, .write, .name_spool, err);
+            self.written += staged;
+        }
+        split.staged[self.owners.items.len - self.written] = finished(split, part).*;
+        self.owners.append(self.allocator, part) catch return self.diag.oom(.names, null);
+    }
+
+    fn block(self: *NameHashes, split: *Split, index: usize) !*const Block {
+        if (index >= self.written) return &split.staged[index - self.written];
+        const bytes = std.mem.asBytes(&split.read);
+        const offset = @as(u64, index) * @sizeOf(Block);
+        const got = self.temporary.?.file.readPositionalAll(self.io, bytes, offset) catch |err| return self.diag.failReadAt(.name_spool, offset, bytes.len, null, err);
+        if (got != bytes.len) return self.diag.failReadAt(.name_spool, offset, bytes.len, got, null);
+        return &split.read;
+    }
+
+    fn writeTable(self: *NameHashes, output: *std.Io.File.Writer) !void {
+        const split = self.split orelse return self.writeKept(output);
+        var table = NameTable.PartBuilder.init(self.allocator, self.count) catch return self.diag.oom(.name_map, null);
+        defer table.deinit();
+        output.interface.flush() catch return error.WriteFailed;
+        const start = output.pos;
+        _ = try self.fillPart(split, &table, NameTable.PARTS - 1);
+        var wrapped: std.ArrayList(u32) = .empty;
+        defer wrapped.deinit(self.allocator);
+        for (0..2) |_| {
+            wrapped.clearRetainingCapacity();
+            wrapped.appendSlice(self.allocator, table.incoming.items) catch return self.diag.oom(.name_map, null);
+            output.interface.end = 0;
+            output.pos = start;
+            var writer = NameTable.Writer{ .output = &output.interface };
+            for (0..NameTable.PARTS) |part| writer.write(try self.fillPart(split, &table, part)) catch return error.WriteFailed;
+            writer.finish() catch return error.WriteFailed;
+            if (std.mem.eql(u32, wrapped.items, table.incoming.items)) return;
+        }
+        return self.diag.consistency(.codec_state);
+    }
+
+    fn writeKept(self: *NameHashes, output: *std.Io.File.Writer) !void {
+        var table = NameTable.Builder.init(self.allocator, self.count) catch return self.diag.oom(.name_map, null);
+        defer table.deinit(self.allocator);
+        for (self.kept.items) |name_hash| table.insertHash(name_hash);
+        var writer = NameTable.Writer{ .output = &output.interface };
+        writer.write(table.finish()) catch return error.WriteFailed;
+        writer.finish() catch return error.WriteFailed;
+    }
+
+    fn fillPart(self: *NameHashes, split: *Split, table: *NameTable.PartBuilder, part: usize) ![]const u32 {
+        table.begin(part);
+        var index: usize = 0;
+        while (std.mem.findScalarPos(u8, self.owners.items, index, @intCast(part))) |found| : (index = found + 1) {
+            const stored = try self.block(split, found);
+            table.add(stored.first, stored.names[0..stored.used]) catch return self.diag.oom(.name_map, null);
+        }
+        const last = finished(split, part);
+        table.add(last.first, last.names[0..last.used]) catch return self.diag.oom(.name_map, null);
+        return table.finish() catch return self.diag.oom(.name_map, null);
+    }
+};
+
 const ZfiWriter = struct {
     diag: Diagnostics,
     io: std.Io,
     dir: std.Io.Dir = .cwd(),
     path: []const u8,
-    name_hashes: Spool,
+    name_hashes: NameHashes,
     side_tables: Spool,
     records: []u8,
     staged: ?std.Io.File.Atomic = null,
@@ -653,8 +790,8 @@ const ZfiWriter = struct {
             .io = io,
             .path = path,
             .records = &buffers[0],
-            .name_hashes = .{ .diag = diag, .allocator = allocator, .io = io, .environ = environ, .role = .name_spool, .buffer = &buffers[1] },
-            .side_tables = .{ .diag = diag, .allocator = allocator, .io = io, .environ = environ, .role = .side_spool, .buffer = &buffers[2] },
+            .name_hashes = .{ .diag = diag, .allocator = allocator, .io = io, .environ = environ },
+            .side_tables = .{ .diag = diag, .allocator = allocator, .io = io, .environ = environ, .role = .side_spool, .buffer = &buffers[1] },
         };
     }
 
@@ -684,7 +821,7 @@ const ZfiWriter = struct {
         self.records[self.buffered..][0..@sizeOf(ZfiRecord)].* = std.mem.toBytes(wire);
         self.buffered += @sizeOf(ZfiRecord);
         self.record_bytes += @sizeOf(ZfiRecord);
-        try self.name_hashes.append(std.mem.asBytes(&index_format.NameTable.hash(record.name)));
+        try self.name_hashes.add(NameTable.hash(record.name));
     }
 
     fn addSideTable(self: *ZfiWriter, record: ScannedRecord) !ZfiRecord {
@@ -722,8 +859,6 @@ const ZfiWriter = struct {
             return self.diag.consistency(.codec_state);
         }
         try self.flushRecords();
-        const table = try self.nameTable(count);
-        defer self.name_hashes.allocator.free(table);
         try self.side_tables.flush();
         const file = self.staged.?.file;
         var output = file.writer(self.io, self.records);
@@ -738,31 +873,17 @@ const ZfiWriter = struct {
         letters.encode(counter.finish());
         const n_runs = if (counter.n_runs) |runs| runs.items else null;
         const name_table_bytes = index_format.NameTable.storedBytes(count);
-        writeLastSections(&output.interface, table, name_table_bytes, &letters, n_runs) catch |err| return self.writeFailed(output.err orelse err);
+        self.name_hashes.writeTable(&output) catch |err| return if (err == error.WriteFailed) self.writeFailed(output.err orelse err) else err;
+        writeLastSections(&output.interface, name_table_bytes, &letters, n_runs) catch |err| return self.writeFailed(output.err orelse err);
         if (diagnostics.flushOutput(&output, &self.diag.failure.outputs.file)) |cause| return self.diag.fail(.{ .@"io.flush_failed" = {} }, .flush, .zfi, cause);
         const front = index_format.encodeZfiFront(count, size, mtime, .{ self.record_bytes, self.side_tables.len, name_table_bytes, letters.bytes().len, if (n_runs) |runs| index_format.nRunsBytes(runs.len) else null });
         file.writePositionalAll(self.io, &front, 0) catch |err| return self.writeFailed(err);
     }
 
-    fn writeLastSections(writer: *std.Io.Writer, name_table: []const u32, name_table_bytes: u64, letters: *const index_format.EncodedLetters, n_runs: ?[]const fasta.NRun) std.Io.Writer.Error!void {
-        try index_format.NameTable.write(name_table, writer);
+    fn writeLastSections(writer: *std.Io.Writer, name_table_bytes: u64, letters: *const index_format.EncodedLetters, n_runs: ?[]const fasta.NRun) std.Io.Writer.Error!void {
         try writer.splatByteAll(0, @intCast(index_format.sectionPadding(name_table_bytes)));
         try writer.writeAll(letters.bytes());
         if (n_runs) |runs| try index_format.writeNRuns(runs, writer);
-    }
-
-    fn nameTable(self: *ZfiWriter, count: u32) ![]const u32 {
-        const hashes = &self.name_hashes;
-        var table = index_format.NameTable.Builder.init(hashes.allocator, count) catch return self.diag.oom(.name_map, null);
-        errdefer table.deinit(hashes.allocator);
-        try hashes.flush();
-        var offset: u64 = 0;
-        while (offset < hashes.len) {
-            const block = try hashes.read(offset);
-            for (std.mem.bytesAsSlice(u64, block)) |name_hash| table.insertHash(name_hash);
-            offset += block.len;
-        }
-        return table.finish();
     }
 };
 
@@ -985,27 +1106,72 @@ test "[integration] - [spool]: keeps its bytes in memory up to 1 MiB, then in a 
     }
 }
 
-test "[integration] - [zfi writer]: spilled name hashes give the table that the names give" {
+fn expectSameTable(hashes: []const u64, spills: bool) !void {
     const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const before = "bytes that wait in the buffer";
     var failure: diagnostics.Failure = undefined;
     failure.reset(.index);
-    const buffers = try allocator.create(OutputBuffers);
-    defer allocator.destroy(buffers);
-    var writer = ZfiWriter.init(allocator, std.testing.io, .empty, "unused", buffers, .{ .failure = &failure });
-    defer writer.deinit();
-    const count = Spool.MEMORY_BYTES / @sizeOf(u64) + 4096;
-    var expected = try index_format.NameTable.Builder.init(allocator, count);
-    defer expected.deinit(allocator);
-    for (0..count) |i| {
-        var buffer: [16]u8 = undefined;
-        const name = try std.fmt.bufPrint(&buffer, "n{d}", .{i / 2});
-        try writer.name_hashes.append(std.mem.asBytes(&index_format.NameTable.hash(name)));
-        expected.insert(name);
+    var names = NameHashes{ .diag = .{ .failure = &failure }, .allocator = allocator, .io = io, .environ = .empty };
+    defer names.deinit();
+    var whole = try NameTable.Builder.init(allocator, hashes.len);
+    defer whole.deinit(allocator);
+    for (hashes) |name_hash| {
+        try names.add(name_hash);
+        whole.insertHash(name_hash);
     }
-    const table = try writer.nameTable(count);
-    defer allocator.free(table);
-    try std.testing.expect(writer.name_hashes.temporary != null);
-    try std.testing.expectEqualSlices(u32, expected.finish(), table);
+    var expected = std.Io.Writer.Allocating.init(allocator);
+    defer expected.deinit();
+    try expected.writer.writeAll(before);
+    var writer = NameTable.Writer{ .output = &expected.writer };
+    try writer.write(whole.finish());
+    try writer.finish();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "table", .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var output = file.writer(io, &buffer);
+    try output.interface.writeAll(before);
+    try names.writeTable(&output);
+    try output.interface.flush();
+    const written = try tmp.dir.readFileAlloc(io, "table", allocator, .unlimited);
+    defer allocator.free(written);
+    try std.testing.expectEqualSlices(u8, expected.written(), written);
+    try std.testing.expectEqual(spills, names.temporary != null);
+}
+
+test "[property] - [zfi writer]: a table of names built in parts equals one built whole" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    errdefer std.debug.print("seed={d}\n", .{std.testing.random_seed});
+    const many = 130_000;
+    const hashes = try allocator.alloc(u64, many);
+    defer allocator.free(hashes);
+    for (hashes) |*name_hash| name_hash.* = random.int(u64);
+    for ([_]usize{ 1, 200, NameHashes.KEPT, NameHashes.KEPT + 1 }) |count| try expectSameTable(hashes[0..count], false);
+    try expectSameTable(hashes, true);
+    for (hashes, 0..) |*name_hash, i| if (i % 3 == 0) {
+        name_hash.* = hashes[random.uintLessThan(usize, 5) * 3 + 1];
+    };
+    try expectSameTable(hashes, true);
+}
+
+test "[edge] - [zfi writer]: a table built in parts holds one name repeated, names that wrap around, and a part long unused" {
+    const allocator = std.testing.allocator;
+    const hashes = try allocator.alloc(u64, NameHashes.KEPT + 5000);
+    defer allocator.free(hashes);
+    const last_part = std.math.maxInt(u64) - (std.math.maxInt(u64) / NameTable.PARTS);
+    for ([_]u64{ 0, 1 << 63, last_part - 1, last_part + 1, std.math.maxInt(u64) }) |repeated| {
+        @memset(hashes, repeated);
+        try expectSameTable(hashes, true);
+    }
+    for (hashes, 0..) |*name_hash, i| name_hash.* = if (i % 2 == 0) last_part - 1 - i else std.math.maxInt(u64) - i;
+    try expectSameTable(hashes, true);
+    for (hashes, 0..) |*name_hash, i| name_hash.* = if (i == 0 or i > hashes.len - 3) i else @as(u64, 1) << 60 | NameTable.hash(std.mem.asBytes(&i)) >> 8;
+    try expectSameTable(hashes, true);
 }
 
 test "[failure] - [zfi writer]: parse errors precede record write failures" {
@@ -1182,7 +1348,7 @@ test "[failure] - [index diagnostics]: spill IO retains causes and exact short r
         var failure: diagnostics.Failure = undefined;
         failure.reset(.index);
         var buffer: [INDEX_OUTPUT_BUFFER_BYTES]u8 = undefined;
-        var spool = testSpool(&failure, .name_spool, &buffer);
+        var spool = testSpool(&failure, .side_spool, &buffer);
         defer spool.deinit();
         var vtable = io.vtable.*;
         if (i == 0) {
@@ -1217,6 +1383,21 @@ test "[failure] - [index diagnostics]: spill IO retains causes and exact short r
             try std.testing.expectEqual(expected_offset, output.written().len);
             try std.testing.expectEqual(@as(?u64, expected_offset), failure.primary().?.at.location.offset);
         }
+        try std.testing.expectEqual(diagnostics.SourceId.side_spool, failure.primary().?.at.source.?);
+    }
+    for ([_]struct { diagnostics.Code, ?@TypeOf(&Fault.read) }{ .{ .@"io.write_failed", null }, .{ .@"io.read_failed", Fault.read }, .{ .@"io.unexpected_eof", Fault.short } }) |case| {
+        const code, const read = case;
+        var failure: diagnostics.Failure = undefined;
+        failure.reset(.index);
+        var vtable = io.vtable.*;
+        if (read) |fault| vtable.fileReadPositional = fault else vtable.fileWritePositional = Fault.write;
+        var names = NameHashes{ .diag = .{ .failure = &failure }, .allocator = allocator, .io = .{ .userdata = io.userdata, .vtable = &vtable }, .environ = .empty };
+        defer names.deinit();
+        var output: std.Io.File.Writer = .init(undefined, io, data);
+        try std.testing.expectError(error.Io, for (0..2 * NameHashes.KEPT) |i| {
+            names.add(NameTable.hash(std.mem.asBytes(&i))) catch |err| break err;
+        } else names.writeTable(&output));
+        try std.testing.expectEqual(code, failure.primary().?.code());
         try std.testing.expectEqual(diagnostics.SourceId.name_spool, failure.primary().?.at.source.?);
     }
 }
