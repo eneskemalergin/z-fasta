@@ -2,12 +2,12 @@
 //! base is any byte above ASCII space; sequence lines may hold others, which are skipped. An
 //! identifier ends at the first space, tab, CR, or LF. The complement keeps case, maps U to A one
 //! way, and passes other bytes through; `reverseInto` needs a `dst` that does not overlap `src`.
-//! `LetterCounter` folds case; it counts four nucleotides per pass while a file holds no other
-//! letters, then the symbols met so far, most frequent first, and lists runs of N only for
-//! nucleotides. `RecordReader` streams records by `index`'s rules into caller storage, which a
-//! record borrows until the next call. `SourceDedupWith` keeps a fingerprint and an offset per name
-//! and re-reads the source on a match; `PackedNamesWith` copies names. `RecordScannerWith` is
-//! `index`'s scanner; a record borrows it until the next.
+//! `LetterCounter` folds case, counts four nucleotides per pass until another letter shows up, then
+//! the symbols met so far, and lists runs of N only for nucleotides; a drain may miss runs under
+//! its `shortest`. `RecordReader` streams records by `index`'s rules into storage of the caller,
+//! lent until the next call. `SourceDedupWith` keeps a fingerprint and an offset per name and reads
+//! the source again on a match; `PackedNamesWith` copies names. `RecordScannerWith` is `index`'s
+//! scanner; a record borrows it until the next.
 
 const std = @import("std");
 
@@ -313,7 +313,7 @@ pub const LetterCounter = struct {
     staged_len: usize = 0,
     staged: [BLOCK_BYTES]u8 = undefined,
 
-    pub const Drain = struct { context: *anyopaque, take: *const fn (*anyopaque, []const NRun) error{OutOfMemory}!void };
+    pub const Drain = struct { context: *anyopaque, shortest: u32, take: *const fn (*anyopaque, []const NRun) error{OutOfMemory}!void };
 
     pub const N_RUNS_LIMIT = 1 << 18;
     const DRAINED_RUNS = 1 << 12;
@@ -508,20 +508,49 @@ pub const LetterCounter = struct {
 
     fn addRuns(self: *LetterCounter, bytes: []const u8, start: u64) error{OutOfMemory}!void {
         var base = start;
-        var blocks = std.mem.window(u8, bytes, SIMD_CHUNK_SIZE, SIMD_CHUNK_SIZE);
+        var blocks = std.mem.window(u8, bytes, 64, 64);
         while (blocks.next()) |block| {
-            const bases = countBases(block);
-            const n = countVectorized(SIMD_CHUNK_SIZE, block, isN);
-            if (n == bases) try self.addRun(base, n) else if (n != 0) {
-                var at = base;
-                for (block) |byte| {
-                    if (!isBase(byte)) continue;
-                    if (byte | 0x20 == 'n') try self.addRun(at, 1);
-                    at += 1;
-                }
+            var padded: [64]u8 = @splat(' ');
+            if (block.len < 64) @memcpy(padded[0..block.len], block);
+            const lanes: @Vector(64, u8) = if (block.len < 64) padded else block[0..64].*;
+            const n: u64 = @bitCast((lanes | @as(@Vector(64, u8), @splat(0x20))) == @as(@Vector(64, u8), @splat('n')));
+            var bases: u64 = @bitCast(lanes > @as(@Vector(64, u8), @splat(' ')));
+            if (n == 0 or (self.drain != null and isBetweenBases(n, bases) and !mayHoldRun(n | ~bases, self.drain.?.shortest))) {
+                base += @popCount(bases);
+                continue;
             }
-            base += bases;
+            while (bases != 0) {
+                const piece = lowestOnes(bases);
+                var found = (n & piece) >> @intCast(@ctz(bases));
+                while (found != 0) {
+                    const run = lowestOnes(found);
+                    try self.addRun(base + @ctz(found), @popCount(run));
+                    found &= ~run;
+                }
+                base += @popCount(piece);
+                bases &= ~piece;
+            }
         }
+    }
+
+    fn isBetweenBases(n: u64, bases: u64) bool {
+        const other = bases & ~n;
+        return other != 0 and @ctz(other) == @ctz(bases) and @clz(other) == @clz(bases);
+    }
+
+    fn mayHoldRun(mask: u64, length: u32) bool {
+        var starts = mask;
+        var covered: u32 = 1;
+        while (covered < length and starts != 0) {
+            const step = @min(covered, length - covered);
+            starts &= starts >> @intCast(step);
+            covered += step;
+        }
+        return starts != 0;
+    }
+
+    fn lowestOnes(mask: u64) u64 {
+        return mask & ~(mask +% (mask & -%mask));
     }
 
     fn addRun(self: *LetterCounter, start: u64, length: u64) error{OutOfMemory}!void {
@@ -2355,7 +2384,7 @@ test "[edge] - [letters]: a run of N past four billion is split, and a drain tak
     };
     var taken = Taken{};
     defer taken.runs.deinit(std.testing.allocator);
-    var counter = LetterCounter{ .allocator = std.testing.allocator, .n_runs = .empty, .drain = .{ .context = &taken, .take = Taken.take } };
+    var counter = LetterCounter{ .allocator = std.testing.allocator, .n_runs = .empty, .drain = .{ .context = &taken, .shortest = 1, .take = Taken.take } };
     defer counter.deinit();
     for ([_][2]u64{ .{ 0, 3 }, .{ 3, 4 }, .{ 100, most }, .{ 100 + most, 5 } }) |run| try counter.addRun(run[0], run[1]);
     try std.testing.expectEqualSlices(NRun, &.{ .{ .start = 0, .record = 0, .length = 7 }, .{ .start = 100, .record = 0, .length = most }, .{ .start = 100 + most, .record = 0, .length = 5 } }, counter.n_runs.?.items);
@@ -2366,6 +2395,55 @@ test "[edge] - [letters]: a run of N past four billion is split, and a drain tak
     try taken.runs.appendSlice(std.testing.allocator, counter.n_runs.?.items);
     try std.testing.expectEqual(3 + 3 * LetterCounter.DRAINED_RUNS, taken.runs.items.len);
     for (taken.runs.items[3..], 0..) |run, i| try std.testing.expectEqual(NRun{ .start = 200 + most + 2 * i, .record = 0, .length = 1 }, run);
+}
+
+test "[property] - [letters]: a drain gets every run of N that is as long as the shortest it asks for" {
+    const allocator = std.testing.allocator;
+    const Taken = struct {
+        shortest: u32,
+        runs: std.ArrayList(NRun) = .empty,
+
+        fn take(context: *anyopaque, runs: []const NRun) error{OutOfMemory}!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            for (runs) |run| if (run.length >= self.shortest) try self.runs.append(allocator, run);
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(allocator);
+    var expected: std.ArrayList(NRun) = .empty;
+    defer expected.deinit(allocator);
+    for (0..300) |case| {
+        errdefer std.debug.print("seed={d} case={d}\n", .{ std.testing.random_seed, case });
+        bytes.clearRetainingCapacity();
+        expected.clearRetainingCapacity();
+        var taken = Taken{ .shortest = random.intRangeAtMost(u32, 1, 70) };
+        defer taken.runs.deinit(allocator);
+        const blanks_between = random.intRangeAtMost(usize, 1, 200);
+        var base: u64 = 0;
+        for (0..random.uintLessThan(usize, 200)) |i| {
+            const length = if (random.boolean()) random.intRangeAtMost(u32, 1, 4) else random.intRangeAtMost(u32, 1, 140);
+            if (i % 2 == 0 and length >= taken.shortest) try expected.append(allocator, .{ .start = base, .record = 0, .length = length });
+            for (0..length) |_| {
+                try bytes.append(allocator, if (i % 2 == 0) "Nn"[random.uintLessThan(usize, 2)] else "ACGT"[random.uintLessThan(usize, 4)]);
+                base += 1;
+                if (base % blanks_between == 0) try bytes.appendSlice(allocator, "\r\n");
+            }
+        }
+        var counter = LetterCounter{ .allocator = allocator, .n_runs = .empty, .drain = .{ .context = &taken, .shortest = taken.shortest, .take = Taken.take } };
+        defer counter.deinit();
+        var rest: []const u8 = bytes.items;
+        base = 0;
+        while (rest.len != 0) {
+            const piece = rest[0..random.intRangeAtMost(usize, 1, @min(rest.len, 3000))];
+            try counter.add(piece, countBases(piece), base);
+            base += countBases(piece);
+            rest = rest[piece.len..];
+        }
+        try Taken.take(&taken, counter.n_runs.?.items);
+        try std.testing.expectEqualSlices(NRun, expected.items, taken.runs.items);
+    }
 }
 
 test "[edge] - [fasta scanner]: a header that ends where a full line would ends the run" {

@@ -944,7 +944,7 @@ fn computeWithoutIndex(allocator: std.mem.Allocator, io: std.Io, fasta_path: []c
     defer counter.deinit();
     if (options.assembly) {
         counter.n_runs = .empty;
-        counter.drain = .{ .context = &population, .take = Population.takeRuns };
+        counter.drain = .{ .context = &population, .shortest = SHORTEST_GAP, .take = Population.takeRuns };
         population.counter = counter;
     }
     var reader = file.readerStreaming(io, &.{});

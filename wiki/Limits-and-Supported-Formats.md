@@ -59,7 +59,7 @@ Sequence passes through buffers of a fixed size, so the length of a chromosome d
 | `index`                        |                    2 MiB |                  2.3 MiB |
 
 - `validate` remembers every name to find repeats, at about 18 bytes each, or 24 in a file of 2 GB or more. From a pipe it keeps the names themselves too. `--max-name-memory` sets a cap ([Validation and repair](Validation-and-Repair#memory)).
-- `index` builds its table of names in parts, from a temporary file with 10 bytes per record, so 16 million records take 2.5 MiB. Temporary files are on disk unless you say otherwise ([where they go](Indexing#safe-to-run-again)), and the table above does not count them.
+- `index` builds its table of names in parts, from a temporary file with 10 bytes per record, so 16 million records take 2.5 MiB. The list of the runs of N adds 16 bytes for each, and at most 4 MiB. Temporary files are on disk unless you say otherwise ([where they go](Indexing#safe-to-run-again)), and the table above does not count them.
 - `get` with names from a pipe and a `.fai` makes a table of every name, 13 bytes each, and maps the `.fai` itself, which is most of the figure above. With a `.zfi`, or with the names in a file, it needs neither.
 - `stats` counts how often each length occurs instead of keeping one per record. A file with millions of records has a few thousand different lengths, so on every file I measured it stays near 1 MiB.
 - **An uneven record** costs memory for its lines. With 30 million bases on 500,000 lines of different widths, `index` peaks at 13 MiB, and `get` at 12 MiB when it reads from that record.
