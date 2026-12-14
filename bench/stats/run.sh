@@ -142,7 +142,10 @@ option_one() { # source
     python3 -I "$BENCH/lib/assembly.py" "$ZFASTA" "$fasta" "$(zfi_link "$fasta")" | sed "s/^/$1\t/" || rc=$?
     ((rc <= 1))
 }
+memory_jobs() { printf '%s\n' 'stats without an index|none|stats' 'stats from a .zfi|zfi|stats' 'stats with a .fai|fai|stats' \
+    'contigs without an index|none|stats --assembly' 'contigs from a .zfi|zfi|stats --assembly'; }
 feature_check() {
+    memory_stays_level
     cached_step options "$(zfasta_id; cksum <"$BENCH/lib/assembly.py")" option_jobs option_one
     ! grep 'wrong: ' "$RESULTS/options.tsv" >&2 || die 'an option of z-fasta stats gave another answer'
 }

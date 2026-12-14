@@ -188,6 +188,8 @@ feature_prepare() {
     for src in ${REAL_SOURCES//,/ }; do fasta_of "$src"; done | make_zfi
     make_edges
 }
+memory_jobs() { printf '%s\n' 'index|none|index' 'index --emit-fai|none|index --emit-fai'; }
+feature_check() { memory_stays_level; }
 feature_readme() {
     readme_head "Indexing" "\`z-fasta index\` against $((${#LANES[@]} - 2)) other tools that index a FASTA."
     cat <<MD
@@ -197,7 +199,7 @@ Indexing happens once per file, before any region can be read from it. There are
 
 - **A genome:** a \`.fai\` for 3.1 billion bases takes $(rep value fai human-genome z-fasta time). The fastest other tool is $(rep lead fai human-genome) that, and samtools takes $(rep value fai human-genome samtools time).
 - **Many records:** a \`.fai\` for Swiss-Prot, 575,748 proteins, takes $(rep value fai swissprot z-fasta time); the fastest other tool is $(rep lead fai swissprot).
-- **Memory:** writing a \`.fai\` takes $(rep range fai z-fasta memory), whatever the file. Writing a \`.zfi\` takes $(rep range fai z-fasta-zfi memory real) on the real files and $(rep value fai records-1m z-fasta-zfi memory) with 1,000,000 records, since its table of names is built in memory.
+- **Memory:** writing a \`.fai\` takes $(rep range fai z-fasta memory), whatever the file. Writing a \`.zfi\` takes $(rep range fai z-fasta-zfi memory real) on the real files and $(rep value fai records-1m z-fasta-zfi memory) with 1,000,000 records, since its table of names is built one part at a time.
 - **A \`.zfi\` costs about the same:** $(rep value fai human-genome z-fasta-zfi time) for the genome and $(rep value fai swissprot z-fasta-zfi time) for Swiss-Prot.
 - **Files a \`.fai\` cannot describe:** z-fasta refuses them and points to the \`.zfi\`. No \`.fai\` for them can be right, but some still get one from $(rep answered), with exit status 0.
 
