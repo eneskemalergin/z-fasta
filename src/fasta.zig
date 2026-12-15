@@ -1,17 +1,18 @@
-//! What FASTA bytes mean: bases, identifiers, the nucleotide or protein alphabet, the complement. A
-//! base is any byte above ASCII space; sequence lines may hold others, which are skipped. An
-//! identifier ends at the first space, tab, CR, or LF. The complement keeps case, maps U to A one
-//! way, and passes other bytes through; `reverseInto` needs a `dst` that does not overlap `src`.
+//! What FASTA bytes mean. A base is any byte above ASCII space; sequence lines may hold others,
+//! which are skipped. An identifier ends at the first space, tab, CR, or LF. The complement keeps
+//! case, maps U to A one way, and passes other bytes; `reverseInto` needs a `dst` apart from `src`.
 //! `LetterCounter` folds case, counts four nucleotides per pass until another letter shows up, then
 //! the symbols met so far, and lists runs of N only for nucleotides; a drain may miss runs under
 //! its `shortest`. `RecordReader` streams records by `index`'s rules into storage of the caller,
 //! lent until the next call. `SourceDedupWith` keeps a fingerprint and an offset per name and reads
-//! the source again on a match; `PackedNamesWith` copies names. `RecordScannerWith` is `index`'s
-//! scanner; a record borrows it until the next, and has only a length without `measures_lines`.
+//! the source on a match; `PackedNamesWith` copies names; `HashedNames` keeps hashes, 8 MiB in
+//! memory and more in a temporary file. `RecordScannerWith` is `index`'s scanner; a record borrows
+//! it until the next, and has only a length without `measures_lines`.
 
 const std = @import("std");
 
 const diagnostics = @import("diagnostics");
+const platform = @import("platform.zig");
 
 pub const SequenceType = enum { nucleotide, protein };
 
@@ -1784,11 +1785,11 @@ pub fn SourceDedupWith(comptime Diag: type) type {
         }
 
         pub fn observe(self: *@This(), name: []const u8, offset: u64) !bool {
-            return self.observeFingerprint(name, offset, fingerprintOf(name));
+            return self.observeFingerprint(name, offset, @truncate(hashName(name)));
         }
 
-        pub fn prefetch(self: *@This(), name: []const u8) u32 {
-            const fingerprint = fingerprintOf(name);
+        pub fn prefetch(self: *@This(), hash: u64) u32 {
+            const fingerprint: u32 = @truncate(hash);
             switch (self.tables) {
                 inline else => |*set| set.prefetch(fingerprint),
             }
@@ -1806,10 +1807,6 @@ pub fn SourceDedupWith(comptime Diag: type) type {
                 else
                     set.observeWithFingerprint(self, name, offset, fingerprint),
             };
-        }
-
-        fn fingerprintOf(name: []const u8) u32 {
-            return @truncate(std.hash_map.hashString(name));
         }
 
         const CacheEncoding = struct { header: [7]u8, size: usize, middle: []const u8 };
@@ -2111,6 +2108,171 @@ pub fn SourceDedupWith(comptime Diag: type) type {
     };
 }
 
+pub fn hashName(name: []const u8) u64 {
+    return std.hash_map.hashString(name);
+}
+
+pub const HashedNames = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: ?std.process.Environ,
+    failure: *diagnostics.Failure,
+    most: usize = MOST_IN_MEMORY,
+    hashes: std.ArrayList(u64) = .empty,
+    repeated: std.ArrayList(u64) = .empty,
+    runs: std.ArrayList(Run) = .empty,
+    temporary: ?platform.TemporaryFile = null,
+
+    pub const MOST_IN_MEMORY = 1 << 20;
+
+    const Run = struct { start: u64, len: usize, loaded: usize = 0 };
+
+    pub fn deinit(self: *HashedNames) void {
+        self.hashes.deinit(self.allocator);
+        self.repeated.deinit(self.allocator);
+        self.runs.deinit(self.allocator);
+        if (self.temporary) |*file| file.deinit(self.io);
+    }
+
+    pub fn add(self: *HashedNames, hash: u64) !void {
+        if (self.hashes.items.len == self.most and self.environ != null) try self.unload();
+        try self.hashes.append(self.allocator, hash);
+    }
+
+    pub fn findRepeated(self: *HashedNames) ![]const u64 {
+        if (self.runs.items.len != 0) try self.unload();
+        if (self.runs.items.len != 0) try self.mergeRuns() else try self.takeRepeated();
+        std.mem.swap(std.ArrayList(u64), &self.hashes, &self.repeated);
+        self.repeated.clearAndFree(self.allocator);
+        try self.takeRepeated();
+        return self.hashes.items;
+    }
+
+    fn takeRepeated(self: *HashedNames) !void {
+        const hashes = self.hashes.items;
+        sortKeys(hashes);
+        var distinct: usize = 0;
+        for (hashes) |hash| {
+            if (distinct != 0 and hash == hashes[distinct - 1]) {
+                try self.repeated.append(self.allocator, hash);
+                continue;
+            }
+            hashes[distinct] = hash;
+            distinct += 1;
+        }
+        self.hashes.items.len = distinct;
+    }
+
+    fn unload(self: *HashedNames) !void {
+        try self.takeRepeated();
+        const start = if (self.runs.getLastOrNull()) |last| last.start + last.len else 0;
+        try self.runs.append(self.allocator, .{ .start = start, .len = self.hashes.items.len });
+        if (self.write(self.hashes.items, start)) return self.hashes.clearRetainingCapacity();
+        try self.hashes.ensureUnusedCapacity(self.allocator, @intCast(start));
+        const unloaded = self.hashes.addManyAsSliceAssumeCapacity(@intCast(start));
+        try self.read(unloaded, 0);
+        self.runs.clearRetainingCapacity();
+        self.environ = null;
+    }
+
+    fn mergeRuns(self: *HashedNames) !void {
+        const runs = self.runs.items;
+        const buffer = self.hashes.allocatedSlice()[0..self.most];
+        std.debug.assert(runs.len <= buffer.len);
+        while (true) {
+            var bound: u64 = std.math.maxInt(u64);
+            var loaded: usize = 0;
+            for (runs) |*run| {
+                run.loaded = @min(run.len, buffer.len / runs.len);
+                const hashes = buffer[loaded..][0..run.loaded];
+                try self.read(hashes, run.start);
+                if (run.loaded < run.len) bound = @min(bound, hashes[hashes.len - 1]);
+                loaded += run.loaded;
+            }
+            if (loaded == 0) return;
+            var from: usize = 0;
+            var kept: usize = 0;
+            for (runs) |*run| {
+                const hashes = buffer[from..][0..run.loaded];
+                const taken = std.sort.partitionPoint(u64, hashes, bound, isWithin);
+                std.mem.copyForwards(u64, buffer[kept..], hashes[0..taken]);
+                from += run.loaded;
+                kept += taken;
+                run.start += taken;
+                run.len -= taken;
+            }
+            self.hashes.items.len = kept;
+            try self.takeRepeated();
+        }
+    }
+
+    fn isWithin(bound: u64, hash: u64) bool {
+        return hash <= bound;
+    }
+
+    fn write(self: *HashedNames, hashes: []const u64, start: u64) bool {
+        var attempts: diagnostics.TempAttempts = .{};
+        if (self.temporary == null) self.temporary = platform.openTemporaryFile(self.io, self.environ.?, self.failure, .name_spool, &attempts);
+        const temporary = self.temporary orelse return false;
+        temporary.file.writePositionalAll(self.io, std.mem.sliceAsBytes(hashes), start * @sizeOf(u64)) catch return false;
+        return true;
+    }
+
+    fn read(self: *HashedNames, hashes: []u64, start: u64) !void {
+        if (hashes.len == 0) return;
+        const bytes = std.mem.sliceAsBytes(hashes);
+        if (try self.temporary.?.file.readPositionalAll(self.io, bytes, start * @sizeOf(u64)) != bytes.len) return error.EndOfStream;
+    }
+};
+
+pub fn sortKeys(keys: []u64) void {
+    var used: u64 = 0;
+    for (keys) |key| used |= key;
+    if (used != 0) sortByte(keys, @intCast((63 - @clz(used)) / 8 * 8));
+}
+
+fn sortByte(keys: []u64, shift: u6) void {
+    if (keys.len <= 32) {
+        for (1..keys.len) |i| {
+            const key = keys[i];
+            var j = i;
+            while (j > 0 and keys[j - 1] > key) : (j -= 1) keys[j] = keys[j - 1];
+            keys[j] = key;
+        }
+        return;
+    }
+    var ends: [256]usize = @splat(0);
+    for (keys) |key| ends[@as(u8, @truncate(key >> shift))] += 1;
+    var heads: [256]usize = undefined;
+    var total: usize = 0;
+    for (&heads, &ends) |*head, *end| {
+        head.* = total;
+        total += end.*;
+        end.* = total;
+    }
+    for (0..256) |bucket| {
+        while (heads[bucket] < ends[bucket]) {
+            var key = keys[heads[bucket]];
+            var digit: u8 = @truncate(key >> shift);
+            while (digit != bucket) {
+                const displaced = keys[heads[digit]];
+                keys[heads[digit]] = key;
+                key = displaced;
+                heads[digit] += 1;
+                digit = @truncate(key >> shift);
+            }
+            keys[heads[bucket]] = key;
+            heads[bucket] += 1;
+        }
+    }
+    if (shift == 0) return;
+    var start: usize = 0;
+    for (ends) |end| {
+        if (end - start > 1) sortByte(keys[start..end], shift - 8);
+        start = end;
+    }
+}
+
 pub fn commonPrefix(a: []const u8, b: []const u8) usize {
     const Vec = @Vector(16, u8);
     const limit = @min(a.len, b.len);
@@ -2402,6 +2564,109 @@ test "[property] - [fasta scanner]: matches scalar structural boundaries" {
             block[mutation_offset] = original;
         };
     }
+}
+
+test "[property] - [key sort]: in-place sort matches a reference sort" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x50a7);
+    const random = prng.random();
+    for ([_]usize{ 0, 1, 32, 33, 257, 5000 }) |count| {
+        for ([_]u64{ 1, 40, 70_000, std.math.maxInt(u64) }) |bound| {
+            const keys = try allocator.alloc(u64, count);
+            defer allocator.free(keys);
+            for (keys) |*key| key.* = random.uintAtMost(u64, bound);
+            const expected = try allocator.dupe(u64, keys);
+            defer allocator.free(expected);
+            std.mem.sortUnstable(u64, expected, {}, std.sort.asc(u64));
+            sortKeys(keys);
+            try std.testing.expectEqualSlices(u64, expected, keys);
+        }
+    }
+}
+
+const TemporaryFault = struct {
+    fn create(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.CreateFileOptions) std.Io.File.OpenError!std.Io.File {
+        return error.ReadOnlyFileSystem;
+    }
+
+    fn laterWrite(userdata: ?*anyopaque, file: std.Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
+        if (offset != 0) return error.NoSpaceLeft;
+        return std.testing.io.vtable.fileWritePositional(userdata, file, header, data, splat, offset);
+    }
+
+    fn read(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
+        return error.InputOutput;
+    }
+};
+
+test "[property] - [name catalog]: hashes that come up twice are found in memory, in a file, and when the file fails" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    var refuses = io.vtable.*;
+    refuses.dirCreateFile = TemporaryFault.create;
+    var fills_up = io.vtable.*;
+    fills_up.fileWritePositional = TemporaryFault.laterWrite;
+    const Place = struct { io: std.Io, environ: ?std.process.Environ, writes: bool };
+    const places = [_]Place{
+        .{ .io = io, .environ = null, .writes = false },
+        .{ .io = io, .environ = .empty, .writes = true },
+        .{ .io = .{ .userdata = io.userdata, .vtable = &refuses }, .environ = .empty, .writes = false },
+        .{ .io = .{ .userdata = io.userdata, .vtable = &fills_up }, .environ = .empty, .writes = false },
+    };
+    for (0..400) |case| {
+        errdefer std.debug.print("seed={d} case={d}\n", .{ std.testing.random_seed, case });
+        const place = places[case % places.len];
+        const count = ([_]usize{ 0, 1, 63, 64, 65, 128, 129, 900, 4000 })[random.uintLessThan(usize, 9)];
+        const distinct = ([_]u64{ 1, 50, 3000, std.math.maxInt(u64) })[random.uintLessThan(usize, 4)];
+        var failure: diagnostics.Failure = undefined;
+        failure.reset(.validate);
+        var names = HashedNames{ .allocator = allocator, .io = place.io, .environ = place.environ, .failure = &failure, .most = 64 };
+        defer names.deinit();
+        var times: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+        defer times.deinit(allocator);
+        for (0..count) |_| {
+            const hash = std.hash.int(random.uintAtMost(u64, distinct));
+            try names.add(hash);
+            const entry = try times.getOrPutValue(allocator, hash, 0);
+            entry.value_ptr.* += 1;
+        }
+        const is_split = names.runs.items.len != 0;
+        try std.testing.expect(!is_split or place.environ != null);
+        if (place.writes and count > 64) try std.testing.expect(is_split and names.hashes.items.len <= 64);
+        const repeated = try names.findRepeated();
+        for (repeated, 0..) |hash, i| {
+            if (i != 0) try std.testing.expect(repeated[i - 1] < hash);
+            try std.testing.expect(times.get(hash).? > 1);
+            try std.testing.expect(times.remove(hash));
+        }
+        var once = times.valueIterator();
+        while (once.next()) |n| try std.testing.expectEqual(1, n.*);
+        try std.testing.expectEqual(null, failure.primary());
+    }
+}
+
+fn findRepeatedOnce(allocator: std.mem.Allocator, environ: ?std.process.Environ) !void {
+    var failure: diagnostics.Failure = undefined;
+    failure.reset(.validate);
+    var names = HashedNames{ .allocator = allocator, .io = std.testing.io, .environ = environ, .failure = &failure, .most = 64 };
+    defer names.deinit();
+    for (0..500) |i| try names.add(std.hash.int(i % 499));
+    try std.testing.expectEqualSlices(u64, &.{std.hash.int(@as(usize, 0))}, try names.findRepeated());
+}
+
+test "[failure] - [name catalog]: hashes keep the cause when memory runs out or the file cannot be read back" {
+    for ([_]?std.process.Environ{ null, .empty }) |environ| try std.testing.checkAllAllocationFailures(std.testing.allocator, findRepeatedOnce, .{environ});
+    const io = std.testing.io;
+    var broken = io.vtable.*;
+    broken.fileReadPositional = TemporaryFault.read;
+    var failure: diagnostics.Failure = undefined;
+    failure.reset(.validate);
+    var names = HashedNames{ .allocator = std.testing.allocator, .io = .{ .userdata = io.userdata, .vtable = &broken }, .environ = .empty, .failure = &failure, .most = 64 };
+    defer names.deinit();
+    for (0..500) |i| try names.add(std.hash.int(i));
+    try std.testing.expectError(error.InputOutput, names.findRepeated());
 }
 
 test "[edge] - [letters]: a run of N past four billion is split, and a drain takes every run in order" {

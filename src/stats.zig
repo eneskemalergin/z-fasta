@@ -282,7 +282,7 @@ const Lengths = struct {
     fn settle(self: *Lengths, front: usize) error{OutOfMemory}!void {
         const recent = self.recent.items;
         const known = self.counted.items;
-        sortKeys(recent);
+        fasta.sortKeys(recent);
         var distinct: usize = 0;
         for (recent, 0..) |length, i| distinct += @intFromBool(i == 0 or length != recent[i - 1]);
         var merged = try std.ArrayList(Counted).initCapacity(self.allocator, front + known.len + distinct);
@@ -395,54 +395,6 @@ const Contigs = struct {
         self.start = 0;
     }
 };
-
-fn sortKeys(keys: []u64) void {
-    var used: u64 = 0;
-    for (keys) |key| used |= key;
-    if (used != 0) sortByte(keys, @intCast((63 - @clz(used)) / 8 * 8));
-}
-
-fn sortByte(keys: []u64, shift: u6) void {
-    if (keys.len <= 32) {
-        for (1..keys.len) |i| {
-            const key = keys[i];
-            var j = i;
-            while (j > 0 and keys[j - 1] > key) : (j -= 1) keys[j] = keys[j - 1];
-            keys[j] = key;
-        }
-        return;
-    }
-    var ends: [256]usize = @splat(0);
-    for (keys) |key| ends[@as(u8, @truncate(key >> shift))] += 1;
-    var heads: [256]usize = undefined;
-    var total: usize = 0;
-    for (&heads, &ends) |*head, *end| {
-        head.* = total;
-        total += end.*;
-        end.* = total;
-    }
-    for (0..256) |bucket| {
-        while (heads[bucket] < ends[bucket]) {
-            var key = keys[heads[bucket]];
-            var digit: u8 = @truncate(key >> shift);
-            while (digit != bucket) {
-                const displaced = keys[heads[digit]];
-                keys[heads[digit]] = key;
-                key = displaced;
-                heads[digit] += 1;
-                digit = @truncate(key >> shift);
-            }
-            keys[heads[bucket]] = key;
-            heads[bucket] += 1;
-        }
-    }
-    if (shift == 0) return;
-    var start: usize = 0;
-    for (ends) |end| {
-        if (end - start > 1) sortByte(keys[start..end], shift - 8);
-        start = end;
-    }
-}
 
 fn writeFixedUnsigned(writer: *std.Io.Writer, numerator: u128, denominator: u128, decimals: u8) std.Io.Writer.Error!void {
     const scale = std.math.powi(u128, 10, decimals) catch unreachable;
@@ -1319,24 +1271,6 @@ test "[property] - [stats lengths]: counted lengths give the summary of every le
             const genome_size = random.intRangeAtMost(u64, 1, total * 2);
             try std.testing.expectEqualDeep(summarizeKept(kept, genome_size), try lengths.summarize(genome_size));
             try std.testing.expect(lengths.recent.capacity <= Lengths.RECENT);
-        }
-    }
-}
-
-test "[property] - [stats lengths]: in-place sort matches a reference sort" {
-    const allocator = std.testing.allocator;
-    var prng = std.Random.DefaultPrng.init(0x50a7);
-    const random = prng.random();
-    for ([_]usize{ 0, 1, 32, 33, 257, 5000 }) |count| {
-        for ([_]u64{ 1, 40, 70_000, std.math.maxInt(u64) }) |bound| {
-            const keys = try allocator.alloc(u64, count);
-            defer allocator.free(keys);
-            for (keys) |*key| key.* = random.uintAtMost(u64, bound);
-            const expected = try allocator.dupe(u64, keys);
-            defer allocator.free(expected);
-            std.mem.sortUnstable(u64, expected, {}, std.sort.asc(u64));
-            sortKeys(keys);
-            try std.testing.expectEqualSlices(u64, expected, keys);
         }
     }
 }

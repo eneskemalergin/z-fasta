@@ -163,10 +163,8 @@ const IndexBuffers = struct {
     letters: fasta.LetterCounter,
 };
 const OutputBuffers = [3][INDEX_OUTPUT_BUFFER_BYTES]u8;
-const FAI_SPOOL_NAME_BUFFER_BYTES = 64;
 const FAI_U64_DECIMAL_DIGITS = 20;
 const FAI_SUFFIX_BUFFER_BYTES = 4 * (1 + FAI_U64_DECIMAL_DIGITS) + 1;
-const FAI_SPOOL_CREATE_ATTEMPTS = 16;
 
 const IndexReference = struct {
     source: ?diagnostics.SourceId = null,
@@ -328,92 +326,15 @@ fn formatFaiSuffix(buffer: *[FAI_SUFFIX_BUFFER_BYTES]u8, values: [4]u64) []const
     return buffer[0 .. len + 1];
 }
 
-const TemporaryFile = struct {
-    diag: Diagnostics,
-    role: diagnostics.SourceId = .fai_spool,
-    dir: std.Io.Dir,
-    close_dir: bool,
-    file: std.Io.File,
-    name: [FAI_SPOOL_NAME_BUFFER_BYTES]u8,
-    name_len: usize,
-
-    fn deinit(self: *TemporaryFile, io: std.Io) void {
-        self.file.close(io);
-        if (self.name_len != 0) self.dir.deleteFile(io, self.name[0..self.name_len]) catch |err| {
-            if (err != error.FileNotFound) {
-                switch (self.diag.failure.fail(.{ .details = .{ .@"io.cleanup_failed" = .{ .resource_role = self.role } }, .stage = .cleanup, .at = .{ .source = self.role }, .cause = .{ .zig = err } })) {
-                    else => {},
-                }
-            }
-        };
-        if (self.close_dir) self.dir.close(io);
-    }
-};
-
-const SPOOL_PERMISSIONS: std.Io.File.Permissions = .fromMode(0o600);
-
-fn tryCreateTemporary(io: std.Io, dir: std.Io.Dir, close_dir: bool, diag: Diagnostics, role: diagnostics.SourceId, place: diagnostics.TemporaryPlace, directory: []const u8, attempts: *diagnostics.TempAttempts) ?TemporaryFile {
-    for (0..FAI_SPOOL_CREATE_ATTEMPTS) |_| {
-        var nonce: u128 = undefined;
-        std.Io.randomSecure(io, std.mem.asBytes(&nonce)) catch |err| {
-            attempts.append(.{ .place = place, .stage = .create, .reason = .randomness, .cause = .{ .zig = err } });
-            return null;
-        };
-
-        var name_buf: [FAI_SPOOL_NAME_BUFFER_BYTES]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buf, "z-fasta-{x}.fai.tmp", .{nonce}) catch unreachable;
-        const file = dir.createFile(io, name, .{ .read = true, .exclusive = true, .permissions = SPOOL_PERMISSIONS }) catch |err| switch (err) {
-            error.PathAlreadyExists => continue,
-            else => {
-                attempts.append(.{ .place = place, .stage = .create, .reason = .creation, .cause = .{ .zig = err } });
-                return null;
-            },
-        };
-
-        const is_unlinked = if (dir.deleteFile(io, name)) true else |_| false;
-        var spool = TemporaryFile{
-            .diag = diag,
-            .role = role,
-            .dir = dir,
-            .close_dir = close_dir,
-            .file = file,
-            .name = undefined,
-            .name_len = if (is_unlinked) 0 else name.len,
-        };
-        @memcpy(spool.name[0..name.len], name);
-        diagnostics.registerTemporaryPath(diag.failure, role, directory, name);
-        return spool;
-    }
-    attempts.append(.{ .place = place, .stage = .create, .reason = .collisions, .cause = .{ .zig = error.PathAlreadyExists } });
-    return null;
-}
-
-fn tryTemporaryDir(io: std.Io, path: []const u8, diag: Diagnostics, role: diagnostics.SourceId, place: diagnostics.TemporaryPlace, attempts: *diagnostics.TempAttempts) ?TemporaryFile {
-    const dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch |err| {
-        attempts.append(.{ .place = place, .stage = .open, .reason = .directory_open, .cause = .{ .zig = err } });
-        return null;
-    };
-    return tryCreateTemporary(io, dir, true, diag, role, place, path, attempts) orelse {
-        dir.close(io);
-        return null;
-    };
-}
-
-fn openTemporaryFile(io: std.Io, environ: std.process.Environ, diag: Diagnostics, role: diagnostics.SourceId) !TemporaryFile {
+fn openTemporaryFile(io: std.Io, environ: std.process.Environ, diag: Diagnostics, role: diagnostics.SourceId) !platform.TemporaryFile {
     var attempts: diagnostics.TempAttempts = .{};
-    const env_names = [_][]const u8{ "TMPDIR", "TEMP", "TMP" };
-    for (env_names) |env_name| {
-        const path = std.process.Environ.getPosix(environ, env_name) orelse continue;
-        if (path.len == 0) continue;
-        if (tryTemporaryDir(io, path, diag, role, .environment, &attempts)) |spool| return spool;
-    }
-    for ([_][]const u8{ "/var/tmp", "/tmp" }) |path| if (tryTemporaryDir(io, path, diag, role, .system, &attempts)) |spool| return spool;
-    if (tryCreateTemporary(io, .cwd(), false, diag, role, .current_directory, ".", &attempts)) |spool| return spool;
-    return diag.fail(.{ .@"io.temp_unavailable" = .{ .purpose = switch (role) {
+    const file = platform.openTemporaryFile(io, environ, diag.failure, role, &attempts) orelse return diag.fail(.{ .@"io.temp_unavailable" = .{ .purpose = switch (role) {
         .name_spool => .names,
         .side_spool => .side_tables,
         else => .fai,
     }, .attempts = attempts } }, .create, role, null);
+    diagnostics.registerTemporaryPath(diag.failure, role, file.directory, file.name[0..file.name_len]);
+    return file;
 }
 
 fn checkSourceUnchanged(io: std.Io, dir: std.Io.Dir, path: []const u8, before: std.Io.File.Stat, diag: Diagnostics) !void {
@@ -575,7 +496,7 @@ const Spool = struct {
     role: diagnostics.SourceId,
     buffer: []u8,
     memory: std.ArrayList(u8) = .empty,
-    temporary: ?TemporaryFile = null,
+    temporary: ?platform.TemporaryFile = null,
     buffered: usize = 0,
     len: u64 = 0,
     const MEMORY_BYTES = 1024 * 1024;
@@ -643,7 +564,7 @@ const NameHashes = struct {
     environ: std.process.Environ,
     kept: std.ArrayList(u64) = .empty,
     split: ?*Split = null,
-    temporary: ?TemporaryFile = null,
+    temporary: ?platform.TemporaryFile = null,
     owners: std.ArrayList(u8) = .empty,
     written: usize = 0,
     count: u32 = 0,
@@ -1116,35 +1037,6 @@ test "[failure] - [fai scanner]: reports a failed write to the FAI spool" {
     try std.testing.expectEqual(diagnostics.SourceId.fai_spool, failure.primary().?.at.source.?);
 }
 
-test "[integration] - [fai output]: uses exclusive owner-only files and cleans them" {
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    {
-        var attempts: diagnostics.TempAttempts = .{};
-        var failure: diagnostics.Failure = undefined;
-        failure.reset(.index);
-        var first = tryCreateTemporary(std.testing.io, tmp.dir, false, .{ .failure = &failure }, .fai_spool, .current_directory, ".", &attempts) orelse
-            return error.TestUnexpectedResult;
-        defer first.deinit(std.testing.io);
-        var second = tryCreateTemporary(std.testing.io, tmp.dir, false, .{ .failure = &failure }, .fai_spool, .current_directory, ".", &attempts) orelse
-            return error.TestUnexpectedResult;
-        defer second.deinit(std.testing.io);
-
-        var entries = tmp.dir.iterate();
-        try std.testing.expectEqual(null, try entries.next(std.testing.io));
-        try first.file.writePositionalAll(std.testing.io, "first", 0);
-        try second.file.writePositionalAll(std.testing.io, "other", 0);
-        var written: [8]u8 = undefined;
-        try std.testing.expectEqualStrings("first", written[0..try first.file.readPositionalAll(std.testing.io, &written, 0)]);
-        const permissions = (try first.file.stat(std.testing.io)).permissions;
-        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), permissions.toMode() & 0o777);
-    }
-
-    var entries = tmp.dir.iterate();
-    try std.testing.expectEqual(null, try entries.next(std.testing.io));
-}
-
 test "[integration] - [index]: detects path replacement" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1200,7 +1092,7 @@ test "[integration] - [spool]: keeps its bytes in memory up to 1 MiB, then in a 
             var spool = testSpool(&failure, .side_spool, &buffer);
             var directory: ?std.Io.Dir = null;
             defer if (directory) |dir| dir.close(io);
-            var name: [FAI_SPOOL_NAME_BUFFER_BYTES]u8 = undefined;
+            var name: [64]u8 = undefined;
             var name_len: usize = 0;
             {
                 defer spool.deinit();

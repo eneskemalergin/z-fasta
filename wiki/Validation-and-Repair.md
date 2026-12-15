@@ -233,9 +233,13 @@ $ z-fasta validate --json messy.fa | jq -c '.validation.codes[] | [.code, .sever
 
 ## Memory
 
-One part of the check grows with the file: finding repeated names means remembering every name. On a file, `validate` keeps about 18 bytes for each one, or 24 in a file of 2 GB or more, and reads the name itself back when it has to. Reading from a pipe, it cannot go back, so it keeps the names too. Everything else passes through buffers of a fixed size.
+One part of the check has to remember something about every record: the search for repeated names. On a file, `validate` compares the first 65,536 names as they come. Of a larger file it keeps only a hash of each name, 8 bytes, so a million names take 8 MiB. The hashes of further names go to a temporary file, and the peak stays near 9 MiB however many records there are. Where no [temporary file](Indexing#safe-to-run-again) can be made, or the disk is full, they stay in memory.
 
-`--max-name-memory BYTES` caps that part. When the cap is reached, the search for repeated names stops, every other check still finishes, and the report says it is incomplete. A file needs a cap of at least 1 MiB, since most of that is set aside before the first name; a smaller one, like this, stops the search at once:
+A hash that comes up twice is only a suspicion. `validate` then reads the file a second time and compares the names behind it letter by letter, so the report is exact, and a file with more than 65,536 records and a repeated name takes up to twice as long as one without.
+
+A pipe cannot be read twice. From there `validate` keeps the names themselves, and its memory grows with their number.
+
+`--max-name-memory BYTES` caps that part. When the cap is reached, the search for repeated names stops, every other check still finishes, and the report says it is incomplete. A file needs a cap of at least 1 MiB, and with 10 MiB or more it is reached only when hundreds of thousands of names are repeated. A cap as small as this one stops the search at once:
 
 ```console
 $ z-fasta validate --max-name-memory 100 messy.fa > report.txt

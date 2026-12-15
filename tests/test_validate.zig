@@ -473,6 +473,52 @@ test "[edge] - [validate report]: a duplicate points at its first definition" {
     try std.testing.expectEqual(@as(?u64, 1), related.record);
 }
 
+test "[property] - [validate report]: a file with many names gets the report and the copy of a stream" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    for ([_]usize{ 0, 1, 3, 20_000 }) |repeats| {
+        errdefer std.debug.print("seed={d} repeats={d}\n", .{ std.testing.random_seed, repeats });
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(allocator);
+        const count = 66_000 + random.uintLessThan(usize, 3000);
+        for (0..count) |i| {
+            const is_repeat = i != 0 and random.uintLessThan(usize, count) < repeats;
+            try data.print(allocator, ">name{d}{s}\n{s}\n", .{ if (is_repeat) random.uintLessThan(usize, i) else i, if (i % 3 == 0) " text" else "", ([_][]const u8{ "ACGT", "AC GT", "AC!T", "ACGT\nA\nACG", "" })[random.uintLessThan(usize, 5)] });
+        }
+        try temporary.dir.writeFile(io, .{ .sub_path = "many.fa", .data = data.items });
+        const file = try temporary.dir.openFile(io, "many.fa", .{});
+        defer file.close(io);
+        const from_stream = try allocator.create(validator.Report);
+        defer allocator.destroy(from_stream);
+        const from_file = try allocator.create(validator.Report);
+        defer allocator.destroy(from_file);
+        const buffer = try allocator.alloc(u8, 5000 + random.uintLessThan(usize, 100_000));
+        defer allocator.free(buffer);
+        var copies: [2]std.Io.Writer.Allocating = .{ .init(allocator), .init(allocator) };
+        defer for (&copies) |*copy| copy.deinit();
+        var failure: diagnostics.Failure = undefined;
+        var fixed = std.Io.Reader.fixed(data.items);
+        try validator.repair(allocator, &fixed, buffer, null, .{}, 60, &copies[0].writer, from_stream, &failure);
+        var reader = file.reader(io, &.{});
+        try validator.repair(allocator, &reader.interface, buffer, .{ .io = io, .file = file, .size = data.items.len, .environ = .empty }, .{}, 60, &copies[1].writer, from_file, &failure);
+        const first = &from_file.findings[
+            for (&from_file.findings, 0..) |*found, i| {
+                if (found.code == .@"fasta.duplicate_identifier") break i;
+            } else unreachable
+        ].first;
+        if (first.*) |*found| {
+            try std.testing.expect(found.related != null);
+            found.related = null;
+        }
+        try expectSameFindings(from_stream, from_file);
+        try std.testing.expectEqual(from_stream.copy, from_file.copy);
+        try std.testing.expectEqualSlices(u8, copies[0].written(), copies[1].written());
+    }
+}
+
 test "[edge] - [validate report]: compares identifiers up to 65,535 bytes and reports longer ones" {
     const allocator = std.testing.allocator;
     const at_limit = "N" ** 65_535;
@@ -1391,7 +1437,7 @@ test "[failure] - [validate fix]: refuses an output open failure before staging"
     defer allocator.free(absolute_output);
     try std.Io.Dir.cwd().symLink(io, absolute_output, output, .{});
     var failure: diagnostics.Failure = undefined;
-    try std.testing.expectError(error.RepairRefused, validator.runValidate(allocator, io, input, .{ .fix = true, .output_path = output }, &failure));
+    try std.testing.expectError(error.RepairRefused, validator.runValidate(allocator, io, .empty, input, .{ .fix = true, .output_path = output }, &failure));
     const primary = failure.primary().?;
     try std.testing.expectEqual(diagnostics.Code.@"repair.output_identity_unknown", primary.code());
     try std.testing.expectEqual(diagnostics.Stage.check_identity, primary.stage);
@@ -1415,7 +1461,7 @@ test "[failure] - [validate diagnostics]: retains a stat cause before scanning" 
     vtable.fileStat = Fault.stat;
     const fault_io = std.Io{ .userdata = io.userdata, .vtable = &vtable };
     var failure: diagnostics.Failure = undefined;
-    try std.testing.expectError(error.Io, validator.runValidate(std.testing.allocator, fault_io, "tests/data/simple.fasta", .{}, &failure));
+    try std.testing.expectError(error.Io, validator.runValidate(std.testing.allocator, fault_io, .empty, "tests/data/simple.fasta", .{}, &failure));
     try std.testing.expectEqual(diagnostics.Code.@"io.stat_failed", failure.primary().?.code());
     try std.testing.expectEqual(error.AccessDenied, failure.primary().?.cause.?.zig);
     try std.testing.expect(!failure.work_complete and !failure.complete);
@@ -1445,7 +1491,7 @@ test "[failure] - [validate diagnostics]: preserves published output after repor
     vtable.operate = Fault.operate;
     const fault_io = std.Io{ .userdata = io.userdata, .vtable = &vtable };
     var failure: diagnostics.Failure = undefined;
-    try std.testing.expectError(error.Io, validator.runValidate(allocator, fault_io, input, .{ .fix = true, .output_path = output }, &failure));
+    try std.testing.expectError(error.Io, validator.runValidate(allocator, fault_io, .empty, input, .{ .fix = true, .output_path = output }, &failure));
     try std.testing.expectEqual(diagnostics.Code.@"io.flush_failed", failure.primary().?.code());
     try std.testing.expectEqual(diagnostics.SourceId.stdout, failure.primary().?.at.source);
     try std.testing.expectEqual(error.BrokenPipe, failure.primary().?.cause.?.zig);
@@ -1481,16 +1527,16 @@ test "[failure] - [validate diagnostics]: retains the final flush cause and rese
     vtable.operate = Fault.operate;
     const fault_io = std.Io{ .userdata = io.userdata, .vtable = &vtable };
     var failure: diagnostics.Failure = undefined;
-    try std.testing.expectError(error.Io, validator.runValidate(std.testing.allocator, fault_io, "tests/data/simple.fasta", .{ .json = true }, &failure));
+    try std.testing.expectError(error.Io, validator.runValidate(std.testing.allocator, fault_io, .empty, "tests/data/simple.fasta", .{ .json = true }, &failure));
     try std.testing.expectEqual(diagnostics.Code.@"io.flush_failed", failure.primary().?.code());
     try std.testing.expectEqual(error.BrokenPipe, failure.primary().?.cause.?.zig);
     try std.testing.expect(failure.work_complete and !failure.complete);
     try std.testing.expectEqual(.failed, failure.outputs.stdout.final_flush);
-    try std.testing.expectError(error.Io, validator.runValidate(std.testing.allocator, fault_io, "tests/data/validate-file-does-not-exist.fa", .{}, &failure));
+    try std.testing.expectError(error.Io, validator.runValidate(std.testing.allocator, fault_io, .empty, "tests/data/validate-file-does-not-exist.fa", .{}, &failure));
     try std.testing.expectEqual(diagnostics.Code.@"io.file_not_found", failure.primary().?.code());
     try std.testing.expect(!failure.work_complete and !failure.complete);
     vtable.operate = Fault.discard;
-    const result = try validator.runValidate(std.testing.allocator, fault_io, "tests/data/simple.fasta", .{ .json = true }, &failure);
+    const result = try validator.runValidate(std.testing.allocator, fault_io, .empty, "tests/data/simple.fasta", .{ .json = true }, &failure);
     try std.testing.expectEqual(@as(u8, 0), result.status);
     try std.testing.expect(failure.work_complete and failure.complete);
     try std.testing.expect(failure.primary() == null);
@@ -1604,7 +1650,7 @@ fn runValidateForAllocationCheck(allocator: std.mem.Allocator, path: []const u8,
     var vtable = io.vtable.*;
     vtable.operate = discardValidateStdout;
     var failure: diagnostics.Failure = undefined;
-    _ = validator.runValidate(allocator, .{ .userdata = io.userdata, .vtable = &vtable }, path, options, &failure) catch |err| {
+    _ = validator.runValidate(allocator, .{ .userdata = io.userdata, .vtable = &vtable }, .empty, path, options, &failure) catch |err| {
         if (err == error.OutOfMemory) try std.testing.expectEqual(diagnostics.Code.@"resource.out_of_memory", failure.primary().?.code());
         return err;
     };
@@ -1692,6 +1738,31 @@ test "[cli] - [validate index]: matches the records index writes" {
     try std.testing.expectEqualStrings("2", index.get("entries").?.string);
     try std.testing.expectEqualStrings("2", index.get("matched").?.string);
     try std.testing.expectEqualStrings("0", index.get("omitted_duplicates").?.string);
+}
+
+test "[cli] - [validate index]: a .fai of many names may leave out repeats or keep another order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const count = 66_000;
+    var data: std.ArrayList(u8) = .empty;
+    var rows: [count][]const u8 = undefined;
+    for (&rows, 0..) |*row, i| {
+        try data.print(allocator, ">n{d}\nAC\n", .{i});
+        row.* = try std.fmt.allocPrint(allocator, "n{d}\t2\t{d}\t2\t3\n", .{ i, data.items.len - 3 });
+        if (i == count - 9) try data.appendSlice(allocator, ">n0\nAC\n");
+    }
+    const path = try writeFastaArtifact(allocator, "validate-index-many", data.items);
+    defer deletePair(allocator, path, ".fai");
+    const fai_path = try std.fmt.allocPrint(allocator, "{s}.fai", .{path});
+    for ([_]bool{ false, true }) |is_reordered| {
+        errdefer std.debug.print("reordered: {}\n", .{is_reordered});
+        if (is_reordered) std.mem.swap([]const u8, &rows[count - 3], &rows[count - 2]);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = try std.mem.concat(allocator, u8, &rows) });
+        const result = try std.process.run(allocator, io, .{ .argv = &.{ ZFASTA_BIN, "validate", "--index", path } });
+        try std.testing.expect(std.mem.find(u8, result.stdout, "error [fasta.duplicate_identifier] 1 record; first at line 131985 column 2, record 65993 \"n0\": Identifier duplicates an earlier record. First defined at line 1 column 2.\n") != null);
+        try std.testing.expect(std.mem.endsWith(u8, result.stdout, "; fai index: 66000 of 66000 entries matched, 1 later duplicate not indexed\n"));
+    }
 }
 
 test "[cli] - [validate index]: an index that leaves out later duplicates still matches" {

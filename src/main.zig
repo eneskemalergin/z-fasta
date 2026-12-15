@@ -383,7 +383,7 @@ fn dispatch(cli: *Cli, environ: std.process.Environ, command: ?[]const u8) diagn
         .index => runIndex(cli, environ),
         .get => runGetCmd(cli),
         .stats => runStatsCmd(cli),
-        .validate => runValidateCmd(cli),
+        .validate => runValidateCmd(cli, environ),
         .cli => cli.fail(.{ .@"usage.unknown_command" = .{ .command = cli.failure.retain(cmd, 32) } }),
     };
 }
@@ -497,7 +497,7 @@ fn runStatsCmd(cli: *Cli) diagnostics.Error!u8 {
     return status;
 }
 
-fn runValidateCmd(cli: *Cli) diagnostics.Error!u8 {
+fn runValidateCmd(cli: *Cli, environ: std.process.Environ) diagnostics.Error!u8 {
     var path: ?[]const u8 = null;
     var options = validator.Options{ .producer_version = VERSION };
     var saw_width = false;
@@ -539,7 +539,7 @@ fn runValidateCmd(cli: *Cli) diagnostics.Error!u8 {
     }
     const fasta_path = path orelse return cli.fail(.{ .@"usage.missing_argument" = .{ .argument = .fasta_path } });
     if (options.index != null and std.mem.eql(u8, fasta_path, "-")) return cli.fail(.{ .@"usage.option_requires" = .{ .option = .index, .required = .fasta_file } });
-    const result = try validator.runValidate(command_allocator, cli.io, fasta_path, options, cli.failure);
+    const result = try validator.runValidate(command_allocator, cli.io, environ, fasta_path, options, cli.failure);
     return result.status;
 }
 

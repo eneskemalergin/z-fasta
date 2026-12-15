@@ -192,7 +192,9 @@ option_one() { # source
     rmdir -- "$work"
     ((rc <= 1))
 }
+memory_jobs() { echo 'validate|none|validate|8448'; }
 feature_check() {
+    memory_stays_level
     cached_step options "$(zfasta_id; cksum <"$BENCH/lib/findings.py")" option_jobs option_one
     ! grep 'wrong: ' "$RESULTS/options.tsv" >&2 || die 'an option of z-fasta validate gave another answer'
     cached_step sweep "$(printf '%s\n' "${LANE_ID[@]}" | sort; printf '%s\n' "$SWEEP_KINDS" "$SWEEP_PER_KIND" "$SWEEP_SOURCES"; declare -f inject sweep_one | cksum)" sweep_jobs sweep_one
@@ -244,7 +246,7 @@ A broken FASTA rarely fails where it broke. It fails three tools later, or gives
 - **Defects noticed:** with one defect put into real records, in $(grep -c . <<<"$SWEEP_KINDS") ways, z-fasta noticed $(defects_total z-fasta 4), samtools $(defects_total samtools 4), and SeqKit $(defects_total SeqKit 4).
 - **Defects located:** z-fasta named the line of $(defects_total z-fasta 5).
 - **A genome:** a full check of 3.1 billion bases takes $(rep value valid human-genome z-fasta time). SeqKit takes $(rep value valid human-genome seqkit time) and samtools $(rep value valid human-genome samtools time) for their part of it.
-- **Memory:** $(rep range valid z-fasta memory real) on the real files and $(rep value valid records-1m z-fasta memory) with 1,000,000 records. It grows with the names, which all have to be remembered to find one used twice; the other two do not look for that.
+- **Memory:** $(rep range valid z-fasta memory real) on the real files and $(rep value valid records-1m z-fasta memory) with 1,000,000 records. Finding a name used twice takes 8 bytes for each name, up to 8 MiB, and more names go to a temporary file; the other two do not look for that.
 
 ## What each tool notices
 

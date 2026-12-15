@@ -1,13 +1,13 @@
 //! Validates FASTA for `z-fasta validate` in one streaming pass through a fixed buffer; `--fix`
 //! writes the repaired copy during the same pass. Rules follow `fasta.zig`, but a line that starts
 //! with `;` is a comment unless a custom alphabet holds `;`. A line ends at LF or CRLF. Each code
-//! keeps an exact count, its records, and its first occurrence. Memory is the buffer, one
-//! identifier, and the duplicate-name set (a fingerprint and an offset per name on a file). The
-//! alphabet comes from the first 100,000 symbols unless set. `--fix` refuses content it cannot keep
-//! and publishes atomically, from a regular file only if it is unchanged; after a failed `repair`
-//! the caller discards the output. `--index` runs `index`'s scanner on the same windows: a `.zfi` is
-//! compared in file order, then its other sections; a `.fai` by name. `Pair` must not move once
-//! open, and the name set starts only once `Scan` has its final address.
+//! keeps an exact count, its records, and its first occurrence. The first 65,536 names of a file
+//! are compared as they come; of more only the hashes are kept, and when one comes up twice, the
+//! file is read again to compare the names behind it. A stream keeps every name. The alphabet comes
+//! from the first 100,000 symbols unless set. `--fix` refuses content it cannot keep and publishes
+//! atomically, from an unchanged file only; after a failed `repair` the caller discards the output.
+//! `--index` runs `index`'s scanner on the same windows and compares a `.zfi` in file order, a
+//! `.fai` by name. `Pair` must not move once open, nor `Scan` once its names are started.
 
 const std = @import("std");
 
@@ -45,7 +45,7 @@ pub const Options = struct {
     producer_version: ?[]const u8 = null,
 };
 
-pub const NameSource = struct { io: std.Io, file: std.Io.File, size: u64 };
+pub const NameSource = struct { io: std.Io, file: std.Io.File, size: u64, environ: ?std.process.Environ = null };
 
 pub const Result = struct { status: u8 };
 
@@ -101,7 +101,7 @@ pub const Report = struct {
     }
 };
 
-pub fn runValidate(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, options: Options, failure: *diagnostics.Failure) diagnostics.Error!Result {
+pub fn runValidate(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, fasta_path: []const u8, options: Options, failure: *diagnostics.Failure) diagnostics.Error!Result {
     failure.reset(.validate);
     const from_stdin = std.mem.eql(u8, fasta_path, "-");
     failure.sources.set(.fasta, if (from_stdin) .{ .label = .{ .borrowed = "stdin" }, .kind = .stream } else .{ .label = .{ .borrowed = fasta_path }, .kind = .path });
@@ -141,7 +141,7 @@ pub fn runValidate(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const
     const io_buf = buffers[READ_BUFFER_BYTES..];
     var reader = if (from_stdin) file.readerStreaming(io, io_buf) else file.reader(io, io_buf);
     const regular = if (before) |stat| stat.kind == .file else false;
-    const names: ?NameSource = if (regular) .{ .io = io, .file = file, .size = before.?.size } else null;
+    const names: ?NameSource = if (regular) .{ .io = io, .file = file, .size = before.?.size, .environ = environ } else null;
     const compared: ?*Pair = if (options.index != null) &pair else null;
     const scanned = if (rewrite) |*sink|
         repairInto(allocator, &reader.interface, read_buf, names, options.rules, sink, compared, report, failure)
@@ -183,6 +183,8 @@ const OUTPUT_BUFFER_BYTES = 64 * 1024;
 const FILE_IO_BUFFER_BYTES = 8 * 1024;
 const MAX_LINK_HOPS = 32;
 const UTF8_BOM = "\xEF\xBB\xBF";
+const COMPARED_NAMES = 64 * 1024;
+const HASHED_NAMES_BYTES = 10 * 1024 * 1024;
 
 const REPORT_CODES = [_]diagnostics.Code{
     .@"fasta.no_records",
@@ -426,27 +428,32 @@ fn scan(allocator: std.mem.Allocator, source: *std.Io.Reader, buffer: []u8, name
     state.pair = pair;
     state.startNames();
     defer state.deinit();
-    while (true) {
-        const n = source.readSliceShort(buffer) catch |err| {
-            state.finish(.interrupted);
-            return failure.fail(.{ .details = diagnostics.readFailure(buffer.len, null), .stage = .read, .at = .{ .source = .fasta, .location = .{ .offset = state.offset } }, .cause = .{ .zig = err } });
-        };
-        if (n == 0) break;
-        if (state.offset == 0) if (diagnostics.compressedInput(buffer[0..n])) |found| {
-            state.finish(.interrupted);
-            return failure.fail(found);
-        };
-        state.feed(buffer[0..n]) catch |err| {
-            state.finish(.interrupted);
-            return err;
-        };
-        if (n < buffer.len) break;
+    try state.readAll(source, buffer);
+
+    var hashed = state.hashed orelse return;
+    state.hashed = null;
+    defer hashed.deinit();
+    if (state.names != .stopped) return;
+    errdefer report.completion = .interrupted;
+    const repeated = hashed.findRepeated() catch |err| return state.hashingFailed(err);
+    if (repeated.len == 0) return;
+
+    var second_pair: Pair = undefined;
+    if (pair) |first| {
+        first.freeNameTable();
+        try second_pair.open(allocator, first.io, first.fasta_path, first.selection, failure);
     }
-    state.end() catch |err| {
-        state.finish(.interrupted);
-        return err;
-    };
-    state.finish(.complete);
+    defer if (pair != null) second_pair.deinit();
+    const copy = report.copy;
+    var second_reader = names.?.file.reader(names.?.io, &.{});
+    state.deinit();
+    report.* = .{ .alphabet = alphabetPolicy(rules, 0, 0) };
+    state.* = .init(allocator, rules, report, null, failure, names);
+    state.pair = if (pair != null) &second_pair else null;
+    state.repeated = repeated;
+    state.startNames();
+    try state.readAll(&second_reader.interface, buffer);
+    report.copy = copy;
 }
 
 const LineEnding = enum { lf, crlf };
@@ -657,8 +664,13 @@ const Pair = struct {
         return failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = role } }, .stage = .allocate, .at = .{ .source = .zfi }, .cause = .{ .zig = error.OutOfMemory } });
     }
 
-    fn deinit(self: *Pair) void {
+    fn freeNameTable(self: *Pair) void {
         if (self.name_table) |*table| table.deinit(self.allocator);
+        self.name_table = null;
+    }
+
+    fn deinit(self: *Pair) void {
+        self.freeNameTable();
         if (self.letters) |letters| {
             letters.deinit();
             self.allocator.destroy(letters);
@@ -756,6 +768,8 @@ const Scan = struct {
     rewrite: ?*Rewrite,
     failure: *diagnostics.Failure,
     names: union(enum) { source: SourceNames, copied: PackedNames, stopped },
+    hashed: ?fasta.HashedNames = null,
+    repeated: ?[]const u64 = null,
     budget: ?NameBudget = null,
     name_buf: std.ArrayList(u8) = .empty,
     first_duplicate: ?[]u8 = null,
@@ -830,13 +844,33 @@ const Scan = struct {
     fn startNames(self: *Scan) void {
         const names_allocator = if (self.budget) |*budget| budget.allocator() else self.allocator;
         const diag = ScanDiag{ .failure = self.failure, .scan = self, .budget = if (self.budget) |*budget| budget else null };
-        self.names = if (self.file) |source| .{ .source = SourceNames.init(names_allocator, diag, source.io, source.file, source.size) } else .{ .copied = PackedNames.init(names_allocator, diag) };
+        const source = self.file orelse {
+            self.names = .{ .copied = PackedNames.init(names_allocator, diag) };
+            return;
+        };
+        self.names = .{ .source = SourceNames.init(names_allocator, diag, source.io, source.file, source.size) };
+        if (self.repeated != null or (self.rules.max_name_bytes orelse HASHED_NAMES_BYTES) < HASHED_NAMES_BYTES) return;
+        self.hashed = .{ .allocator = self.allocator, .io = source.io, .environ = source.environ, .failure = self.failure };
     }
 
     fn deinit(self: *Scan) void {
         self.stopNames();
+        if (self.hashed) |*hashed| hashed.deinit();
         self.name_buf.deinit(self.allocator);
         if (self.first_duplicate) |name| self.allocator.free(name);
+    }
+
+    fn readAll(self: *Scan, source: *std.Io.Reader, buffer: []u8) diagnostics.Error!void {
+        errdefer self.finish(.interrupted);
+        while (true) {
+            const n = source.readSliceShort(buffer) catch |err| return self.failure.fail(.{ .details = diagnostics.readFailure(buffer.len, null), .stage = .read, .at = .{ .source = .fasta, .location = .{ .offset = self.offset } }, .cause = .{ .zig = err } });
+            if (n == 0) break;
+            if (self.offset == 0) if (diagnostics.compressedInput(buffer[0..n])) |found| return self.failure.fail(found);
+            try self.feed(buffer[0..n]);
+            if (n < buffer.len) break;
+        }
+        try self.end();
+        self.finish(.complete);
     }
 
     fn feed(self: *Scan, data: []const u8) diagnostics.Error!void {
@@ -1210,11 +1244,7 @@ const Scan = struct {
             self.count(.{ .@"fasta.empty_identifier" = {} }, self.recordAt(start + 1));
         } else if (self.line.identifier_bytes > MAX_INDEX_NAME_BYTES) {
             self.count(.{ .@"fasta.identifier_too_long" = .{ .observed_bytes = self.line.identifier_bytes, .limit_bytes = MAX_INDEX_NAME_BYTES } }, self.recordAt(start + 1));
-        } else switch (self.names) {
-            .stopped => {},
-            .source => |*set| self.pending_name = set.prefetch(identifier),
-            .copied => self.pending_name = 0,
-        }
+        } else try self.takeName(identifier);
         if (self.line.first_control) |control| {
             self.countMany(.{ .@"fasta.header_control_byte" = .{ .byte = control.byte, .grammar = .controls_except_tab } }, self.recordAt(start + 1 + control.index), self.line.controls);
         }
@@ -1223,6 +1253,30 @@ const Scan = struct {
             if (!matchesSchema(self.rules.schema, identifier)) self.count(.{ .@"header.convention_mismatch" = .{ .convention = selected } }, self.inRecord(self.record.header));
         }
         if (self.rewrite) |sink| sink.endHeader() catch |err| return self.writeFailed(err);
+    }
+
+    fn takeName(self: *Scan, identifier: []const u8) diagnostics.Error!void {
+        const hash = fasta.hashName(identifier);
+        if (self.hashed) |*hashed| {
+            if (hashed.hashes.items.len == COMPARED_NAMES) self.stopNames();
+            hashed.add(hash) catch |err| return self.hashingFailed(err);
+        }
+        if (self.repeated) |repeated| if (std.sort.binarySearch(u64, repeated, hash, orderOf) == null) return;
+        switch (self.names) {
+            .stopped => {},
+            .source => |*set| self.pending_name = set.prefetch(hash),
+            .copied => self.pending_name = 0,
+        }
+    }
+
+    fn orderOf(wanted: u64, hash: u64) std.math.Order {
+        return std.math.order(wanted, hash);
+    }
+
+    fn hashingFailed(self: *Scan, err: anyerror) diagnostics.Error {
+        @branchHint(.cold);
+        if (err == error.OutOfMemory) return self.outOfMemoryAt(.dedup_table, self.inRecord(self.record.header));
+        return self.failure.fail(.{ .details = diagnostics.readFailure(fasta.HashedNames.MOST_IN_MEMORY * @sizeOf(u64), null), .stage = .read, .at = .{ .source = .name_spool }, .cause = .{ .zig = err } });
     }
 
     fn stopNames(self: *Scan) void {
@@ -2043,7 +2097,7 @@ test "[failure] - [validate fix]: an output buffer allocation failure leaves the
     const failure = while (fail_index < 16) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
         var failure: diagnostics.Failure = undefined;
-        _ = runValidate(failing.allocator(), std.testing.io, input_path, .{ .fix = true, .output_path = output_path }, &failure) catch {
+        _ = runValidate(failing.allocator(), std.testing.io, .empty, input_path, .{ .fix = true, .output_path = output_path }, &failure) catch {
             const details = failure.primary().?.details;
             if (details == .@"resource.out_of_memory" and details.@"resource.out_of_memory".allocation_role == .output_buffer) break failure;
             continue;

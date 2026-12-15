@@ -293,11 +293,12 @@ cached_step() { # name key jobs function
     log "$1" DONE "$(wc -l <"$out") results in $(duration $((SECONDS - t0)))"
 }
 # Memory that does not follow the number of records: a command of z-fasta may peak at most
-# 2 MiB higher on 1,000,000 records than on 1,000, in files of the same 100 MiB. INDEX is
-# what lies beside the FASTA: none, zfi, or fai. Prints "NAME accept: ..." or "NAME wrong: ...".
-level_memory() { # "NAME|INDEX|ARGS"
-    local name index args src fasta dir peaks=()
-    IFS='|' read -r name index args <<<"$1"
+# MORE KiB (2 MiB) higher on 1,000,000 records than on 1,000, in files of the same 100 MiB.
+# INDEX is what lies beside the FASTA: none, zfi, or fai. Prints "NAME accept: ..." or
+# "NAME wrong: ...".
+level_memory() { # "NAME|INDEX|ARGS|MORE"
+    local name index args more src fasta dir peaks=()
+    IFS='|' read -r name index args more <<<"$1"
     for src in records-1k records-1m; do
         fasta="$(fasta_of "$src")" dir="$(mktemp -d /var/tmp/bench-memory.XXXXXX)"
         ln -s -- "$fasta" "$dir/input.fa"
@@ -310,10 +311,10 @@ level_memory() { # "NAME|INDEX|ARGS"
         rm -f -- "$dir"/*
         rmdir -- "$dir"
     done
-    if ((peaks[1] <= peaks[0] + 2048)); then echo "$name accept: ${peaks[0]} and ${peaks[1]} KiB"
+    if ((peaks[1] <= peaks[0] + ${more:-2048})); then echo "$name accept: ${peaks[0]} and ${peaks[1]} KiB"
     else echo "$name wrong: ${peaks[0]} KiB with 1,000 records, ${peaks[1]} with 1,000,000"; fi
 }
-memory_stays_level() { # needs the function memory_jobs, one "NAME|INDEX|ARGS" on a line
+memory_stays_level() { # needs the function memory_jobs, one job on a line
     cached_step memory "$(zfasta_id; { declare -f level_memory memory_jobs; } | cksum)" memory_jobs level_memory
     ! grep ' wrong: ' "$RESULTS/memory.tsv" >&2 || die 'z-fasta takes more memory for more records'
 }
