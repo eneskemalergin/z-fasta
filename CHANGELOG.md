@@ -46,7 +46,7 @@ Two changes need action:
   - **Limits.** A FASTA up to 16 TiB, instead of 256, with sequences up to 1 TiB.
 - **Gaps and stops** (`stats`): `-` and `*` have lines of their own, `gap` and `stop`. Before, a gap counted as `invalid`, and so did a stop in a nucleotide file.
 - **Record count** (`stats`): the report calls it `records`, which was `indexed_records` before.
-- **`stats` reads no sequence with a `.zfi`.** The human genome takes 0.3 ms instead of 403, Swiss-Prot 3 ms instead of 166, and the transcripts 2 ms instead of 84. The report is the same. With a `.fai` it takes 5% to 45% less time.
+- **`stats` reads no sequence with a `.zfi`.** The human genome takes 0.3 ms instead of 403, Swiss-Prot 3 ms instead of 166, and the transcripts 2 ms instead of 84. The report is the same. With a `.fai` it takes 10% to 45% less time.
 - **Memory** (`stats`): it no longer grows with the number of records, and stays near 1 MiB. Before, 16 million records took 61 MiB, and a `.fai` out of file order 111 MiB for each million.
 - **`get` with thousands of regions** takes 8% to 21% less time on files with many records, and up to 7% more on the human genome and proteome. With `--rc` it takes 38% to 47% less, because the index already says that a file holds only nucleotides.
 - **Zig package.** `RecordInfo.name` lasts until the next call on the reader, instead of until `deinit`. With a `.zfi`, `record` and `lookup` read the name in the FASTA, and a short record's bases with it. 1,000 lookups take a third to half less time on files with many records, and up to 13% more on the human genome and proteome. Fetching every record in file order takes 43% to 83% less time, but asking only for all the names takes longer.

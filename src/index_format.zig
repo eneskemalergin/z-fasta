@@ -686,7 +686,7 @@ pub const LoadedIndex = struct {
         const line = self.fai_lines[rec_idx];
         const rest = data[line.offset..];
         context.at = .{ .source = .fai, .record = rec_idx + 1, .location = .{ .offset = line.offset, .line = line.row(rec_idx), .column = 1 } };
-        const fields = try parseFaiIndexLine(rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len], context);
+        const fields = try parseFaiIndexLine(rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len], faiLineName(rest).len, context);
         const rec = IndexRecord{ .name_offset = line.offset, .name_len = fields.name_len, .seq_offset = fields.seq_offset, .seq_len = fields.seq_len, .line_bases = fields.line_bases, .line_bytes = fields.line_bytes };
         const word = &self.checked_records[rec_idx / @bitSizeOf(usize)];
         const bit = @as(usize, 1) << @intCast(rec_idx % @bitSizeOf(usize));
@@ -1284,7 +1284,8 @@ pub const EntryStream = struct {
     }
 
     pub fn next(self: *EntryStream) diagnostics.Error!?*const Entry {
-        return if (self.index.zfi) |zfi| self.nextZfi(zfi) else self.nextFai();
+        if (self.index.zfi) |zfi| return self.nextZfi(zfi);
+        return self.nextFai();
     }
 
     pub fn recordCount(self: *const EntryStream) ?u32 {
@@ -1375,9 +1376,11 @@ pub const EntryStream = struct {
             const offset = self.reader.logicalPos();
             const available = self.reader.interface.buffered();
             var long: ?FaiLineFields = null;
-            const maybe_line = if (std.mem.findScalar(u8, available, '\n')) |end| buffered: {
-                self.reader.interface.toss(end + 1);
-                break :buffered available[0..end];
+            var name_end: ?usize = null;
+            const maybe_line = if (@call(.always_inline, faiLineBreaks, .{available})) |breaks| buffered: {
+                self.reader.interface.toss(breaks.end + 1);
+                name_end = breaks.tab orelse breaks.end;
+                break :buffered available[0..breaks.end];
             } else self.reader.interface.takeDelimiter('\n') catch |err| switch (err) {
                 error.ReadFailed => return context.ioFailure(.read, self.reader.err orelse err),
                 error.StreamTooLong => long_line: {
@@ -1397,11 +1400,15 @@ pub const EntryStream = struct {
                 context.at = .{ .source = .fai, .record = self.ordinal + 1, .location = .{ .offset = offset, .line = self.row, .column = 1 } };
                 if (line.len == 0) continue;
             }
-            const fields = long orelse try parseFaiIndexLine(line, context);
-            const record = IndexRecord{ .name_offset = offset, .name_len = fields.name_len, .seq_offset = fields.seq_offset, .seq_len = fields.seq_len, .line_bases = fields.line_bases, .line_bytes = fields.line_bytes };
-            try checkUniformGeometry(record, self.index.fasta_size, context);
+            const fields = long orelse try @call(.always_inline, parseFaiIndexLine, .{ line, name_end orelse faiLineName(line).len, context });
             self.ordinal += 1;
-            self.entry = .{ .record = record, .name = line[0..fields.name_end], .offset = offset, .ordinal = self.ordinal };
+            self.entry = .{
+                .record = .{ .name_offset = offset, .name_len = fields.name_len, .seq_offset = fields.seq_offset, .seq_len = fields.seq_len, .line_bases = fields.line_bases, .line_bytes = fields.line_bytes },
+                .name = line[0..fields.name_end],
+                .offset = offset,
+                .ordinal = self.ordinal,
+            };
+            try checkUniformGeometry(self.entry.record, self.index.fasta_size, context);
             return &self.entry;
         }
     }
@@ -1902,7 +1909,7 @@ fn loadFaiStreamed(
 
         context.at.location = .{ .offset = offset, .line = row_number, .column = 1 };
         context.at.record = record_number;
-        const fields = long_fields orelse try parseFaiIndexLine(line, context);
+        const fields = long_fields orelse try parseFaiIndexLine(line, name.len, context);
 
         const rec = IndexRecord{
             .name_offset = 0,
@@ -2041,12 +2048,12 @@ const NamePrefilter = struct {
     }
 };
 
-fn parseFaiIndexLine(row: []const u8, context: *Diagnostics) diagnostics.Error!FaiLineFields {
+fn parseFaiIndexLine(row: []const u8, name_end: usize, context: *Diagnostics) diagnostics.Error!FaiLineFields {
     const line = if (row.len != 0 and row[row.len - 1] == '\r') row[0 .. row.len - 1] else row;
-    const name_end = std.mem.findScalar(u8, line, '\t') orelse {
+    if (name_end >= line.len) {
         var field_context = faiFieldContext(context, line.len);
         return missingFaiField(&field_context, .length);
-    };
+    }
     const name_len = std.math.cast(u16, name_end) orelse return context.fail(.{ .@"index.identifier_too_long" = .{ .observed_bytes = .{ .exact = name_end }, .limit_bytes = std.math.maxInt(u16), .format = .fai } });
     var start = name_end;
     var values: [4]u64 = undefined;
