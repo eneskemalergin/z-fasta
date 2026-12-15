@@ -347,6 +347,7 @@ pub const NameTable = struct {
         incoming: std.ArrayList(u32) = .empty,
         placed: usize = 0,
         outgoing: std.ArrayList(u32) = .empty,
+        is_full: bool = false,
 
         pub fn init(allocator: std.mem.Allocator, record_count: u64) error{OutOfMemory}!PartBuilder {
             const slots = slotCount(record_count);
@@ -369,6 +370,7 @@ pub const NameTable = struct {
             if (self.builder.next) |next| self.builder.allocator.free(next);
             self.builder.next = null;
             self.placed = 0;
+            self.is_full = false;
             self.outgoing.clearRetainingCapacity();
         }
 
@@ -386,7 +388,7 @@ pub const NameTable = struct {
                 const entry = entryFor(name_hash, ordinal_bits, @as(u64, ordinal) + 1);
                 if (start < slots.len and slots[@intCast(start)] == 0) {
                     slots[@intCast(start)] = entry;
-                } else if (start >= slots.len or !self.builder.placeFrom(@intCast(start), entry)) try self.outgoing.append(self.builder.allocator, entry);
+                } else if (self.is_full or start >= slots.len or !self.builder.placeFrom(@intCast(start), entry)) try self.outgoing.append(self.builder.allocator, entry);
             }
         }
 
@@ -398,11 +400,14 @@ pub const NameTable = struct {
         fn placeIncoming(self: *PartBuilder) error{OutOfMemory}!void {
             const entry = self.incoming.items[self.placed];
             self.placed += 1;
-            if (!self.builder.placeFrom(0, entry)) try self.outgoing.append(self.builder.allocator, entry);
+            if (!self.is_full and self.builder.placeFrom(0, entry)) return;
+            self.is_full = true;
+            try self.outgoing.append(self.builder.allocator, entry);
         }
 
         pub fn finish(self: *PartBuilder) error{OutOfMemory}![]const u32 {
-            while (self.placed != self.incoming.items.len) try self.placeIncoming();
+            while (self.placed != self.incoming.items.len and !self.is_full) try self.placeIncoming();
+            try self.outgoing.appendSlice(self.builder.allocator, self.incoming.items[self.placed..]);
             std.mem.swap(std.ArrayList(u32), &self.incoming, &self.outgoing);
             return self.builder.slots;
         }
