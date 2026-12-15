@@ -106,6 +106,10 @@ pub const UnmarkedBases = struct {
         return anyOutsideWith(vector_len, data, isUnmarked);
     }
 
+    pub fn firstOutside(comptime vector_len: usize, data: []const u8, start: usize) usize {
+        return firstOutsideWith(vector_len, data, start, isUnmarked);
+    }
+
     fn isUnmarked(comptime Vec: type, bytes: Vec) @Vector(@typeInfo(Vec).vector.len, bool) {
         return (bytes > @as(Vec, @splat(' '))) & (bytes != @as(Vec, @splat('>'))) & (bytes != @as(Vec, @splat(';')));
     }
@@ -124,6 +128,10 @@ fn PlainLetters(comptime letters: []const u8) type {
 
         pub fn anyOutside(comptime vector_len: usize, data: []const u8) bool {
             return anyOutsideWith(vector_len, data, isPlain);
+        }
+
+        pub fn firstOutside(comptime vector_len: usize, data: []const u8, start: usize) usize {
+            return firstOutsideWith(vector_len, data, start, isPlain);
         }
 
         fn isPlain(comptime Vec: type, bytes: Vec) @Vector(@typeInfo(Vec).vector.len, bool) {
@@ -146,6 +154,10 @@ pub const ProteinSymbols = struct {
 
     pub fn anyOutside(comptime vector_len: usize, data: []const u8) bool {
         return anyOutsideWith(vector_len, data, isProteinSymbol);
+    }
+
+    pub fn firstOutside(comptime vector_len: usize, data: []const u8, start: usize) usize {
+        return firstOutsideWith(vector_len, data, start, isProteinSymbol);
     }
 
     fn isProteinSymbol(comptime Vec: type, bytes: Vec) @Vector(@typeInfo(Vec).vector.len, bool) {
@@ -2370,6 +2382,17 @@ fn countOutsideWith(comptime vector_len: usize, data: []const u8, comptime insid
             return !inside(Vec, bytes);
         }
     }.outside);
+}
+
+fn firstOutsideWith(comptime vector_len: usize, data: []const u8, start: usize, comptime inside: anytype) usize {
+    const Vec = @Vector(vector_len, u8);
+    var position = start;
+    while (data.len - position >= vector_len) : (position += vector_len) {
+        const outside = ~@as(std.meta.Int(.unsigned, vector_len), @bitCast(inside(Vec, data[position..][0..vector_len].*)));
+        if (outside != 0) return position + @ctz(outside);
+    }
+    while (position < data.len and inside(@Vector(1, u8), .{data[position]})[0]) position += 1;
+    return position;
 }
 
 fn anyOutsideWith(comptime vector_len: usize, data: []const u8, comptime inside: anytype) bool {

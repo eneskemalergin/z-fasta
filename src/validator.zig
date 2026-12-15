@@ -389,7 +389,14 @@ const Rewrite = struct {
         self.column = 0;
     }
 
-    fn write(self: *Rewrite, bytes: []const u8) std.Io.Writer.Error!void {
+    inline fn write(self: *Rewrite, bytes: []const u8) std.Io.Writer.Error!void {
+        const room = self.writer.unusedCapacitySlice();
+        if (bytes.len > room.len) return self.writeAcross(bytes);
+        @memcpy(room[0..bytes.len], bytes);
+        self.writer.advance(bytes.len);
+    }
+
+    fn writeAcross(self: *Rewrite, bytes: []const u8) std.Io.Writer.Error!void {
         var rest = bytes;
         while (rest.len != 0) {
             var room = self.writer.unusedCapacitySlice();
@@ -971,11 +978,16 @@ const Scan = struct {
                     continue;
                 }
                 const kind: @FieldType(Line, "kind") = if (data[i] == ';' and !self.semicolon_is_symbol) .comment else if (self.record.ordinal == 0) .preamble else .sequence;
-                if (kind == .sequence) {
+                if (kind == .sequence and self.mayBePlain(data[i])) {
                     const lines = self.denseLines(data, i);
                     if (lines != 0) {
                         try self.takeDenseLines(data[i..], at, lines);
                         i += lines * @as(usize, @intCast(self.record.width.? + self.endingBytes()));
+                        continue;
+                    }
+                    const taken = try self.takePlainLines(data[i..], at);
+                    if (taken != 0) {
+                        i += taken;
                         continue;
                     }
                 }
@@ -1006,10 +1018,14 @@ const Scan = struct {
         };
     }
 
+    fn mayBePlain(self: *const Scan, first_byte: u8) bool {
+        if (self.fast == .none or first_byte == '\n') return false;
+        return if (self.record.last_line) |last| last.dense else true;
+    }
+
     fn denseLines(self: *Scan, data: []const u8, i: usize) usize {
-        if (self.fast == .none) return 0;
         const last = self.record.last_line orelse return 0;
-        if (!last.dense or last.ending == null) return 0;
+        if (last.ending == null) return 0;
         const width = self.record.width orelse last.symbols;
         if (last.symbols != width or width == 0) return 0;
         const line_bytes = width + self.endingBytes();
@@ -1050,6 +1066,52 @@ const Scan = struct {
         self.line_number += 1;
         self.origin = at + lines * line_bytes;
         self.report.examined.bytes = self.origin;
+    }
+
+    fn takePlainLines(self: *Scan, data: []const u8, at: u64) diagnostics.Error!usize {
+        const ending = self.first_ending orelse return 0;
+        var taken: usize = 0;
+        var symbols: u64 = 0;
+        while (taken < data.len) {
+            const stop = self.firstNotPlain(data, taken);
+            const line_feed = stop + @intFromBool(ending == .crlf);
+            if (stop == taken or line_feed >= data.len or data[line_feed] != '\n' or (ending == .crlf and data[stop] != '\r')) break;
+            const line = SymbolLine{ .symbols = stop - taken, .start = .{ .offset = at + taken, .line = self.line_number, .column = 1 }, .dense = true, .ending = ending };
+            if (self.record.last_line) |previous| self.checkWidth(previous);
+            if (self.rewrite) |sink| {
+                sink.symbols(data[taken..stop]) catch |err| return self.writeFailed(err);
+                self.copy.crlf_lines_changed += @intFromBool(ending == .crlf);
+            }
+            self.record.last_line = line;
+            self.line_number += 1;
+            self.report.examined.lines += 1;
+            symbols += line.symbols;
+            taken = line_feed + 1;
+            if (line.symbols == self.record.width) break;
+        }
+        if (taken == 0) return 0;
+        self.record.symbols += symbols;
+        self.report.examined.symbols += symbols;
+        self.origin = at + taken;
+        self.report.examined.bytes = self.origin;
+        return taken;
+    }
+
+    fn firstNotPlain(self: *const Scan, data: []const u8, start: usize) usize {
+        return switch (self.fast) {
+            .none => unreachable,
+            .plain_nucleotides => fasta.PlainNucleotides.firstOutside(fasta.DENSE_VECTOR_LEN, data, start),
+            .plain_dna => fasta.PlainDna.firstOutside(fasta.DENSE_VECTOR_LEN, data, start),
+            .plain_rna => fasta.PlainRna.firstOutside(fasta.DENSE_VECTOR_LEN, data, start),
+            .protein => fasta.ProteinSymbols.firstOutside(fasta.DENSE_VECTOR_LEN, data, start),
+            .any => fasta.UnmarkedBases.firstOutside(fasta.DENSE_VECTOR_LEN, data, start),
+        };
+    }
+
+    fn checkWidth(self: *Scan, previous: SymbolLine) void {
+        const width = self.record.width orelse previous.symbols;
+        self.record.width = width;
+        if (previous.symbols != width) self.reportWrapping(width, previous);
     }
 
     fn startHeader(self: *Scan, at: u64) diagnostics.Error!void {
@@ -1322,11 +1384,7 @@ const Scan = struct {
         if (line.whitespace != 0) self.count(.{ .@"format.sequence_whitespace" = .{ .whitespace_bytes = line.whitespace } }, self.recordAt(line.start + line.first_whitespace));
         if (line.symbols == 0) return;
         self.record.symbols += line.symbols;
-        if (self.record.last_line) |previous| {
-            const width = self.record.width orelse previous.symbols;
-            self.record.width = width;
-            if (previous.symbols != width) self.reportWrapping(width, previous);
-        }
+        if (self.record.last_line) |previous| self.checkWidth(previous);
         self.record.last_line = .{ .symbols = line.symbols, .start = self.position(line.start), .dense = line.dense and line.symbols == line.len, .ending = ending };
     }
 
