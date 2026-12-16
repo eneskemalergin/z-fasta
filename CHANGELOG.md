@@ -55,7 +55,8 @@ Two changes need action:
 - **Uneven lines** (`validate`, `validate --fix`): a file whose lines differ in width is checked in 40% less time and repaired in a third less.
 - **Memory of a file with many records** (`validate`): it stays below 9 MiB, where a million records took 19 MiB and 16 million 283. Past 65,536 records only an 8-byte hash of each name is kept, and past about a million the hashes go to a temporary file. The report is the same. A file with more than 65,536 records and a repeated name is read twice. From a pipe nothing changes. `--max-name-memory` of 10 MiB or more is no longer reached by the number of records.
 - **Zig package**: `validation.NameSource` has `environ`, which allows the check a temporary file. Without it the hashes stay in memory.
-- **Opening a `.fai`** (`get --names -`, Zig package): on files with many records it needs less than half the memory and is faster.
+- **A list from a pipe, with a `.fai`** (`get --names -`, `get --bed -`): a short one costs what it costs from a file. On 4 million records, 1,000 names take 19 ms and 1 MiB instead of 490 ms and 318 MiB. A list of more than 1/64 of the size of the `.fai` takes about half the memory it did, and less time.
+- **Opening a `.fai`** (Zig package): on files with many records it needs less than half the memory and is faster.
 - **`index --emit-fai`** is faster on files with many records: about 25% less time on 1 million records and on Swiss-Prot, 14% on the human transcripts.
 
 ### Removed

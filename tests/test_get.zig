@@ -1,6 +1,7 @@
 //! GET tests: region parsing, extraction through both sidecars, and CLI failures.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const main = @import("main");
 const support = @import("support.zig");
 
@@ -733,6 +734,69 @@ test "[cli] - [get]: reads names and BED requests from standard input" {
     try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "get", fasta, "--bed", "-", "--strand-aware" }, "seq1\t0\t4\nseq2\t8\t12\tr\t0\t-\n", 0, ">seq1:1-4\nACGT\n>seq2:9-12\nTTTT\n", "");
     try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "get", fasta, "--names", "-" }, "seq2\nmissing\n", 1, "", "error [request.sequence_not_found] get: \"stdin\":2 request=2: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier=\"missing\"\nhint: Names are compared exactly, up to the first space. See some with: grep -m 3 '^>' tests/data/simple.fasta\n");
     try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "get", fasta, "--bed", "-" }, "seq1\t4\t2\n", 1, "", "error [request.bed.invalid_interval] get: \"stdin\":1 column=6 offset=5 request=1: BED end must be greater than start. start=4 end=2 coordinate_system=zero_based_half_open\nhint: A BED interval stops before its end, so the end has to be the larger number.\n");
+}
+
+test "[cli] - [get requests]: a pipe is matched against the .fai like a file, with the same line limit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const line_limit = 69631;
+    const pipe_buffer_bytes = 2 * line_limit;
+    const fai_bytes = 64 * pipe_buffer_bytes;
+    const fasta = try writeFastaArtifact(allocator, "piped-requests", ">seq1\nACGTACGT\n>seq2\nGGGG\n");
+    defer std.Io.Dir.cwd().deleteFile(io, fasta) catch {};
+    const fai = try std.fmt.allocPrint(allocator, "{s}.fai", .{fasta});
+    defer std.Io.Dir.cwd().deleteFile(io, fai) catch {};
+    const rows = "seq1\t8\t6\t8\t9\nseq2\t4\t21\t4\t5\n";
+    {
+        const file = try std.Io.Dir.cwd().createFile(io, fai, .{});
+        defer file.close(io);
+        try std.Io.File.writeStreamingAll(file, io, rows);
+        try file.setLength(io, fai_bytes);
+    }
+    const by_name = [_][]const u8{ ZFASTA_BIN, "get", fasta, "--names", "-" };
+    const by_bed = [_][]const u8{ ZFASTA_BIN, "get", fasta, "--bed", "-" };
+
+    const list = try writeFastaArtifact(allocator, "piped-requests-list", "seq2\nnope\n");
+    defer std.Io.Dir.cwd().deleteFile(io, list) catch {};
+    const hole_at_the_end = try std.fmt.allocPrint(allocator, "error [index.fai.field_missing] get: {s}:3 column={d} offset={d} record=3: A required FAI field is missing or empty. field=length column_number=2\nhint: If this is the right FASTA, make its index again with: z-fasta index {s}\n", .{ try support.textLabel(allocator, fai), fai_bytes - rows.len + 1, fai_bytes, fasta });
+    try expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", fasta, "--names", list }, 1, hole_at_the_end);
+    try support.expectCliStdinResult(allocator, &by_name, "seq2\nnope\n", 1, "", hole_at_the_end);
+
+    const most = pipe_buffer_bytes / 5 + 1;
+    for ([_]usize{ 0, most - 2, most }) |repeats| {
+        const names = try std.mem.concat(allocator, u8, &.{ ("seq1\n" ** most)[0 .. 5 * repeats], "seq2" });
+        const records = try std.mem.concat(allocator, u8, &.{ (">seq1\nACGTACGT\n" ** most)[0 .. 15 * repeats], ">seq2\nGGGG\n" });
+        try support.expectCliStdinResult(allocator, &by_name, names, 0, records, "");
+
+        const row = "seq2\t1\t3\t";
+        const comments = ("# no\n" ** most)[0 .. 5 * repeats];
+        const longest = try std.mem.concat(allocator, u8, &.{ comments, row, "x" ** (line_limit - row.len - 1), "\n" });
+        try support.expectCliStdinResult(allocator, &by_bed, longest, 0, ">seq2:2-3\nGG\n", "");
+        const too_long = try std.mem.concat(allocator, u8, &.{ comments, row, "x" ** (line_limit - row.len), "\n" });
+        const refused = try std.fmt.allocPrint(allocator, "error [resource.line_buffer_exceeded] get: \"stdin\":{d} column=1 offset={d} request=1: Input line exceeds the reader limit. buffer_bytes=69631 observed_bytes=at least 69631\nhint: Reduce the requested size or use a host with sufficient capacity.\n", .{ repeats + 1, comments.len });
+        try support.expectCliStdinResult(allocator, &by_bed, too_long, 1, "", refused);
+    }
+}
+
+test "[cli] - [get requests]: reads a FIFO once, and only after an index was found" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const fasta = try writeFastaArtifact(allocator, "fifo-requests", ">seq1\nACGTACGT\n>seq2\nGGGG\n");
+    defer std.Io.Dir.cwd().deleteFile(io, fasta) catch {};
+    const fifo = try uniqueArtifactPath(allocator, "fifo-requests", "txt");
+    defer std.Io.Dir.cwd().deleteFile(io, fifo) catch {};
+    const linux = std.os.linux;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, try allocator.dupeZ(u8, fifo), linux.S.IFIFO | 0o600, 0)));
+    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", fasta, "--names", fifo }, .@"index.not_found");
+
+    const fai = try std.fmt.allocPrint(allocator, "{s}.fai", .{fasta});
+    defer std.Io.Dir.cwd().deleteFile(io, fai) catch {};
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai, .data = "seq1\t8\t6\t8\t9\nseq2\t4\t21\t4\t5\n" });
+    const script = "printf 'seq2\\nseq1\\n' > \"$1\" & exec \"$2\" get \"$3\" --names \"$1\"";
+    try expectCliSuccess(allocator, &.{ "/bin/sh", "-c", script, "sh", fifo, ZFASTA_BIN, fasta }, ">seq2\nGGGG\n>seq1\nACGTACGT\n");
 }
 
 test "[cli] - [get bed]: converts coordinates and skips metadata lines" {

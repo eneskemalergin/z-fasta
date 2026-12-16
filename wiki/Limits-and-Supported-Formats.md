@@ -50,7 +50,7 @@ Sequence passes through buffers of a fixed size, so the length of a chromosome d
 | Command                        | 1 million records, 14 MB | 4 million records, 59 MB |
 | ------------------------------ | -----------------------: | -----------------------: |
 | `get`, one record              |                  0.8 MiB |                  0.8 MiB |
-| `get`, piped names, `.fai`     |                   35 MiB |                  141 MiB |
+| `get`, long piped list, `.fai` |                   46 MiB |                  153 MiB |
 | `index --emit-fai`             |                  0.9 MiB |                  0.9 MiB |
 | `stats`, `stats --assembly`    |                  0.8 MiB |                  0.8 MiB |
 | `validate`                     |                  8.4 MiB |                  8.9 MiB |
@@ -60,7 +60,7 @@ Sequence passes through buffers of a fixed size, so the length of a chromosome d
 
 - `validate` keeps a hash of 8 bytes for each name to find repeats. More than about a million of them go to a temporary file, so 16 million records take no more memory than 4 million. From a pipe it keeps the names themselves, and with `--index` it also rebuilds the table of names of a `.zfi`, 5 bytes for each record. `--max-name-memory` sets a cap ([Validation and repair](Validation-and-Repair#memory)).
 - `index` builds its table of names in parts, from a temporary file with 10 bytes per record, so 16 million records take 2.5 MiB. The list of the runs of N adds 16 bytes for each, and at most 4 MiB. Temporary files are on disk unless you say otherwise ([where they go](Indexing#safe-to-run-again)), and the table above does not count them.
-- `get` with names from a pipe and a `.fai` makes a table of every name, 13 bytes each, and maps the `.fai` itself, which is most of the figure above. With a `.zfi`, or with the names in a file, it needs neither.
+- `get` with names from a pipe and a `.fai` reads the pipe first, up to 1/64 of the size of the `.fai`. A list that ends there, 30,000 names or more for each million records, costs what it costs from a file: about 1 MiB for 1,000 names. For a longer one `get` makes a table of every name, 13 bytes each, and maps the `.fai` itself, which is most of the figure above. With a `.zfi`, or with the names in a file, it needs neither.
 - `stats` counts how often each length occurs instead of keeping one per record. A file with millions of records has a few thousand different lengths, so on every file I measured it stays near 1 MiB.
 - **An uneven record** costs memory for its lines. With 30 million bases on 500,000 lines of different widths, `index` peaks at 13 MiB, and `get` at 12 MiB when it reads from that record.
 

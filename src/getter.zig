@@ -283,6 +283,14 @@ const Diagnostics = struct {
         } }, if (counter == .source_bytes or counter == .physical_lines) .read else .resolve, self.at.source orelse .fasta, null, null);
     }
 
+    fn requestLineTooLong(self: *@This()) diagnostics.Error {
+        @branchHint(.cold);
+        return self.fail(.{ .@"resource.line_buffer_exceeded" = .{
+            .buffer_bytes = REQUEST_LINE_READER_BUFFER_BYTES,
+            .observed_bytes = .{ .at_least = REQUEST_LINE_READER_BUFFER_BYTES },
+        } }, .read, self.at.source orelse .names, null, null);
+    }
+
     fn mismatch(self: *@This(), resolved: ResolvedRegion, span_value: DiskSpan, observed: u64) diagnostics.Error {
         @branchHint(.cold);
         return self.fail(.{ .@"pair.region_length_mismatch" = .{
@@ -298,6 +306,7 @@ const MAX_REQUEST_NAME_BYTES = std.math.maxInt(u16);
 const REQUEST_LINE_READER_BUFFER_BYTES = MAX_REQUEST_NAME_BYTES + 4096;
 const ACTIVE_NAME_BYTES = 4 * 1024 * 1024;
 const MAX_ACTIVE_NAME_BYTES = ACTIVE_NAME_BYTES + MAX_REQUEST_NAME_BYTES;
+const PIPED_SHARE_OF_FAI = 64;
 const NAMES_REQUEST_BATCH_SIZE = 65536;
 const BED_REQUEST_BATCH_SIZE = 4096;
 const TYPE_SAMPLE_BASES: u64 = 256;
@@ -1452,11 +1461,9 @@ fn processRequestReader(
                     diag.at.location.column = null;
                     return diag.fail(.{ .@"io.read_failed" = .{} }, .read, request_source orelse .names, offset, cause);
                 },
-                error.StreamTooLong => return diag.fail(.{ .@"resource.line_buffer_exceeded" = .{
-                    .buffer_bytes = reader.buffer.len,
-                    .observed_bytes = .{ .at_least = reader.buffer.len },
-                } }, .read, request_source orelse .names, null, null),
+                error.StreamTooLong => return diag.requestLineTooLong(),
             };
+            if (bytes.len > REQUEST_LINE_READER_BUFFER_BYTES) return diag.requestLineTooLong();
             const line = if (bytes.len > 0 and bytes[bytes.len - 1] == '\n') bytes[0 .. bytes.len - 1] else bytes;
             line_number = @intCast(next_line);
             switch (source) {
@@ -1490,6 +1497,10 @@ fn processRequestPath(
     diag: *Diagnostics,
     buffers: *GetBuffers,
 ) diagnostics.Error!BatchStats {
+    if (opened_file == null) if (prepared_reader) |reader| {
+        diag.request_reader = prepared_file_reader;
+        return processRequestReader(allocator, idx, reader, source, 0, annotate_transform, writer, fasta_source, diag, null, buffers);
+    };
     if (std.mem.eql(u8, path, "-")) {
         var reader = std.Io.File.stdin().reader(io, &buffers.request);
         diag.request_reader = &reader;
@@ -1544,19 +1555,26 @@ fn runFileGet(backing_allocator: std.mem.Allocator, io: std.Io, fasta_path: []co
     const request_file = openSeekableRequest(io, request_path);
     defer if (request_file) |opened| opened.file.close(io);
     const request_buffer = &buffers.request;
+    const has_zfi = sidecarBytes(io, fasta_path, ".zfi") != null;
+    const fai_bytes = if (request_file == null and !has_zfi) sidecarBytes(io, fasta_path, ".fai") else null;
+    const pipe_buffer: []u8 = if (fai_bytes) |bytes| backing_allocator.alloc(u8, @intCast(@max(request_buffer.len, bytes / PIPED_SHARE_OF_FAI))) catch &.{} else &.{};
+    defer backing_allocator.free(pipe_buffer);
+    const is_stdin = std.mem.eql(u8, request_path, "-");
+    const pipe: ?std.Io.File = if (pipe_buffer.len == 0) null else if (is_stdin) .stdin() else std.Io.Dir.cwd().openFile(io, request_path, .{}) catch null;
+    defer if (pipe) |file| if (!is_stdin) file.close(io);
+    var request_reader: ?std.Io.File.Reader = if (request_file) |opened| opened.file.reader(io, request_buffer) else if (pipe) |file| file.reader(io, pipe_buffer) else null;
     const buffered_requests = if (request_file) |opened| buffered: {
         if (opened.size == 0 or opened.size > request_buffer.len) break :buffered null;
         const size: usize = @intCast(opened.size);
         const got = std.Io.File.readPositionalAll(opened.file, io, request_buffer[0..size], 0) catch break :buffered null;
         if (got != size) break :buffered null;
         break :buffered request_buffer[0..size];
-    } else null;
+    } else if (request_reader) |*reader| readToEnd(&reader.interface) else null;
     var small_reader = std.Io.Reader.fixed(buffered_requests orelse &.{});
-    var request_reader: ?std.Io.File.Reader = if (request_file != null and buffered_requests == null) request_file.?.file.reader(io, request_buffer) else null;
     var requested = RequestedNames.init(backing_allocator);
     defer requested.deinit();
     var idx = load: {
-        const load_mode: index_format.LoadMode = if (request_file != null and !zfiPresent(io, fasta_path)) matched: {
+        const load_mode: index_format.LoadMode = if (!has_zfi and (request_file != null or buffered_requests != null)) matched: {
             const reader = if (buffered_requests != null) &small_reader else &request_reader.?.interface;
             const complete = requested.collect(reader, source, buffered_requests != null) catch return diag.oom(.request_collection);
             if (!complete) break :matched .lookup_full_map;
@@ -1568,16 +1586,23 @@ fn runFileGet(backing_allocator: std.mem.Allocator, io: std.Io, fasta_path: []co
     defer idx.deinit();
     diag.index_source = if (idx.source == .zfi) .zfi else .fai;
     if (idx.source == .zfi) diag.lookup_scope = .complete_catalog;
-    if (buffered_requests) |bytes| small_reader = std.Io.Reader.fixed(bytes);
-    if (request_reader != null) request_reader = request_file.?.file.reader(io, request_buffer);
+    if (buffered_requests) |bytes| {
+        small_reader = std.Io.Reader.fixed(bytes);
+        request_reader = null;
+    } else if (request_file) |opened| request_reader = opened.file.reader(io, request_buffer);
     return emitGet(backing_allocator, io, &idx, options, &.{}, request_file, if (buffered_requests != null) &small_reader else if (request_reader) |*reader| &reader.interface else null, if (request_reader) |*reader| reader else null, diag, buffers);
 }
 
-fn zfiPresent(io: std.Io, fasta_path: []const u8) bool {
+noinline fn sidecarBytes(io: std.Io, fasta_path: []const u8, suffix: []const u8) ?u64 {
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const zfi_path = std.fmt.bufPrint(&path_buffer, "{s}.zfi", .{fasta_path}) catch return false;
-    std.Io.Dir.cwd().access(io, zfi_path, .{}) catch return false;
-    return true;
+    const path = std.fmt.bufPrint(&path_buffer, "{s}{s}", .{ fasta_path, suffix }) catch return null;
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    return stat.size;
+}
+
+fn readToEnd(reader: *std.Io.Reader) ?[]const u8 {
+    while (reader.bufferedLen() < reader.buffer.len) reader.fillMore() catch |err| return if (err == error.EndOfStream) reader.buffered() else null;
+    return null;
 }
 
 fn emitGet(
