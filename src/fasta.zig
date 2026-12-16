@@ -2409,7 +2409,7 @@ pub fn sortKeys(keys: []u64) void {
     if (used != 0) sortByte(keys, @intCast((63 - @clz(used)) / 8 * 8));
 }
 
-fn sortByte(keys: []u64, shift: u6) void {
+fn sortByte(keys: []u64, first_shift: u6) void {
     if (keys.len <= 32) {
         for (1..keys.len) |i| {
             const key = keys[i];
@@ -2419,8 +2419,14 @@ fn sortByte(keys: []u64, shift: u6) void {
         }
         return;
     }
-    var ends: [256]usize = @splat(0);
-    for (keys) |key| ends[@as(u8, @truncate(key >> shift))] += 1;
+    var shift = first_shift;
+    var ends: [256]usize = undefined;
+    while (true) : (shift -= 8) {
+        ends = @splat(0);
+        for (keys) |key| ends[@as(u8, @truncate(key >> shift))] += 1;
+        if (ends[@as(u8, @truncate(keys[0] >> shift))] != keys.len) break;
+        if (shift == 0) return;
+    }
     var heads: [256]usize = undefined;
     var total: usize = 0;
     for (&heads, &ends) |*head, *end| {
@@ -2760,16 +2766,16 @@ test "[property] - [key sort]: in-place sort matches a reference sort" {
     var prng = std.Random.DefaultPrng.init(0x50a7);
     const random = prng.random();
     for ([_]usize{ 0, 1, 32, 33, 257, 5000 }) |count| {
-        for ([_]u64{ 1, 40, 70_000, std.math.maxInt(u64) }) |bound| {
+        for ([_]u64{ 0, 1, 40, 70_000, std.math.maxInt(u64) }) |bound| for ([_]u64{ 0, 0xAB << 56 }) |shared_bits| {
             const keys = try allocator.alloc(u64, count);
             defer allocator.free(keys);
-            for (keys) |*key| key.* = random.uintAtMost(u64, bound);
+            for (keys) |*key| key.* = random.uintAtMost(u64, bound) | shared_bits;
             const expected = try allocator.dupe(u64, keys);
             defer allocator.free(expected);
             std.mem.sortUnstable(u64, expected, {}, std.sort.asc(u64));
             sortKeys(keys);
             try std.testing.expectEqualSlices(u64, expected, keys);
-        }
+        };
     }
 }
 
