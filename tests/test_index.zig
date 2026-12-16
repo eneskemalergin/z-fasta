@@ -125,7 +125,7 @@ fn scanRecordsWith(allocator: std.mem.Allocator, data: []const u8, read_buf: []u
     var reader = std.Io.Reader.fixed(data);
     var sink = Sink{ .allocator = allocator };
     failure.reset(.index);
-    _ = try main.indexer.scanFastaReader(allocator, &reader, read_buf, .{ .collect_side_tables = true, .letters = letters, .failure = failure }, &sink, Sink.emit);
+    _ = try main.fasta.scanRecords(allocator, &reader, read_buf, .{ .collect_side_tables = true, .letters = letters, .failure = failure }, &sink, Sink.emit);
     return sink.records.items;
 }
 
@@ -143,7 +143,7 @@ fn scanForAllocationCheck(allocator: std.mem.Allocator, data: []const u8) !void 
     var sink = Sink{};
     var failure: diagnostics.Failure = undefined;
     failure.reset(.index);
-    _ = try main.indexer.scanFastaReader(allocator, &reader, &read_buf, .{ .collect_side_tables = true, .failure = &failure }, &sink, Sink.emit);
+    _ = try main.fasta.scanRecords(allocator, &reader, &read_buf, .{ .collect_side_tables = true, .failure = &failure }, &sink, Sink.emit);
 }
 
 fn scanFaiForAllocationCheck(allocator: std.mem.Allocator, data: []const u8) !void {
@@ -602,7 +602,7 @@ test "[property] - [fasta scanner]: a run of zero bytes is refused where it star
                 var reader = std.Io.Reader.fixed(data[0 .. clean.len + zeros]);
                 var failure: diagnostics.Failure = undefined;
                 failure.reset(.index);
-                try std.testing.expectError(error.InvalidFasta, main.indexer.scanFastaReader(arena.allocator(), &reader, read_buf[0..split], .{ .refuse_damage = true, .failure = &failure }, &sink, Sink.emit));
+                try std.testing.expectError(error.InvalidFasta, main.fasta.scanRecords(arena.allocator(), &reader, read_buf[0..split], .{ .refuse_damage = true, .failure = &failure }, &sink, Sink.emit));
                 const primary = failure.primary().?;
                 try std.testing.expectEqual(if (in_header) diagnostics.Code.@"fasta.header_control_byte" else .@"fasta.sequence_control_byte", primary.code());
                 try std.testing.expectEqual(@as(?u64, at), primary.at.location.offset);
@@ -3720,7 +3720,7 @@ test "[regression] - [fasta scanner]: empty buffers reject before reading or all
     var reader = std.Io.Reader.fixed(">name\nACGT\n");
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
 
-    try std.testing.expectError(error.InvalidArgument, main.indexer.scanFastaReader(failing.allocator(), &reader, &buffer, .{ .failure = &failure }, &context, Context.emit));
+    try std.testing.expectError(error.InvalidArgument, main.fasta.scanRecords(failing.allocator(), &reader, &buffer, .{ .failure = &failure }, &context, Context.emit));
     try std.testing.expectEqual(diagnostics.Code.@"usage.invalid_option_value", failure.primary().?.code());
     try std.testing.expectEqual(diagnostics.Argument.read_buffer, failure.primary().?.details.@"usage.invalid_option_value".option);
     try std.testing.expectEqual(diagnostics.Expected.nonempty_buffer, failure.primary().?.details.@"usage.invalid_option_value".expected);

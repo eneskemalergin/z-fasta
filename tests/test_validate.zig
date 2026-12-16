@@ -307,7 +307,7 @@ fn indexedLayout(allocator: std.mem.Allocator, data: []const u8) !Layout {
     var layout = Layout{};
     var failure: diagnostics.Failure = undefined;
     failure.reset(.index);
-    _ = try main.indexer.scanFastaReader(allocator, &reader, &read_buf, .{ .collect_side_tables = true, .failure = &failure }, &layout, Sink.emit);
+    _ = try main.fasta.scanRecords(allocator, &reader, &read_buf, .{ .collect_side_tables = true, .failure = &failure }, &layout, Sink.emit);
     return layout;
 }
 

@@ -11,7 +11,6 @@ const std = @import("std");
 
 const index_format = @import("index_format.zig");
 const fasta = @import("fasta.zig");
-const indexer = @import("indexer.zig");
 const platform = @import("platform.zig");
 const reporting = @import("reporting.zig");
 const diagnostics = @import("diagnostics");
@@ -901,7 +900,7 @@ fn computeWithoutIndex(allocator: std.mem.Allocator, io: std.Io, fasta_path: []c
         population.counter = counter;
     }
     var reader = file.readerStreaming(io, &.{});
-    const count = indexer.scanFastaReader(allocator, &reader.interface, buffer, .{ .require_initial_header = true, .refuse_damage = true, .measures_lines = false, .letters = counter, .failure = diag.failure }, &population, Population.addScanned) catch |err| {
+    const count = fasta.scanRecords(allocator, &reader.interface, buffer, .{ .require_initial_header = true, .refuse_damage = true, .measures_lines = false, .letters = counter, .failure = diag.failure }, &population, Population.addScanned) catch |err| {
         diagnostics.retainReaderCause(diag.failure, &reader);
         if (diag.failure.primary()) |primary| return diagnostics.metadata(primary.code()).returned_error;
         return diag.fail(.{ .@"internal.consistency_failed" = .{ .component = .stats, .check = .codec_state } }, .scan, .fasta, null, err);
@@ -1433,25 +1432,4 @@ test "[failure] - [stats diagnostics]: releases the lengths of an index in any o
     fai.close(std.testing.io);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkStatsAllocationFailure, .{ path, .{}, &seen });
     try std.testing.expect(seen & (@as(u64, 1) << @intFromEnum(diagnostics.AllocationRole.lengths)) != 0);
-}
-
-test "[failure] - [stats diagnostics]: releases the runs of N and the contigs" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(directory);
-    const path = try std.fs.path.join(std.testing.allocator, &.{ directory, "gaps.fa" });
-    defer std.testing.allocator.free(path);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "gaps.fa", .data = ">a\nACGTNNNNNNNNNNNNAC\n>b\nNNNNNNNNNNNACGNNNNNNNNNNG\n" });
-    var seen: u64 = 0;
-    for ([_]bool{ false, true }) |indexed| {
-        if (indexed) {
-            var failure: diagnostics.Failure = undefined;
-            _ = try indexer.runIndex(std.testing.allocator, std.testing.io, .empty, path, .{}, &failure);
-        }
-        seen = 0;
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, checkStatsAllocationFailure, .{ path, .{ .assembly = true, .genome_size = 30 }, &seen });
-        for ([_]diagnostics.AllocationRole{ .lengths, .retained_names }) |role| try std.testing.expect(seen & (@as(u64, 1) << @intFromEnum(role)) != 0);
-        try std.testing.expectEqual(indexed, seen & (@as(u64, 1) << @intFromEnum(diagnostics.AllocationRole.n_runs)) == 0);
-    }
 }

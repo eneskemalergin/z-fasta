@@ -941,18 +941,42 @@ test "[cli] - [stats report]: counts the complete protein alphabet and exception
     try expectComposition(expected, output);
 }
 
+fn discardStdout(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+    return switch (operation) {
+        .file_write_streaming => |write| blk: {
+            var size = write.header.len;
+            for (write.data, 0..) |data, i| size += data.len * (if (i + 1 == write.data.len) write.splat else 1);
+            break :blk .{ .file_write_streaming = size };
+        },
+        else => io.vtable.operate(userdata, operation),
+    };
+}
+
+fn runStatsForAllocationCheck(allocator: std.mem.Allocator, path: []const u8, seen: *u64) !void {
+    var vtable = io.vtable.*;
+    vtable.operate = discardStdout;
+    var failure: diagnostics.Failure = undefined;
+    stats.runStats(allocator, .{ .userdata = io.userdata, .vtable = &vtable }, path, .{ .assembly = true, .genome_size = 30 }, &failure) catch |err| {
+        try std.testing.expectEqual(error.OutOfMemory, err);
+        seen.* |= @as(u64, 1) << @intCast(@intFromEnum(failure.primary().?.details.@"resource.out_of_memory".allocation_role));
+        return error.OutOfMemory;
+    };
+}
+
+test "[failure] - [stats diagnostics]: releases the runs of N and the contigs" {
+    var file = try support.ZfiFile.create(std.testing.allocator, "stats-gaps", ">a\nACGTNNNNNNNNNNNNAC\n>b\nNNNNNNNNNNNACGNNNNNNNNNNG\n");
+    defer file.remove();
+    for ([_]bool{ true, false }) |indexed| {
+        if (!indexed) try std.Io.Dir.cwd().deleteFile(io, file.zfi_path);
+        var seen: u64 = 0;
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, runStatsForAllocationCheck, .{ file.fasta_path, &seen });
+        for ([_]diagnostics.AllocationRole{ .lengths, .retained_names }) |role| try std.testing.expect(seen & (@as(u64, 1) << @intFromEnum(role)) != 0);
+        try std.testing.expectEqual(indexed, seen & (@as(u64, 1) << @intFromEnum(diagnostics.AllocationRole.n_runs)) == 0);
+    }
+}
+
 test "[failure] - [stats diagnostics]: retains final flush cause and resets operation facts" {
     const Fault = struct {
-        fn discard(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
-            return switch (operation) {
-                .file_write_streaming => |write| blk: {
-                    var size = write.header.len;
-                    for (write.data, 0..) |data, i| size += data.len * (if (i + 1 == write.data.len) write.splat else 1);
-                    break :blk .{ .file_write_streaming = size };
-                },
-                else => std.testing.io.vtable.operate(userdata, operation),
-            };
-        }
         fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
             return switch (operation) {
                 .file_write_streaming => .{ .file_write_streaming = error.BrokenPipe },
@@ -976,7 +1000,7 @@ test "[failure] - [stats diagnostics]: retains final flush cause and resets oper
         try std.testing.expect(!failure.work_complete and !failure.complete);
         try std.testing.expectEqual(.not_started, failure.outputs.stdout.state);
         try std.testing.expectEqual(.not_attempted, failure.outputs.stdout.final_flush);
-        vtable.operate = Fault.discard;
+        vtable.operate = discardStdout;
         try stats.runStats(std.testing.allocator, fault_io, "tests/data/simple.fasta", .{ .format = format }, &failure);
         try std.testing.expect(failure.work_complete and failure.complete);
         try std.testing.expect(failure.primary() == null);

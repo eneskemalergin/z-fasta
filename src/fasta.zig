@@ -6,8 +6,8 @@
 //! its `shortest`. `RecordReader` streams records by `index`'s rules into storage of the caller,
 //! lent until the next call. `SourceDedupWith` keeps a fingerprint and an offset per name and reads
 //! the source on a match; `PackedNamesWith` copies names; `HashedNames` keeps hashes, 8 MiB in
-//! memory and more in a temporary file. `RecordScannerWith` is `index`'s scanner; a record borrows
-//! it until the next, and has only a length without `measures_lines`.
+//! memory and more in a temporary file. `scanRecords` runs `index`'s scanner over a reader; a record
+//! borrows it until the next, and has only a length without `measures_lines`.
 
 const std = @import("std");
 
@@ -1509,6 +1509,172 @@ pub fn RecordScannerWith(comptime Diag: type) type {
     };
 }
 
+pub const ScanOptions = struct {
+    collect_side_tables: bool = false,
+    require_initial_header: bool = false,
+    letters: ?*LetterCounter = null,
+    refuse_damage: bool = false,
+    measures_lines: bool = true,
+    failure: *diagnostics.Failure,
+};
+
+const ScanReference = struct {
+    source: ?diagnostics.SourceId = null,
+    location: struct { offset: ?u64 = null } = .{},
+    record: ?u64 = null,
+
+    fn reference(self: @This()) diagnostics.Reference {
+        return .{ .source = self.source, .location = .{ .offset = self.location.offset }, .record = self.record };
+    }
+};
+
+pub const ScanDiagnostics = struct {
+    failure: *diagnostics.Failure,
+    format: diagnostics.Format = .zfi,
+    deferred: bool = false,
+    at: ScanReference = .{ .source = .fasta },
+
+    pub fn forRecord(self: @This(), record: ScannedRecord) @This() {
+        var diag = self;
+        diag.at = .{ .source = .fasta, .location = .{ .offset = record.header_offset }, .record = record.reference.record };
+        return diag;
+    }
+
+    pub fn failReadAt(self: @This(), source: diagnostics.SourceId, offset: u64, requested: u64, received: ?u64, cause: ?anyerror) diagnostics.Error {
+        @branchHint(.cold);
+        var diag = self;
+        diag.at = .{ .source = source, .location = .{ .offset = offset } };
+        return diag.fail(diagnostics.readFailure(requested, received), .read, source, cause);
+    }
+
+    pub fn fail(self: @This(), details: diagnostics.Details, stage: diagnostics.Stage, source: diagnostics.SourceId, cause: ?anyerror) diagnostics.Error {
+        @branchHint(.cold);
+        const failure = self.failure;
+        var at = self.at;
+        if (at.source != source) at = .{};
+        at.source = source;
+        const diagnostic = diagnostics.Diagnostic{ .details = details, .stage = stage, .at = at.reference(), .cause = if (cause) |err| .{ .zig = err } else null };
+        if (self.deferred) {
+            failure.deferFailure(diagnostic);
+            return diagnostics.metadata(diagnostic.code()).returned_error;
+        }
+        return failure.fail(diagnostic);
+    }
+
+    pub fn oom(self: @This(), role: diagnostics.AllocationRole, bytes: ?u64) error{OutOfMemory} {
+        @branchHint(.cold);
+        switch (self.failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = role, .requested_bytes = bytes } }, .stage = .allocate, .at = self.at.reference(), .cause = .{ .zig = error.OutOfMemory } })) {
+            else => {},
+        }
+        return error.OutOfMemory;
+    }
+
+    pub fn capacity(self: @This(), role: diagnostics.CapacityRole, limit: u128, required: u128) diagnostics.Error {
+        @branchHint(.cold);
+        return self.fail(.{ .@"resource.capacity_limit_exceeded" = .{ .capacity_role = role, .limit = limit, .required = .{ .exact = required } } }, .allocate, self.at.source orelse .fasta, null);
+    }
+
+    pub fn consistency(self: @This(), check: diagnostics.Check) diagnostics.Error {
+        @branchHint(.cold);
+        return self.fail(.{ .@"internal.consistency_failed" = .{ .component = .indexer, .check = check } }, .scan, self.at.source orelse .fasta, null);
+    }
+
+    pub fn recordLimit(self: @This(), count: u64) diagnostics.Error {
+        return self.fail(.{ .@"index.record_count_limit_exceeded" = .{ .record_count = .{ .exact = count }, .max_records = std.math.maxInt(u32), .format = self.format } }, .scan, .fasta, null);
+    }
+};
+
+const RecordScanner = RecordScannerWith(ScanDiagnostics);
+
+fn CountedEmitter(comptime Ctx: type, comptime emitRecord: fn (Ctx, ScannedRecord) anyerror!void) type {
+    return struct {
+        ctx: Ctx,
+        record_count: *u32,
+        diag: ScanDiagnostics,
+
+        fn emit(self: *@This(), record: ScannedRecord) anyerror!void {
+            if (self.record_count.* == std.math.maxInt(u32)) {
+                @branchHint(.cold);
+                return self.diag.forRecord(record).recordLimit(@as(u64, self.record_count.*) + 1);
+            }
+            try emitRecord(self.ctx, record);
+            self.record_count.* += 1;
+        }
+    };
+}
+
+pub fn checkBufferSize(len: usize, failure: *diagnostics.Failure) !void {
+    if (len == 0 or len > std.math.maxInt(u32)) {
+        @branchHint(.cold);
+        const diag = ScanDiagnostics{ .failure = failure };
+        if (len == 0) return diag.fail(.{ .@"usage.invalid_option_value" = .{ .option = .read_buffer, .expected = .nonempty_buffer } }, .scan, .fasta, null);
+        return diag.capacity(.reader_buffer, std.math.maxInt(u32), len);
+    }
+}
+
+pub fn scanRecords(
+    allocator: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    read_buf: []u8,
+    options: ScanOptions,
+    ctx: anytype,
+    comptime emitRecord: fn (@TypeOf(ctx), ScannedRecord) anyerror!void,
+) !u32 {
+    try checkBufferSize(read_buf.len, options.failure);
+    var state = RecordScanner{
+        .allocator = allocator,
+        .collect_side_tables = options.collect_side_tables,
+        .letters = options.letters,
+        .refuse_damage = options.refuse_damage,
+        .measures_lines = options.measures_lines,
+        .diag = .{ .failure = options.failure, .format = if (options.collect_side_tables) .zfi else .fai },
+    };
+    defer state.name.deinit(allocator);
+    defer if (options.collect_side_tables) state.side_table.deinit(allocator);
+    var record_count: u32 = 0;
+    var emitter = CountedEmitter(@TypeOf(ctx), emitRecord){ .ctx = ctx, .record_count = &record_count, .diag = state.diag };
+    const max_name_len: usize = MAX_NAME_BYTES;
+    var file_offset: u64 = 0;
+    var preamble = options.require_initial_header;
+    var preamble_line_start: u64 = 0;
+
+    while (true) {
+        var read_diag = state.diag;
+        read_diag.at = .{ .source = .fasta, .location = .{ .offset = file_offset } };
+        const n = reader.readSliceShort(read_buf) catch |err| return read_diag.fail(diagnostics.readFailure(read_buf.len, null), .read, .fasta, err);
+        if (n == 0) break;
+        if (file_offset == 0) if (diagnostics.compressedInput(read_buf[0..n])) |found| return read_diag.fail(found.details, found.stage, .fasta, null);
+        if (preamble) {
+            for (read_buf[0..n], 0..) |byte, i| {
+                const at = file_offset + i;
+                switch (byte) {
+                    ' ', '\t', '\r' => {},
+                    '\n' => preamble_line_start = at + 1,
+                    else => {
+                        if (byte == '>' and at == preamble_line_start) {
+                            preamble = false;
+                            break;
+                        }
+                        read_diag.at.location.offset = at;
+                        return read_diag.fail(.{ .@"index.initial_header_required" = .{ .byte = byte, .required_offset = preamble_line_start } }, .scan, .fasta, null);
+                    },
+                }
+            }
+        }
+        const next_offset = std.math.add(u64, file_offset, n) catch return read_diag.fail(.{ .@"resource.count_overflow" = .{ .counter = .source_bytes, .max_value = std.math.maxInt(u64), .current = file_offset, .increment = n } }, .scan, .fasta, null);
+        try state.processChunk(read_buf[0..n], file_offset, max_name_len, &emitter, @TypeOf(emitter).emit);
+        file_offset = next_offset;
+    }
+
+    if (preamble) return state.diag.fail(.{ .@"fasta.no_records" = {} }, .scan, .fasta, null);
+
+    if (state.active) {
+        try state.emitRecord(&emitter, @TypeOf(emitter).emit);
+    }
+
+    return record_count;
+}
+
 const LONG_LINE_BYTES = 4096;
 
 const WHOLE_RECORD_BYTES = 16 * 1024;
@@ -2690,6 +2856,274 @@ test "[failure] - [name catalog]: hashes keep the cause when memory runs out or 
     defer names.deinit();
     for (0..500) |i| try names.add(std.hash.int(i));
     try std.testing.expectError(error.InputOutput, names.findRepeated());
+}
+
+test "[property] - [fasta scanner]: a scan that measures no lines finds the same records, letters, and damage" {
+    const allocator = std.testing.allocator;
+    const Scan = struct {
+        records: std.Io.Writer.Allocating,
+        counter: LetterCounter,
+        failure: diagnostics.Failure,
+        outcome: anyerror!u32,
+
+        fn run(self: *@This(), data: []const u8, buffer: []u8, measures_lines: bool) void {
+            self.* = .{ .records = .init(allocator), .counter = .{ .allocator = allocator, .n_runs = .empty }, .failure = undefined, .outcome = undefined };
+            self.failure.reset(.index);
+            var reader = std.Io.Reader.fixed(data);
+            self.outcome = scanRecords(allocator, &reader, buffer, .{ .refuse_damage = true, .measures_lines = measures_lines, .letters = &self.counter, .failure = &self.failure }, &self.records.writer, emit);
+            _ = self.counter.finish();
+        }
+
+        fn emit(writer: *std.Io.Writer, record: ScannedRecord) !void {
+            try writer.print("{s} {d} {d}\n", .{ record.name, record.header_offset, record.seq_len });
+        }
+
+        fn deinit(self: *@This()) void {
+            self.records.deinit();
+            self.counter.deinit();
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    var data = std.Io.Writer.Allocating.init(allocator);
+    defer data.deinit();
+    var expected = std.Io.Writer.Allocating.init(allocator);
+    defer expected.deinit();
+    var runs: std.ArrayList(NRun) = .empty;
+    defer runs.deinit(allocator);
+    const buffer = try allocator.alloc(u8, 30_000);
+    defer allocator.free(buffer);
+    for (0..100) |case| {
+        errdefer std.debug.print("seed={d} case={d}\n", .{ std.testing.random_seed, case });
+        data.clearRetainingCapacity();
+        expected.clearRetainingCapacity();
+        runs.clearRetainingCapacity();
+        var record: u32 = 0;
+        var counts: [256]u64 = @splat(0);
+        const alphabet: []const u8 = ([_][]const u8{ "ACGT", "ACGTacgtNn", "NNNNNNNNNA", "MKVLAGWY*x>" })[random.uintLessThan(usize, 4)];
+        for (0..random.intRangeAtMost(usize, 1, 8)) |i| {
+            const header = data.written().len;
+            const line_end: []const u8 = if (random.boolean()) "\n" else "\r\n";
+            try data.writer.print(">r{d}{s}{s}", .{ i, ([_][]const u8{ "", " text > text", "\ttext" })[random.uintLessThan(usize, 3)], line_end });
+            const width = ([_]usize{ 1, 7, 60, 61, 4095, 4096, 20_000 })[random.uintLessThan(usize, 7)];
+            const lines = random.uintAtMost(usize, @min(100, 20_000 / width));
+            const mess = random.enumValue(enum { none, last_line, every_line, blank_lines, blank_at_end, blank_inside });
+            var bases: u64 = 0;
+            for (0..lines) |line| {
+                const is_short = mess == .every_line or (mess != .none and line + 1 == lines);
+                const length = if (is_short) random.intRangeAtMost(usize, 1, width) else width;
+                for (0..length) |at| {
+                    const letter = alphabet[random.uintLessThan(usize, if (at == 0) 4 else alphabet.len)];
+                    counts[letter] += 1;
+                    if (letter | 0x20 == 'n') {
+                        const start = bases + at;
+                        const last = runs.getLastOrNull() orelse NRun{ .start = 0, .record = 0, .length = 0 };
+                        if (last.length != 0 and last.record == record and last.start + last.length == start) runs.items[runs.items.len - 1].length += 1 else try runs.append(allocator, .{ .start = start, .record = record, .length = 1 });
+                    }
+                    try data.writer.writeByte(letter);
+                    if (mess == .blank_inside and at == 2) try data.writer.writeByte(' ');
+                }
+                bases += length;
+                if (mess == .blank_at_end) try data.writer.writeByte('\t');
+                try data.writer.writeAll(line_end);
+                if (mess == .blank_lines and random.boolean()) try data.writer.writeAll(line_end);
+            }
+            if (bases == 0) continue;
+            try expected.writer.print("r{d} {d} {d}\n", .{ i, header, bases });
+            record += 1;
+        }
+        const bytes = data.written();
+        const window = buffer[0..([_]usize{ 1, 13, 64, 5000, 17_000, 30_000 })[random.uintLessThan(usize, 6)]];
+        var measured: Scan = undefined;
+        measured.run(bytes, window, true);
+        defer measured.deinit();
+        var unmeasured: Scan = undefined;
+        unmeasured.run(bytes, window, false);
+        defer unmeasured.deinit();
+        for ('a'..'z' + 1) |lower| {
+            counts[std.ascii.toUpper(@intCast(lower))] += counts[lower];
+            counts[lower] = 0;
+        }
+        for ([_]*Scan{ &measured, &unmeasured }) |scan| {
+            _ = try scan.outcome;
+            try std.testing.expectEqualStrings(expected.written(), scan.records.written());
+            try std.testing.expectEqualSlices(u64, &counts, &scan.counter.letters.counts);
+            try std.testing.expectEqual(measured.counter.letters.lowercase, scan.counter.letters.lowercase);
+            if (alphabet[0] != 'M') try std.testing.expectEqualSlices(NRun, runs.items, scan.counter.n_runs.?.items);
+        }
+
+        const zero = random.uintLessThan(usize, bytes.len);
+        if (zero == 0) continue;
+        bytes[zero] = 0;
+        var refused: Scan = undefined;
+        refused.run(bytes, window, true);
+        defer refused.deinit();
+        var also_refused: Scan = undefined;
+        also_refused.run(bytes, window, false);
+        defer also_refused.deinit();
+        try std.testing.expectEqualStrings(refused.records.written(), also_refused.records.written());
+        const primary = refused.failure.primary() orelse {
+            try std.testing.expectEqual(null, also_refused.failure.primary());
+            continue;
+        };
+        try std.testing.expectEqual(primary.code(), also_refused.failure.primary().?.code());
+        try std.testing.expectEqual(primary.at, also_refused.failure.primary().?.at);
+        try std.testing.expectEqual(zero, primary.at.location.offset.?);
+    }
+}
+
+test "[failure] - [fasta scanner]: rejects sequence lines above u32 geometry" {
+    var failure: diagnostics.Failure = undefined;
+    failure.reset(.index);
+    var state = RecordScanner{
+        .diag = .{ .failure = &failure },
+        .allocator = std.testing.allocator,
+        .in_pending_line = true,
+        .pending_line_bases = std.math.maxInt(u32),
+    };
+    const Ctx = struct {
+        fn emit(_: *@This(), _: ScannedRecord) !void {
+            unreachable;
+        }
+    };
+    var ctx = Ctx{};
+    try std.testing.expectError(error.InvalidIndex, state.processChunk("A", 0, null, &ctx, Ctx.emit));
+    try std.testing.expectEqual(diagnostics.Code.@"index.sequence_line_too_long", failure.primary().?.code());
+
+    failure.reset(.index);
+    state.pending_line_bases = 0;
+    state.pending_line_bytes = std.math.maxInt(u32);
+    try std.testing.expectError(error.InvalidIndex, state.processChunk("\n", 0, null, &ctx, Ctx.emit));
+    try std.testing.expectEqual(diagnostics.Code.@"index.sequence_line_too_long", failure.primary().?.code());
+
+    failure.reset(.index);
+    state.pending_line_bases = 1;
+    try std.testing.expectError(error.InvalidIndex, state.emitRecord(&ctx, Ctx.emit));
+    try std.testing.expectEqual(diagnostics.Code.@"index.sequence_line_too_long", failure.primary().?.code());
+}
+
+test "[edge] - [fasta scanner]: rejects excess records before emitting" {
+    const Ctx = struct {
+        count: usize = 0,
+        fn emit(self: *@This(), _: ScannedRecord) !void {
+            self.count += 1;
+        }
+    };
+    const reference = diagnostics.Reference{ .source = .fasta, .location = .{ .offset = 0 }, .record = 1 };
+    const record = ScannedRecord{
+        .name = "limit",
+        .header_offset = 0,
+        .reference = &reference,
+        .seq_offset = 7,
+        .seq_len = 1,
+        .line_bases = 1,
+        .line_bytes = 2,
+        .uses_uniform_formula = true,
+    };
+    var ctx = Ctx{};
+    var count: u32 = std.math.maxInt(u32) - 1;
+    var failure: diagnostics.Failure = undefined;
+    failure.reset(.index);
+    var plain = CountedEmitter(*Ctx, Ctx.emit){ .ctx = &ctx, .record_count = &count, .diag = .{ .failure = &failure } };
+    try plain.emit(record);
+    try std.testing.expectEqual(std.math.maxInt(u32), count);
+    try std.testing.expectError(error.InvalidIndex, plain.emit(record));
+    try std.testing.expectEqual(diagnostics.Code.@"index.record_count_limit_exceeded", failure.primary().?.code());
+    try std.testing.expectEqual(@as(usize, 1), ctx.count);
+    try std.testing.expectEqual(std.math.maxInt(u32), count);
+}
+
+test "[edge] - [fasta scanner]: a last line that fills a line with the next header still takes one step" {
+    const allocator = std.testing.allocator;
+    const Steps = struct {
+        chunk: []const u8,
+        whole: usize = 0,
+        fn emit(self: *@This(), record: ScannedRecord) !void {
+            const name = @intFromPtr(record.name.ptr);
+            self.whole += @intFromBool(name >= @intFromPtr(self.chunk.ptr) and name < @intFromPtr(self.chunk.ptr) + self.chunk.len);
+        }
+    };
+    const header = ">" ++ "n" ** 25 ++ "\n";
+    const line = "ACGT" ** 15 ++ "\n";
+    const filling = line[0 .. 60 - header.len] ++ "\n";
+    const records = [_][]const u8{ header ++ line ++ filling, header ++ line ** 34 ++ filling, header ++ line ** 7 ++ filling, header ++ line ++ "AC\n" };
+    for ([_][]const usize{ &.{0}, &.{1}, &.{ 0, 1, 2 }, &.{ 3, 0, 3, 3, 2 } }) |order| {
+        for ([_]bool{ false, true }) |counts_letters| {
+            var data: std.ArrayList(u8) = .empty;
+            defer data.deinit(allocator);
+            for (0..300) |i| try data.appendSlice(allocator, records[order[i % order.len]]);
+            var letters = LetterCounter{ .allocator = allocator };
+            var failure: diagnostics.Failure = undefined;
+            var state = RecordScanner{ .allocator = allocator, .diag = .{ .failure = &failure }, .letters = if (counts_letters) &letters else null };
+            defer state.name.deinit(allocator);
+            var steps = Steps{ .chunk = data.items };
+            try state.processChunk(data.items, 0, null, &steps, Steps.emit);
+            try std.testing.expectEqual(@as(usize, 299), steps.whole);
+            if (order.len == 1) try std.testing.expectEqual(records[order[0]].len, state.expected_record_bytes);
+        }
+    }
+}
+
+test "[failure] - [fasta scanner]: retains scanner limit operands and source positions" {
+    var failure: diagnostics.Failure = undefined;
+    var state = RecordScanner{ .allocator = std.testing.allocator, .diag = .{ .failure = &failure } };
+    defer state.name.deinit(std.testing.allocator);
+    defer state.side_table.deinit(std.testing.allocator);
+    const max = std.math.maxInt(u32);
+    const Ctx = struct {
+        fn emit(_: *@This(), _: ScannedRecord) !void {
+            unreachable;
+        }
+    };
+    var ctx = Ctx{};
+    var count: u32 = max;
+    var emitter = CountedEmitter(*Ctx, Ctx.emit){ .ctx = &ctx, .record_count = &count, .diag = state.diag };
+    const Emitter = @TypeOf(emitter);
+    for (0..3) |i| {
+        failure.reset(.index);
+        state.in_pending_line = true;
+        state.pending_line_file_offset = 700;
+        state.pending_line_bases = if (i == 0) max else 0;
+        state.pending_line_bytes = if (i == 0) 0 else max;
+        if (i == 2) {
+            try std.testing.expectError(error.InvalidIndex, state.emitRecord(&emitter, Emitter.emit));
+        } else {
+            try std.testing.expectError(error.InvalidIndex, state.processChunk("A", 700, null, &emitter, Emitter.emit));
+        }
+        const primary = failure.primary().?;
+        const details = primary.details.@"index.sequence_line_too_long";
+        try std.testing.expectEqual(@as(u128, max) + 1, details.observed.exact);
+        try std.testing.expectEqual(if (i == 0) diagnostics.IndexField.line_bases else .line_bytes, details.field);
+        try std.testing.expectEqual(if (i == 2) diagnostics.LineWidthRole.synthetic_separator else .index_geometry, details.width_role);
+        try std.testing.expectEqual(@as(?u64, 700), primary.at.location.offset);
+    }
+    failure.reset(.index);
+    state.in_pending_line = false;
+    state.pending_line_bytes = 0;
+    state.pending_line_bases = 0;
+    try state.processChunk(">name\nA\n", 42, null, &emitter, Emitter.emit);
+    try std.testing.expectError(error.InvalidIndex, state.emitRecord(&emitter, Emitter.emit));
+    const primary = failure.primary().?;
+    try std.testing.expectEqual(@as(u128, max) + 1, primary.details.@"index.record_count_limit_exceeded".record_count.exact);
+    try std.testing.expectEqual(@as(?u64, 42), primary.at.location.offset);
+    try std.testing.expectEqual(@as(?u64, 1), primary.at.record);
+
+    failure.reset(.index);
+    state.in_pending_line = true;
+    state.pending_line_file_offset = 48;
+    state.pending_line_bytes = max;
+    try std.testing.expectError(error.InvalidIndex, state.processChunk("\n", 48, null, &emitter, Emitter.emit));
+    try std.testing.expectEqual(diagnostics.Code.@"index.sequence_line_too_long", failure.primary().?.code());
+    try std.testing.expectEqual(@as(?u64, 48), failure.primary().?.at.location.offset);
+    try std.testing.expectEqual(@as(?u64, 1), failure.primary().?.at.record);
+
+    failure.reset(.index);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var naming = RecordScanner{ .allocator = failing.allocator(), .diag = .{ .failure = &failure } };
+    try std.testing.expectError(error.OutOfMemory, naming.processChunk(">name", 0, null, &emitter, Emitter.emit));
+    try std.testing.expectEqual(diagnostics.AllocationRole.names, failure.primary().?.details.@"resource.out_of_memory".allocation_role);
+    try std.testing.expectEqual(@as(?u64, 0), failure.primary().?.at.location.offset);
+    try std.testing.expectEqual(@as(?u64, 1), failure.primary().?.at.record);
 }
 
 test "[edge] - [letters]: a run of N past four billion is split, and a drain takes every run in order" {
