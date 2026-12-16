@@ -192,7 +192,7 @@ option_one() { # source
     rmdir -- "$work"
     ((rc <= 1))
 }
-memory_jobs() { echo 'validate|none|validate|8448'; }
+memory_jobs() { printf '%s\n' 'validate|none|validate|8448' 'validate --index|zfi|validate --index|8832'; }
 feature_check() {
     memory_stays_level
     cached_step options "$(zfasta_id; cksum <"$BENCH/lib/findings.py")" option_jobs option_one

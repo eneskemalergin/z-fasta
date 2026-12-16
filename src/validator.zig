@@ -617,7 +617,7 @@ const Pair = struct {
     selection: index_format.IndexSelection,
     stream: *index_format.EntryStream,
     head: ?*const index_format.EntryStream.Entry = null,
-    name_table: ?index_format.NameTable.Builder = null,
+    name_table: ?index_format.NameTable.Digest = null,
     catalog: ?index_format.LoadedIndex = null,
     lookup: ?Lookup = null,
     scanner: fasta.RecordScannerWith(ScanDiag),
@@ -645,7 +645,7 @@ const Pair = struct {
         errdefer if (letters) |counter| allocator.destroy(counter);
         if (letters) |counter| counter.* = .{ .allocator = allocator, .n_runs = .empty };
         const name_table = if (stream.recordCount()) |count|
-            index_format.NameTable.Builder.init(allocator, count) catch return outOfMemory(failure, .name_map)
+            index_format.NameTable.Digest.init(allocator, count) catch return outOfMemory(failure, .name_map)
         else
             null;
         self.* = .{
@@ -1513,7 +1513,7 @@ const Scan = struct {
             var letters = index_format.EncodedLetters{};
             letters.encode(pair.letters.?.finish());
             const n_runs = if (pair.letters.?.n_runs) |runs| std.mem.sliceAsBytes(runs.items) else null;
-            self.countSectionFinding(.name_table, try pair.stream.nameTableDifference(table.finish()));
+            self.countSectionFinding(.name_table, try pair.stream.nameTableDifference(table));
             self.countSectionFinding(.letters, try pair.stream.sectionDifference(.letters, letters.checkedBytes()));
             self.countSectionFinding(.n_runs, try pair.stream.sectionDifference(.n_runs, n_runs));
         }

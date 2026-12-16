@@ -121,7 +121,7 @@ Every option of the command line and every call of the package, with the Zig tes
 - **Every command**
   - `--help`, `--version`: `test_diagnostics.zig`. They print fixed text, so there is nothing to check on a file.
   - `--error-format=json`: `test_diagnostics.zig`, each command's own tests, and `consumer_json.sh`. On a real file: `validate`, for `--fix` onto its own input. The code of every refusal in the four matrices is checked in the text form.
-- **Memory of `index` and `stats`:** the peak on 1,000,000 records may be at most 2 MiB above that on 1,000, in files of the same size, for both formats of `index` and all three routes of `stats`.
+- **Memory of `index`, `stats`, and `validate`:** the peak on 1,000,000 records may be at most 2 MiB above that on 1,000, in files of the same size, for both formats of `index` and all three routes of `stats`. `validate` may add 8.3 MiB, most of it for a hash of every name, and 8.6 with `--index`.
 - **`index`**
   - The default `.zfi`: `test_index.zig`. Real files: each record and line is read back from its bytes by `bench/lib/zfi.py` and held against the FASTA.
   - `--emit-fai`: `test_index.zig`. Real files: every row equals one computed from the text, and samtools' own.

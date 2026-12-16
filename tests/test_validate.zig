@@ -1973,6 +1973,42 @@ test "[failure] - [validate repair]: a directory output fails before the scan, f
     try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "validate", "--fix", "-o", output, "-" }, .@"io.invalid_path");
 }
 
+test "[cli] - [validate index]: a changed name table is reported at its first block that differs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var data: std.ArrayList(u8) = .empty;
+    const count = 13_000;
+    for (0..count) |i| try data.print(allocator, ">q{d}\nAC\n", .{i});
+    var file = try support.ZfiFile.create(allocator, "validate-index-table", data.items);
+    defer file.remove();
+    const table = file.section("NAME").?;
+    const start = @intFromPtr(table.ptr) - @intFromPtr(file.bytes.ptr);
+    const intact = try allocator.dupe(u8, table);
+    const last = (table.len - 1) / 512;
+    const blocks_in_one_read = 128;
+    try std.testing.expectEqual(blocks_in_one_read, last);
+    for ([_][2]usize{ .{ 0, 0 }, .{ 1, 1 }, .{ 1, last }, .{ last, last } }) |blocks| {
+        for (blocks) |block| {
+            const slots = table[512 * block + 8 .. @min(512 * (block + 1), table.len)];
+            const held = for (0..slots.len / 4) |slot| {
+                if (std.mem.readInt(u32, slots[4 * slot ..][0..4], .little) != 0) break slots[4 * slot ..][0..4];
+            } else unreachable;
+            held[3] ^= 0x80;
+            if (blocks[0] == blocks[1]) break;
+        }
+        for (blocks) |block| file.sealNameBlock(block);
+        try file.save();
+        @memcpy(table, intact);
+        try expectCliResult(allocator, &.{ ZFASTA_BIN, "validate", "--index", file.fasta_path }, 1, try std.fmt.allocPrint(allocator,
+            \\INVALID {s}: 1 error in 1 code, 0 warnings in 0 codes; 0 of {d} records with errors, 0 with warnings
+            \\error [pair.section_mismatch] at zfi offset {d}: Index section differs from the FASTA. section=name_table
+            \\complete: examined {d} bytes, {d} lines, {d} records, {d} symbols; nucleotide alphabet chosen from {d} symbols; zfi index: {d} of {d} entries matched
+            \\
+        , .{ file.fasta_path, count, start + 512 * blocks[0], data.items.len, 2 * count, count, 2 * count, 2 * count, count, count }), "");
+    }
+}
+
 test "[cli] - [validate index]: an identifier too long for any index is counted and the scan goes on" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -1,13 +1,13 @@
 //! Loads and checks `.zfi` and `.fai` sidecars; owns the `.zfi` byte layout and `LoadedIndex`. A
-//! present `.zfi` wins, else `.fai`, unless one is selected. A `.zfi` fails when its stored FASTA
-//! size or mtime differs, a `.fai` when it is older than the FASTA. `.zfi` version 3 is
-//! little-endian: a checked header that lists the sections, 16-byte records, side tables, the name
-//! table, whose slot placement is part of the format, the letters, and the runs of N. It stores no
-//! names: a table entry is a claim, and only the header line in the FASTA proves it. A name read
-//! there lasts until the next lookup; records and side tables last until `LoadedIndex.deinit`,
-//! which releases the FASTA too, and in an `EntryStream` until the next entry. Loaders never reset
-//! the `Failure`; an open `EntryStream` must not move. `Zfi.facts` is inline because handing back
-//! its 48-byte result through memory costs more than the rest of the call.
+//! `.zfi` wins, else the `.fai`, unless one is selected. A `.zfi` fails when its stored FASTA size
+//! or mtime differs, a `.fai` when it is older than the FASTA. `.zfi` version 3 is little-endian: a
+//! checked header that lists the sections, 16-byte records, side tables, name table, letters, and
+//! runs of N. It stores no names: a table entry is a claim, and only the header line in the FASTA
+//! proves it. Slot placement is part of the format and depends only on which slots are taken, so a
+//! `Digest` checks a table without its entries. A name read in the FASTA lasts until the next
+//! lookup; records and side tables last until `LoadedIndex.deinit`, which releases the FASTA too,
+//! and in an `EntryStream` until the next entry. Loaders never reset the `Failure`; an open
+//! `EntryStream` must not move. `Zfi.facts` is inline: 48 bytes are slow to hand back.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -413,6 +413,71 @@ pub const NameTable = struct {
         }
     };
 
+    pub const Digest = struct {
+        blocks: []Block,
+        slots: u64,
+        ordinal_bits: u6,
+        count: u64 = 0,
+        waiting: ?u64 = null,
+
+        const Block = struct { taken: u128, sum: u64, next: u32 };
+        const FULL: u128 = std.math.maxInt(u128);
+
+        pub fn init(allocator: std.mem.Allocator, record_count: u64) error{OutOfMemory}!Digest {
+            const slots = slotCount(record_count);
+            const blocks = try allocator.alloc(Block, @intCast((slots + BLOCK_SLOTS - 1) / BLOCK_SLOTS));
+            for (blocks, 1..) |*block, next| block.* = .{ .taken = FULL << BLOCK_SLOTS, .sum = 0, .next = @intCast(next) };
+            blocks[blocks.len - 1].next = 0;
+            blocks[blocks.len - 1].taken = FULL << @intCast((slots - 1) % BLOCK_SLOTS + 1);
+            return .{ .blocks = blocks, .slots = slots, .ordinal_bits = ordinalBits(record_count) };
+        }
+
+        pub fn deinit(self: *Digest, allocator: std.mem.Allocator) void {
+            allocator.free(self.blocks);
+        }
+
+        pub fn insert(self: *Digest, name: []const u8) void {
+            const name_hash = hash(name);
+            @prefetch(&self.blocks[@intCast(home(name_hash, self.slots) / BLOCK_SLOTS)], .{ .rw = .write });
+            if (self.waiting) |earlier| self.place(earlier);
+            self.waiting = name_hash;
+        }
+
+        fn finish(self: *Digest) []const Block {
+            if (self.waiting) |name_hash| self.place(name_hash);
+            self.waiting = null;
+            return self.blocks;
+        }
+
+        fn place(self: *Digest, name_hash: u64) void {
+            const start = home(name_hash, self.slots);
+            var block = &self.blocks[@intCast(start / BLOCK_SLOTS)];
+            var taken = block.taken | (@as(u128, 1) << @intCast(start % BLOCK_SLOTS)) - 1;
+            while (taken == FULL) {
+                const next = &self.blocks[block.next];
+                if (next.taken == FULL) block.next = next.next;
+                block = &self.blocks[block.next];
+                taken = block.taken;
+            }
+            const slot = @ctz(~taken);
+            block.taken |= @as(u128, 1) << @intCast(slot);
+            self.count += 1;
+            block.sum +%= share(slot, entryFor(name_hash, self.ordinal_bits, self.count));
+        }
+
+        fn share(slot: usize, entry: u32) u64 {
+            return std.hash.int(@as(u64, slot) << 32 | entry);
+        }
+
+        fn sum(slots: []const u8) u64 {
+            var total: u64 = 0;
+            for (std.mem.bytesAsSlice(u32, slots), 0..) |entry, slot| {
+                total +%= share(slot, entry) *% @intFromBool(entry != 0);
+            }
+            return total;
+        }
+    };
+
     fn clearSlots(slots: []u32) void {
         const blocks: [*]align(4) volatile @Vector(16, u32) = @ptrCast(slots.ptr);
         for (0..slots.len / 16) |i| blocks[i] = @splat(0);
@@ -480,10 +545,6 @@ pub const NameTable = struct {
             if (self.next) |next| self.allocator.free(next);
             self.next = null;
             return self.slots;
-        }
-
-        pub fn bytes(self: *Builder) []const u8 {
-            return std.mem.sliceAsBytes(self.finish());
         }
 
         const DIRECT_WINDOWS = 4;
@@ -1297,13 +1358,19 @@ pub const EntryStream = struct {
         return if (self.index.zfi) |zfi| zfi.layout.record_count else null;
     }
 
-    pub fn nameTableDifference(self: *EntryStream, expected: []const u32) diagnostics.Error!?diagnostics.Reference {
+    pub fn nameTableDifference(self: *EntryStream, expected: *NameTable.Digest) diagnostics.Error!?diagnostics.Reference {
         const zfi = self.index.zfi.?;
-        var blocks = std.mem.window(u32, expected, NameTable.BLOCK_SLOTS, NameTable.BLOCK_SLOTS);
-        var index: u64 = 0;
-        while (blocks.next()) |block| : (index += 1) {
-            const stored = try zfi.nameSlots(index, self.buffers[0][0..NameTable.BLOCK_BYTES], &self.context);
-            if (!std.mem.eql(u8, std.mem.sliceAsBytes(block), stored)) return .{ .source = .zfi, .location = .{ .offset = zfi.nameBlocks(index, 1).start } };
+        const buffer = &self.buffers[0];
+        const blocks = expected.finish();
+        var index: usize = 0;
+        while (index < blocks.len) {
+            const extent = zfi.nameBlocks(index, buffer.len / NameTable.BLOCK_BYTES);
+            self.context.at = .{ .source = .zfi, .location = .{ .offset = extent.start } };
+            var stored = std.mem.window(u8, try zfi.read(extent.start, buffer[0..@intCast(extent.len)], &self.context), NameTable.BLOCK_BYTES, NameTable.BLOCK_BYTES);
+            while (stored.next()) |block| : (index += 1) {
+                const slots = NameTable.checkedSlots(block, index) orelse return zfi.damagedNames(index, &self.context);
+                if (NameTable.Digest.sum(slots) != blocks[index].sum) return .{ .source = .zfi, .location = .{ .offset = zfi.nameBlocks(index, 1).start } };
+            }
         }
         return null;
     }
@@ -2222,19 +2289,69 @@ test "[property] - [zfi name table]: placement matches a plain first-empty-slot 
     }
 }
 
+fn expectDigestOf(builder: *NameTable.Builder, digest: *NameTable.Digest) !void {
+    const slots = builder.finish();
+    for (digest.finish(), 0..) |block, i| {
+        const first = i * NameTable.BLOCK_SLOTS;
+        const held = slots[first..@min(first + NameTable.BLOCK_SLOTS, slots.len)];
+        try std.testing.expectEqual(NameTable.Digest.sum(std.mem.sliceAsBytes(held)), block.sum);
+        for (held, 0..) |entry, slot| try std.testing.expectEqual(entry != 0, block.taken >> @intCast(slot) & 1 != 0);
+    }
+}
+
+test "[property] - [zfi name table]: a digest has the sums of the whole table, and a change to a block has another" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    errdefer std.debug.print("seed={d}\n", .{std.testing.random_seed});
+    for ([_]usize{ 1, 2, 100, 101, 201, 3000, 20_000 }) |count| {
+        for ([_]u64{ 1, 3, 1000, std.math.maxInt(u64) }) |distinct| {
+            var builder = try NameTable.Builder.init(allocator, count);
+            defer builder.deinit(allocator);
+            var digest = try NameTable.Digest.init(allocator, count);
+            defer digest.deinit(allocator);
+            for (0..count) |_| {
+                const name = random.uintLessThan(u64, distinct);
+                builder.insert(std.mem.asBytes(&name));
+                digest.insert(std.mem.asBytes(&name));
+            }
+            try expectDigestOf(&builder, &digest);
+            for (0..40) |round| {
+                const slot = random.uintLessThan(usize, builder.slots.len);
+                const block = slot / NameTable.BLOCK_SLOTS;
+                const first = block * NameTable.BLOCK_SLOTS;
+                const held = builder.slots[first..@min(first + NameTable.BLOCK_SLOTS, builder.slots.len)];
+                const one = &builder.slots[slot];
+                const other = &held[random.uintLessThan(usize, held.len)];
+                const before = .{ one.*, other.* };
+                if (round % 2 == 0) one.* ^= @as(u32, 1) << random.int(u5) else std.mem.swap(u32, one, other);
+                try std.testing.expectEqual(one.* == before[0], NameTable.Digest.sum(std.mem.sliceAsBytes(held)) == digest.blocks[block].sum);
+                other.* = before[1];
+                one.* = before[0];
+            }
+        }
+    }
+}
+
 test "[edge] - [zfi name table]: many records with one name place in near-linear time" {
     const allocator = std.testing.allocator;
     const count = 200_000;
     for ([_]bool{ false, true }) |near_end| {
         var builder = try NameTable.Builder.init(allocator, count);
         defer builder.deinit(allocator);
-        const name_hash = for (0..1_000_000) |i| {
-            const candidate = NameTable.hash(std.mem.asBytes(&i));
-            const from_end = builder.slots.len - @as(usize, @intCast(NameTable.home(candidate, builder.slots.len)));
-            if ((from_end < 100) == near_end) break candidate;
+        var digest = try NameTable.Digest.init(allocator, count);
+        defer digest.deinit(allocator);
+        const name = for (0..1_000_000) |i| {
+            const start = NameTable.home(NameTable.hash(std.mem.asBytes(&i)), builder.slots.len);
+            if ((builder.slots.len - start < 100) == near_end) break i;
         } else unreachable;
         const started = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
-        for (0..count) |_| builder.insertHash(name_hash);
+        for (0..count) |i| {
+            const other = if (i % 8 == 0) i else name;
+            builder.insert(std.mem.asBytes(&other));
+            digest.insert(std.mem.asBytes(&other));
+        }
+        try expectDigestOf(&builder, &digest);
         const slots = builder.finish();
         const elapsed = started.durationTo(std.Io.Clock.Timestamp.now(std.testing.io, .awake));
         try std.testing.expect(elapsed.raw.toNanoseconds() < 5 * std.time.ns_per_s);
