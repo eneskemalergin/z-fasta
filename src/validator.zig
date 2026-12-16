@@ -7,7 +7,7 @@
 //! from the first 100,000 symbols unless set. `--fix` refuses content it cannot keep and publishes
 //! atomically, from an unchanged file only; after a failed `repair` the caller discards the output.
 //! `--index` runs `index`'s scanner on the same windows and compares a `.zfi` in file order, a
-//! `.fai` by name. `Pair` must not move once open, nor `Scan` once its names are started.
+//! `.fai` by name. Neither `Pair` nor `Scan` may move once it is set up.
 
 const std = @import("std");
 
@@ -431,9 +431,7 @@ fn scan(allocator: std.mem.Allocator, source: *std.Io.Reader, buffer: []u8, name
     }
     const state = allocator.create(Scan) catch return failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = .validation_report, .requested_bytes = @sizeOf(Scan) } }, .stage = .allocate, .at = .{ .source = .fasta }, .cause = .{ .zig = error.OutOfMemory } });
     defer allocator.destroy(state);
-    state.* = .init(allocator, rules, report, rewrite, failure, names);
-    state.pair = pair;
-    state.startNames();
+    state.init(allocator, rules, report, rewrite, failure, names, pair, null);
     defer state.deinit();
     try state.readAll(source, buffer);
 
@@ -455,10 +453,7 @@ fn scan(allocator: std.mem.Allocator, source: *std.Io.Reader, buffer: []u8, name
     var second_reader = names.?.file.reader(names.?.io, &.{});
     state.deinit();
     report.* = .{ .alphabet = alphabetPolicy(rules, 0, 0) };
-    state.* = .init(allocator, rules, report, null, failure, names);
-    state.pair = if (pair != null) &second_pair else null;
-    state.repeated = repeated;
-    state.startNames();
+    state.init(allocator, rules, report, null, failure, names, if (pair != null) &second_pair else null, repeated);
     try state.readAll(&second_reader.interface, buffer);
     report.copy = copy;
 }
@@ -808,7 +803,7 @@ const Scan = struct {
     window: []const u8 = &.{},
     window_base: u64 = 0,
 
-    fn init(allocator: std.mem.Allocator, rules: Rules, report: *Report, rewrite: ?*Rewrite, failure: *diagnostics.Failure, file: ?NameSource) Scan {
+    fn init(self: *Scan, allocator: std.mem.Allocator, rules: Rules, report: *Report, rewrite: ?*Rewrite, failure: *diagnostics.Failure, file: ?NameSource, pair: ?*Pair, repeated: ?[]const u64) void {
         const alphabets: [2][256]bool = if (rules.custom_alphabet) |custom|
             .{ buildAlphabet(custom), buildAlphabet(custom) }
         else switch (rules.alphabet) {
@@ -825,13 +820,15 @@ const Scan = struct {
             class.* = if (byte == ' ' or byte == '\t') WHITESPACE else if (byte < ' ') CONTROL else @as(u8, @intFromBool(!alphabets[0][index])) | @as(u8, @intFromBool(!alphabets[1][index])) << 1;
             if (byte == '>' or (byte == ';' and !semicolon_is_symbol)) class.* |= MARKER;
         }
-        var self = Scan{
+        self.* = .{
             .allocator = allocator,
             .rules = rules,
             .report = report,
             .rewrite = rewrite,
             .failure = failure,
             .file = file,
+            .pair = pair,
+            .repeated = repeated,
             .classes = classes,
             .fast_after_choice = if (rules.custom_alphabet != null) .none else switch (rules.alphabet) {
                 .auto => .plain_nucleotides,
@@ -845,7 +842,7 @@ const Scan = struct {
             .semicolon_is_symbol = semicolon_is_symbol,
         };
         if (rules.custom_alphabet != null or rules.alphabet != .auto) self.chooseAlphabet(0);
-        return self;
+        self.startNames();
     }
 
     fn startNames(self: *Scan) void {
