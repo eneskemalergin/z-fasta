@@ -618,7 +618,6 @@ const Pair = struct {
     stream: *index_format.EntryStream,
     head: ?*const index_format.EntryStream.Entry = null,
     name_table: ?index_format.NameTable.Digest = null,
-    catalog: ?index_format.LoadedIndex = null,
     lookup: ?Lookup = null,
     scanner: fasta.RecordScannerWith(ScanDiag),
     letters: ?*fasta.LetterCounter = null,
@@ -628,7 +627,7 @@ const Pair = struct {
     omitted: u64 = 0,
 
     const Lookup = struct {
-        heads: std.StringHashMapUnmanaged(u32),
+        index: index_format.LoadedIndex,
         next: []u32,
         taken: std.DynamicBitSetUnmanaged,
     };
@@ -641,11 +640,11 @@ const Pair = struct {
         try stream.open(allocator, io, fasta_path, selection, failure);
         errdefer stream.close();
         const format: diagnostics.Format = if (stream.index.source == .zfi) .zfi else .fai;
-        const letters = if (format == .zfi) allocator.create(fasta.LetterCounter) catch return outOfMemory(failure, .reader_buffer) else null;
+        const letters = if (format == .zfi) allocator.create(fasta.LetterCounter) catch return outOfMemory(failure, .zfi, .reader_buffer) else null;
         errdefer if (letters) |counter| allocator.destroy(counter);
         if (letters) |counter| counter.* = .{ .allocator = allocator, .n_runs = .empty };
         const name_table = if (stream.recordCount()) |count|
-            index_format.NameTable.Digest.init(allocator, count) catch return outOfMemory(failure, .name_map)
+            index_format.NameTable.Digest.init(allocator, count) catch return outOfMemory(failure, .zfi, .name_map)
         else
             null;
         self.* = .{
@@ -661,9 +660,9 @@ const Pair = struct {
         };
     }
 
-    fn outOfMemory(failure: *diagnostics.Failure, role: diagnostics.AllocationRole) diagnostics.Error {
+    fn outOfMemory(failure: *diagnostics.Failure, source_id: diagnostics.SourceId, role: diagnostics.AllocationRole) diagnostics.Error {
         @branchHint(.cold);
-        return failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = role } }, .stage = .allocate, .at = .{ .source = .zfi }, .cause = .{ .zig = error.OutOfMemory } });
+        return failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = role } }, .stage = .allocate, .at = .{ .source = source_id }, .cause = .{ .zig = error.OutOfMemory } });
     }
 
     fn freeNameTable(self: *Pair) void {
@@ -682,15 +681,14 @@ const Pair = struct {
         self.scanner.name.deinit(self.allocator);
         self.scanner.side_table.deinit(self.allocator);
         if (self.lookup) |*lookup| {
-            lookup.heads.deinit(self.allocator);
             self.allocator.free(lookup.next);
             lookup.taken.deinit(self.allocator);
+            lookup.index.deinit();
         }
-        if (self.catalog) |*catalog| catalog.deinit();
     }
 
     fn entriesRead(self: *const Pair) u64 {
-        return if (self.catalog) |*catalog| catalog.records.len() else self.stream.ordinal;
+        return if (self.lookup) |*lookup| lookup.index.records.len() else self.stream.ordinal;
     }
 
     fn source(self: *const Pair) diagnostics.SourceId {
@@ -715,15 +713,14 @@ const Pair = struct {
             if (duplicate) return .omitted;
             try self.buildLookup();
         }
-        const catalog = &self.catalog.?;
         const lookup = &self.lookup.?;
-        const head = lookup.heads.getPtr(name) orelse return .missing;
-        while (head.* != NO_ENTRY and lookup.taken.isSet(head.*)) head.* = lookup.next[head.*];
-        if (head.* == NO_ENTRY) return .omitted;
-        const entry = head.*;
+        const first = lookup.index.lookupName(name) orelse return .missing;
+        var entry: u32 = @intCast(first);
+        while (entry != NO_ENTRY and lookup.taken.isSet(entry)) entry = lookup.next[entry];
+        if (entry != first) lookup.next[first] = entry;
+        if (entry == NO_ENTRY) return .omitted;
         lookup.taken.set(entry);
-        head.* = lookup.next[entry];
-        return .{ .entry = catalog.records.get(entry) };
+        return .{ .entry = try lookup.index.checkedRecord(entry, self.failure) };
     }
 
     fn buildLookup(self: *Pair) diagnostics.Error!void {
@@ -732,25 +729,24 @@ const Pair = struct {
             .fai => |path| path,
             else => std.fmt.bufPrint(&path_buffer, "{s}.fai", .{self.fasta_path}) catch return self.failure.fail(.{ .details = .{ .@"io.invalid_path" = .{ .reason = .too_long, .limit_bytes = path_buffer.len } }, .stage = .open, .at = .{ .source = .fai } }),
         };
-        self.catalog = try index_format.loadIndex(self.allocator, self.io, self.fasta_path, .{ .fai = fai_path }, .catalog, self.failure);
-        const catalog = &self.catalog.?;
-        const entries = catalog.records.len();
-        if (entries >= NO_ENTRY) return self.failure.fail(.{ .details = .{ .@"resource.capacity_limit_exceeded" = .{ .capacity_role = .name_map, .limit = NO_ENTRY - 1, .required = .{ .exact = entries } } }, .stage = .allocate, .at = .{ .source = self.source() } });
-        const oom = diagnostics.Diagnostic{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = .name_map } }, .stage = .allocate, .at = .{ .source = self.source() }, .cause = .{ .zig = error.OutOfMemory } };
-        var lookup: Lookup = .{ .heads = .empty, .next = self.allocator.alloc(u32, entries) catch return self.failure.fail(oom), .taken = undefined };
-        errdefer self.allocator.free(lookup.next);
-        lookup.taken = std.DynamicBitSetUnmanaged.initEmpty(self.allocator, entries) catch return self.failure.fail(oom);
-        errdefer lookup.taken.deinit(self.allocator);
-        lookup.heads.ensureTotalCapacity(self.allocator, @intCast(entries)) catch return self.failure.fail(oom);
-        var entry = entries;
-        while (entry > 0) {
-            entry -= 1;
-            const slot = lookup.heads.getOrPutAssumeCapacity(catalog.records.get(entry).getName(catalog.fai_data.?));
-            lookup.next[entry] = if (slot.found_existing) slot.value_ptr.* else NO_ENTRY;
-            slot.value_ptr.* = @intCast(entry);
+        var index = try index_format.loadIndex(self.allocator, self.io, self.fasta_path, .{ .fai = fai_path }, .lookup_full_map, self.failure);
+        errdefer index.deinit();
+        const rows = index.records.len();
+        for (0..rows) |row| _ = try index.checkedRecord(row, self.failure);
+        const next = self.allocator.alloc(u32, rows) catch return outOfMemory(self.failure, .fai, .name_map);
+        errdefer self.allocator.free(next);
+        @memset(next, NO_ENTRY);
+        var row = rows;
+        while (row > 0) {
+            row -= 1;
+            const first = index.lookupName(try index.recordName(row, self.failure)).?;
+            if (first == row) continue;
+            next[row] = next[first];
+            next[first] = @intCast(row);
         }
-        lookup.taken.setRangeValue(.{ .start = 0, .end = self.taken_in_order }, true);
-        self.lookup = lookup;
+        var taken = std.DynamicBitSetUnmanaged.initEmpty(self.allocator, rows) catch return outOfMemory(self.failure, .fai, .name_map);
+        taken.setRangeValue(.{ .start = 0, .end = self.taken_in_order }, true);
+        self.lookup = .{ .index = index, .next = next, .taken = taken };
     }
 };
 
@@ -1496,12 +1492,11 @@ const Scan = struct {
     fn finishPair(self: *Scan) diagnostics.Error!void {
         const pair = self.pair orelse return;
         if (pair.scanner.active) pair.scanner.emitRecord(self, compareRecord) catch |err| return self.pairFailed(err);
-        if (pair.catalog) |*catalog| {
-            const lookup = &pair.lookup.?;
-            for (0..catalog.records.len()) |entry| {
+        if (pair.lookup) |*lookup| {
+            for (0..lookup.index.records.len()) |entry| {
                 if (lookup.taken.isSet(entry)) continue;
-                const record = catalog.records.get(entry);
-                self.countMissingEntry(record.name_offset, entry + 1, record.getName(catalog.fai_data.?));
+                const record = try lookup.index.checkedRecord(entry, pair.failure);
+                self.countMissingEntry(record.name_offset, entry + 1, try lookup.index.recordName(entry, pair.failure));
             }
             return;
         }

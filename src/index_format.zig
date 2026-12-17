@@ -235,17 +235,13 @@ pub const IndexRecord = struct {
     line_bytes: u32,
     side_table: []const LineRun = &.{},
 
-    pub fn getName(self: IndexRecord, data: []const u8) []const u8 {
-        return data[@intCast(self.name_offset)..][0..self.name_len];
-    }
-
     pub fn isUniformWidth(self: IndexRecord) bool {
         return self.side_table.len == 0;
     }
 };
 
 pub const Records = union(enum) {
-    owned: []const IndexRecord,
+    owned: []const FaiRecord,
     on_demand: usize,
 
     pub fn len(self: Records) usize {
@@ -254,9 +250,16 @@ pub const Records = union(enum) {
             .owned => |items| items.len,
         };
     }
+};
 
-    pub fn get(self: Records, index: usize) IndexRecord {
-        return self.owned[index];
+const FaiRecord = struct {
+    seq_offset: u64,
+    seq_len: u64,
+    line_bases: u32,
+    line_bytes: u32,
+
+    fn of(self: FaiRecord, name: []const u8) IndexRecord {
+        return .{ .name_len = @intCast(name.len), .seq_offset = self.seq_offset, .seq_len = self.seq_len, .line_bases = self.line_bases, .line_bytes = self.line_bytes };
     }
 };
 
@@ -500,6 +503,17 @@ pub const NameTable = struct {
         return .{ .ordinal = @intCast(ordinal_plus_one - 1), .fingerprint = value >> ordinal_bits };
     }
 
+    const Place = struct { slot: usize, ordinal: ?usize = null };
+
+    fn find(slots: []const u32, record_count: u64, name_hash: u64, name: []const u8, names: anytype) Place {
+        const wanted = fingerprint(name_hash, ordinalBits(record_count));
+        var slot: usize = @intCast(home(name_hash, slots.len));
+        while (entryOf(slots[slot], record_count) catch unreachable) |entry| : (slot = if (slot + 1 == slots.len) 0 else slot + 1) {
+            if (entry.fingerprint == wanted and std.mem.eql(u8, names.nameAt(entry.ordinal), name)) return .{ .slot = slot, .ordinal = entry.ordinal };
+        }
+        return .{ .slot = slot };
+    }
+
     pub const Builder = struct {
         slots: []u32,
         ordinal_bits: u6,
@@ -520,10 +534,6 @@ pub const NameTable = struct {
         pub fn deinit(self: *Builder, allocator: std.mem.Allocator) void {
             if (self.next) |next| allocator.free(next);
             allocator.free(self.slots);
-        }
-
-        pub fn insert(self: *Builder, name: []const u8) void {
-            self.insertHash(hash(name));
         }
 
         pub fn insertHash(self: *Builder, name_hash: u64) void {
@@ -608,6 +618,72 @@ pub const NameTable = struct {
     };
 };
 
+pub const NameSet = struct {
+    text: std.ArrayList(u8) = .empty,
+    spans: std.ArrayList(Span) = .empty,
+    slots: []u32 = &.{},
+    next: usize = 0,
+
+    const Span = packed struct(u64) { offset: u40, len: u24 };
+    const FIRST_SLOTS = 64;
+
+    pub fn deinit(self: *NameSet, allocator: std.mem.Allocator) void {
+        self.text.deinit(allocator);
+        self.spans.deinit(allocator);
+        allocator.free(self.slots);
+    }
+
+    pub fn count(self: *const NameSet) usize {
+        return self.spans.items.len;
+    }
+
+    pub fn nameAt(self: *const NameSet, ordinal: usize) []const u8 {
+        const span = self.spans.items[ordinal];
+        return self.text.items[@intCast(span.offset)..][0..span.len];
+    }
+
+    fn limit(self: *const NameSet) usize {
+        return self.slots.len / 4 * 3;
+    }
+
+    pub fn find(self: *NameSet, name: []const u8) ?usize {
+        if (self.count() == 0) return null;
+        const is_next = self.next < self.count() and std.mem.eql(u8, self.nameAt(self.next), name);
+        const ordinal = if (is_next) self.next else NameTable.find(self.slots, self.limit(), NameTable.hash(name), name, self).ordinal orelse return null;
+        self.next = ordinal + 1;
+        return ordinal;
+    }
+
+    pub fn add(self: *NameSet, allocator: std.mem.Allocator, name: []const u8) error{OutOfMemory}!usize {
+        if (self.count() == self.limit()) try self.grow(allocator);
+        const name_hash = NameTable.hash(name);
+        const place = NameTable.find(self.slots, self.limit(), name_hash, name, self);
+        if (place.ordinal) |ordinal| return ordinal;
+        const ordinal = self.count();
+        const offset = std.math.cast(u40, self.text.items.len) orelse return error.OutOfMemory;
+        const len = std.math.cast(u24, name.len) orelse return error.OutOfMemory;
+        try self.text.appendSlice(allocator, name);
+        try self.spans.append(allocator, .{ .offset = offset, .len = len });
+        self.slots[place.slot] = NameTable.entryFor(name_hash, NameTable.ordinalBits(self.limit()), ordinal + 1);
+        return ordinal;
+    }
+
+    fn grow(self: *NameSet, allocator: std.mem.Allocator) error{OutOfMemory}!void {
+        const wanted = @max(FIRST_SLOTS, 2 * self.slots.len);
+        if (wanted > std.math.maxInt(u32)) return error.OutOfMemory;
+        const slots = try allocator.alloc(u32, wanted);
+        @memset(slots, 0);
+        allocator.free(self.slots);
+        self.slots = slots;
+        for (0..self.count()) |ordinal| {
+            const name_hash = NameTable.hash(self.nameAt(ordinal));
+            var slot: usize = @intCast(NameTable.home(name_hash, slots.len));
+            while (slots[slot] != 0) slot = if (slot + 1 == slots.len) 0 else slot + 1;
+            slots[slot] = NameTable.entryFor(name_hash, NameTable.ordinalBits(self.limit()), ordinal + 1);
+        }
+    }
+};
+
 pub const IndexSelection = union(enum) {
     automatic,
     zfi: []const u8,
@@ -616,8 +692,8 @@ pub const IndexSelection = union(enum) {
 
 pub const LoadMode = union(enum) {
     lookup_full_map,
-    catalog,
     requested: []const []const u8,
+    gathered: *NameSet,
     stream,
     on_access,
 };
@@ -643,12 +719,9 @@ pub const LoadedIndex = struct {
     zfi: ?*Zfi = null,
     fai_file: ?std.Io.File = null,
     fai_map: ?std.Io.File.MemoryMap = null,
-    fai_data: ?platform.MappedBytes = null,
-    fai_lines: []const FaiLine = &.{},
     fai_names: FaiNames = .{},
     checked_records: []usize = &.{},
-    name_map: ?std.StringHashMapUnmanaged(u32) = null,
-    name_slices: []const []const u8 = &.{},
+    requested: ?*NameSet = null,
 
     pub const IndexSource = enum { zfi, fai };
 
@@ -665,7 +738,7 @@ pub const LoadedIndex = struct {
             var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi } };
             return zfi.locate(ordinal, try zfi.facts(ordinal, &context), &context);
         }
-        if (self.fai_lines.len == 0) return self.records.get(ordinal);
+        if (self.requested) |names| return self.records.owned[ordinal].of(names.nameAt(ordinal));
         var context = Diagnostics{ .failure = failure, .at = .{ .source = .fai } };
         return self.checkedFaiRecord(ordinal, &context);
     }
@@ -681,9 +754,7 @@ pub const LoadedIndex = struct {
             var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi } };
             return zfi.headers.name(try zfi.facts(ordinal, &context), ordinal, &context);
         }
-        if (self.name_slices.len != 0) return self.name_slices[ordinal];
-        if (self.fai_lines.len != 0) return faiLineName(self.fai_data.?[self.fai_lines[ordinal].offset..]);
-        return self.records.get(ordinal).getName(self.fai_data.?);
+        return if (self.requested) |names| names.nameAt(ordinal) else self.fai_names.nameAt(ordinal);
     }
 
     pub fn claimNames(self: *const LoadedIndex, allocator: std.mem.Allocator, names: []const []const u8, owners: []u32, claims: []NameClaim, buffer: []u8) error{OutOfMemory}!void {
@@ -735,24 +806,16 @@ pub const LoadedIndex = struct {
     }
 
     pub fn lookupName(self: *const LoadedIndex, name: []const u8) ?usize {
-        if (self.name_map) |name_map| return name_map.get(name) orelse return null;
-        if (self.fai_lines.len != 0) return self.fai_names.find(name, self.fai_lines, self.fai_data.?);
-        if (self.name_slices.len != 0) {
-            for (self.name_slices, 0..) |candidate, i| if (std.mem.eql(u8, candidate, name)) return i;
-            return null;
-        }
-        for (0..self.records.len()) |i| {
-            if (std.mem.eql(u8, self.records.get(i).getName(self.fai_data orelse return null), name)) return i;
-        }
-        return null;
+        const names = self.requested orelse return self.fai_names.find(name);
+        const ordinal = names.find(name) orelse return null;
+        return if (self.records.owned[ordinal].seq_len == 0) null else ordinal;
     }
 
     fn checkedFaiRecord(self: *const LoadedIndex, rec_idx: usize, context: *Diagnostics) diagnostics.Error!IndexRecord {
-        const data = self.fai_data.?;
-        const line = self.fai_lines[rec_idx];
-        const rest = data[line.offset..];
+        const line = self.fai_names.lines[rec_idx];
+        const rest = self.fai_names.data[line.offset..];
         context.at = .{ .source = .fai, .record = rec_idx + 1, .location = .{ .offset = line.offset, .line = line.row(rec_idx), .column = 1 } };
-        const fields = try parseFaiIndexLine(rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len], faiLineName(rest).len, context);
+        const fields = try parseFaiIndexLine(rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len], self.fai_names.nameAt(rec_idx).len, context);
         const rec = IndexRecord{ .name_offset = line.offset, .name_len = fields.name_len, .seq_offset = fields.seq_offset, .seq_len = fields.seq_len, .line_bases = fields.line_bases, .line_bytes = fields.line_bytes };
         const word = &self.checked_records[rec_idx / @bitSizeOf(usize)];
         const bit = @as(usize, 1) << @intCast(rec_idx % @bitSizeOf(usize));
@@ -1486,11 +1549,11 @@ pub const EntryStream = struct {
     }
 };
 
-pub fn hasZfiBeside(io: std.Io, fasta_path: []const u8) bool {
+pub noinline fn sidecarBytes(io: std.Io, fasta_path: []const u8, suffix: []const u8) ?u64 {
     var buffer: [4096]u8 = undefined;
-    const path = std.fmt.bufPrint(&buffer, "{s}.zfi", .{fasta_path}) catch return false;
-    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
-    return true;
+    const path = std.fmt.bufPrint(&buffer, "{s}{s}", .{ fasta_path, suffix }) catch return null;
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    return stat.size;
 }
 
 pub fn loadIndex(
@@ -1691,30 +1754,6 @@ fn tryLoadZfi(
     };
 }
 
-const UNMATCHED_RECORD_INDEX = std.math.maxInt(u32);
-
-fn requestedNameMap(allocator: std.mem.Allocator, names: []const []const u8, context: *Diagnostics) diagnostics.Error!std.StringHashMapUnmanaged(u32) {
-    var map: std.StringHashMapUnmanaged(u32) = .empty;
-    const count = std.math.cast(u32, names.len) orelse return context.capacity(.name_map, std.math.maxInt(u32), names.len);
-    map.ensureTotalCapacity(allocator, count) catch return context.allocation(.name_map, null);
-    for (names) |name| {
-        const entry = map.getOrPutAssumeCapacity(name);
-        if (!entry.found_existing) entry.value_ptr.* = UNMATCHED_RECORD_INDEX;
-    }
-    return map;
-}
-
-fn discardUnmatchedNames(map: *std.StringHashMapUnmanaged(u32), storage: [][]const u8, matched_count: usize) void {
-    var end = matched_count;
-    var iterator = map.iterator();
-    while (iterator.next()) |entry| {
-        if (entry.value_ptr.* != UNMATCHED_RECORD_INDEX) continue;
-        storage[end] = entry.key_ptr.*;
-        end += 1;
-    }
-    for (storage[matched_count..end]) |name| _ = map.remove(name);
-}
-
 fn geometryConstraint(geometry: diagnostics.Geometry) ?diagnostics.GeometryConstraint {
     if (geometry.line_bases == 0) return .bases_zero;
     if (geometry.line_bytes == 0) return .bytes_zero;
@@ -1800,7 +1839,7 @@ fn tryLoadFai(
         return rows;
     }
 
-    if (mode == .requested) return try loadFaiStreamed(backing_allocator, io, fai_file, fasta_file, fasta_stat, mode.requested, context);
+    if (mode == .requested or mode == .gathered) return try loadFaiStreamed(backing_allocator, io, fai_file, fasta_file, fasta_stat, mode, context);
 
     const fai_size = std.math.cast(usize, fai_stat.size) orelse return context.capacity(.map_bytes, std.math.maxInt(usize), fai_stat.size);
     var fai_map = platform.mapFileReadOnly(io, fai_file, fai_size) catch |err| return context.mapping(fai_stat.size, err);
@@ -1811,42 +1850,14 @@ fn tryLoadFai(
     errdefer arena.deinit();
     const allocator = arena.allocator();
 
-    const fai_data: platform.MappedBytes = fai_map.memory;
-
-    if (mode != .catalog) {
-        const lazy = try loadFaiLazy(allocator, fai_data, context);
-        return LoadedIndex{
-            .io = io,
-            .fasta_file = fasta_file,
-            .fai_map = fai_map,
-            .records = .{ .on_demand = lazy.lines.len },
-            .fai_data = fai_data,
-            .fai_lines = lazy.lines,
-            .fai_names = lazy.names,
-            .checked_records = lazy.checked,
-            .fasta_size = fasta_stat.size,
-            .source = .fai,
-            .arena = arena,
-        };
-    }
-
-    const entries = backing_allocator.create(EntryStream) catch return context.allocation(.reader_buffer, @sizeOf(EntryStream));
-    defer backing_allocator.destroy(entries);
-    entries.* = .{ .index = rows, .context = context.*, .reader = undefined };
-    entries.reader = fai_file.reader(io, &entries.buffers[0]);
-    const approx = std.mem.count(u8, fai_data, "\n") + 1;
-    var records: std.ArrayList(IndexRecord) = .empty;
-    records.ensureTotalCapacityPrecise(allocator, approx) catch return context.allocation(.records, @as(u64, approx) * @sizeOf(IndexRecord));
-    while (try entries.next()) |entry| {
-        records.append(allocator, entry.record) catch return context.allocation(.records, null);
-    }
-
+    const lazy = try loadFaiLazy(allocator, fai_map.memory, context);
     return LoadedIndex{
         .io = io,
         .fasta_file = fasta_file,
         .fai_map = fai_map,
-        .records = .{ .owned = records.items },
-        .fai_data = fai_data,
+        .records = .{ .on_demand = lazy.names.lines.len },
+        .fai_names = lazy.names,
+        .checked_records = lazy.checked,
         .fasta_size = fasta_stat.size,
         .source = .fai,
         .arena = arena,
@@ -1863,17 +1874,24 @@ const FaiLine = packed struct(u64) {
 };
 
 const FaiNames = struct {
-    slots: []const u32 = &.{},
+    slots: []u32 = &.{},
     row_count: u64 = 0,
+    lines: []const FaiLine = &.{},
+    data: []const u8 = &.{},
 
-    fn find(self: FaiNames, name: []const u8, lines: []const FaiLine, data: []const u8) ?usize {
-        const name_hash = NameTable.hash(name);
-        const wanted = NameTable.fingerprint(name_hash, NameTable.ordinalBits(self.row_count));
-        var slot: usize = @intCast(NameTable.home(name_hash, self.slots.len));
-        while (NameTable.entryOf(self.slots[slot], self.row_count) catch unreachable) |entry| : (slot = if (slot + 1 == self.slots.len) 0 else slot + 1) {
-            if (entry.fingerprint == wanted and std.mem.eql(u8, faiLineName(data[lines[entry.ordinal].offset..]), name)) return entry.ordinal;
-        }
-        return null;
+    fn nameAt(self: FaiNames, ordinal: usize) []const u8 {
+        return faiLineName(self.data[self.lines[ordinal].offset..]);
+    }
+
+    fn find(self: FaiNames, name: []const u8) ?usize {
+        return NameTable.find(self.slots, self.row_count, NameTable.hash(name), name, self).ordinal;
+    }
+
+    const Row = struct { name_hash: u64, name: []const u8 };
+
+    fn addFirst(self: FaiNames, row: Row, ordinal: usize) void {
+        const place = NameTable.find(self.slots, self.row_count, row.name_hash, row.name, self);
+        if (place.ordinal == null) self.slots[place.slot] = NameTable.entryFor(row.name_hash, NameTable.ordinalBits(self.row_count), ordinal + 1);
     }
 };
 
@@ -1882,13 +1900,16 @@ fn faiLineName(line: []const u8) []const u8 {
     return line;
 }
 
-fn loadFaiLazy(allocator: std.mem.Allocator, data: []const u8, context: *Diagnostics) diagnostics.Error!struct { lines: []const FaiLine, names: FaiNames, checked: []usize } {
+fn loadFaiLazy(allocator: std.mem.Allocator, data: []const u8, context: *Diagnostics) diagnostics.Error!struct { names: FaiNames, checked: []usize } {
     const row_count = std.mem.count(u8, data, "\n") + 1;
     if (row_count > std.math.maxInt(u32)) return context.capacity(.records, std.math.maxInt(u32), row_count);
     if (data.len > std.math.maxInt(u40)) return context.capacity(.map_bytes, std.math.maxInt(u40), data.len);
     var lines: std.ArrayList(FaiLine) = .empty;
     lines.ensureTotalCapacityPrecise(allocator, row_count) catch return context.allocation(.records, @as(u64, row_count) * @sizeOf(FaiLine));
-    var names = NameTable.Builder.init(allocator, row_count) catch return context.allocation(.name_map, NameTable.slotCount(row_count) * @sizeOf(u32));
+    const slots = allocator.alloc(u32, @intCast(NameTable.slotCount(row_count))) catch return context.allocation(.name_map, NameTable.slotCount(row_count) * @sizeOf(u32));
+    NameTable.clearSlots(slots);
+    var names = FaiNames{ .slots = slots, .row_count = row_count, .data = data };
+    var waiting: [16]FaiNames.Row = undefined;
     var pos: usize = 0;
     var blank_rows: u24 = 0;
     while (pos < data.len) {
@@ -1900,13 +1921,19 @@ fn loadFaiLazy(allocator: std.mem.Allocator, data: []const u8, context: *Diagnos
             continue;
         }
         const name_end = if (breaks) |found| if (found.tab) |tab| pos + tab else end else if (std.mem.findScalar(u8, data[pos..end], '\t')) |tab| pos + tab else end;
-        names.insert(data[pos..name_end]);
+        const row = FaiNames.Row{ .name_hash = NameTable.hash(data[pos..name_end]), .name = data[pos..name_end] };
+        @prefetch(&slots[@intCast(NameTable.home(row.name_hash, slots.len))], .{ .rw = .write });
+        const ordinal = lines.items.len;
+        if (ordinal >= waiting.len) names.addFirst(waiting[ordinal % waiting.len], ordinal - waiting.len);
+        waiting[ordinal % waiting.len] = row;
         lines.appendAssumeCapacity(.{ .offset = @intCast(pos), .blank_rows = blank_rows });
+        names.lines = lines.items;
     }
+    for (lines.items.len -| waiting.len..lines.items.len) |ordinal| names.addFirst(waiting[ordinal % waiting.len], ordinal);
     if (lines.items.len == 0) return context.fail(.{ .@"index.no_records" = .{ .format = .fai } });
     const checked = allocator.alloc(usize, (lines.items.len + @bitSizeOf(usize) - 1) / @bitSizeOf(usize)) catch return context.allocation(.records, null);
     @memset(checked, 0);
-    return .{ .lines = lines.items, .names = .{ .slots = names.finish(), .row_count = row_count }, .checked = checked };
+    return .{ .names = names, .checked = checked };
 }
 
 fn loadFaiStreamed(
@@ -1915,27 +1942,25 @@ fn loadFaiStreamed(
     fai_file: std.Io.File,
     fasta_file: std.Io.File,
     fasta_stat: std.Io.File.Stat,
-    names: []const []const u8,
+    mode: LoadMode,
     context: *Diagnostics,
 ) diagnostics.Error!LoadedIndex {
     var arena = std.heap.ArenaAllocator.init(backing_allocator);
     errdefer arena.deinit();
     const allocator = arena.allocator();
 
-    var records_list: std.ArrayList(IndexRecord) = .empty;
-    var slices_list: std.ArrayList([]const u8) = .empty;
-    const single_name = if (names.len == 1) names[0] else null;
-    var requested: std.StringHashMapUnmanaged(u32) = .empty;
-    var maybe_requested: ?*NamePrefilter = null;
-    if (single_name == null) {
-        requested = try requestedNameMap(allocator, names, context);
-        maybe_requested = allocator.create(NamePrefilter) catch return context.allocation(.name_map, @sizeOf(NamePrefilter));
-        maybe_requested.?.* = .{};
-        for (names) |name| maybe_requested.?.add(name);
-    }
-    const count = if (single_name != null) 1 else requested.count();
-    records_list.ensureTotalCapacityPrecise(allocator, count) catch return context.allocation(.records, @as(u64, count) * @sizeOf(IndexRecord));
-    slices_list.ensureTotalCapacityPrecise(allocator, count) catch return context.allocation(.name_slices, @as(u64, count) * @sizeOf([]const u8));
+    const names = if (mode == .gathered) mode.gathered else requested: {
+        const set = allocator.create(NameSet) catch return context.allocation(.names, @sizeOf(NameSet));
+        set.* = .{};
+        for (mode.requested) |name| _ = set.add(allocator, name) catch return context.allocation(.names, null);
+        break :requested set;
+    };
+    const records = allocator.alloc(FaiRecord, names.count()) catch return context.allocation(.records, @as(u64, names.count()) * @sizeOf(FaiRecord));
+    @memset(records, .{ .seq_offset = 0, .seq_len = 0, .line_bases = 0, .line_bytes = 0 });
+    const prefilter = allocator.create(NamePrefilter) catch return context.allocation(.name_map, @sizeOf(NamePrefilter));
+    prefilter.* = .{};
+    for (0..names.count()) |ordinal| prefilter.add(names.nameAt(ordinal));
+    var unmatched = names.count();
 
     const buffers = backing_allocator.alloc(u8, 2 * FAI_READER_BUFFER_BYTES) catch return context.allocation(.reader_buffer, 2 * FAI_READER_BUFFER_BYTES);
     defer backing_allocator.free(buffers);
@@ -1971,47 +1996,28 @@ fn loadFaiStreamed(
         record_number += 1;
         saw_record = true;
 
-        var matched: ?std.StringHashMapUnmanaged(u32).Entry = null;
-        if (single_name) |only| {
-            if (!std.mem.eql(u8, name, only)) continue;
-        } else {
-            if (maybe_requested.?.mayHold(name)) matched = requested.getEntry(name);
-            if ((matched orelse continue).value_ptr.* != UNMATCHED_RECORD_INDEX) continue;
-        }
+        if (!prefilter.mayHold(name)) continue;
+        const record = &records[names.find(name) orelse continue];
+        if (record.seq_len != 0) continue;
 
         context.at.location = .{ .offset = offset, .line = row_number, .column = 1 };
         context.at.record = record_number;
         const fields = long_fields orelse try parseFaiIndexLine(line, name.len, context);
 
-        const rec = IndexRecord{
-            .name_offset = 0,
-            .name_len = fields.name_len,
-            .seq_offset = fields.seq_offset,
-            .seq_len = fields.seq_len,
-            .line_bases = fields.line_bases,
-            .line_bytes = fields.line_bytes,
-        };
-        try checkUniformGeometry(rec, fasta_stat.size, context);
-
-        slices_list.append(allocator, if (matched) |entry| entry.key_ptr.* else single_name.?) catch return context.allocation(.name_slices, null);
-        if (matched) |entry| entry.value_ptr.* = @intCast(records_list.items.len);
-        records_list.append(allocator, rec) catch return context.allocation(.records, null);
-        if (records_list.items.len == count) break;
+        const found = FaiRecord{ .seq_offset = fields.seq_offset, .seq_len = fields.seq_len, .line_bases = fields.line_bases, .line_bytes = fields.line_bytes };
+        try checkUniformGeometry(found.of(name), fasta_stat.size, context);
+        record.* = found;
+        unmatched -= 1;
+        if (unmatched == 0) break;
     }
 
     if (!saw_record) return context.fail(.{ .@"index.no_records" = .{ .format = .fai } });
 
-    if (single_name == null) discardUnmatchedNames(&requested, slices_list.allocatedSlice(), records_list.items.len);
-
-    const owned_records = records_list.toOwnedSlice(allocator) catch return context.allocation(.records, null);
-    const owned_slices = slices_list.toOwnedSlice(allocator) catch return context.allocation(.name_slices, null);
-
     return LoadedIndex{
         .io = io,
         .fasta_file = fasta_file,
-        .records = .{ .owned = owned_records },
-        .name_map = if (single_name != null) null else requested,
-        .name_slices = owned_slices,
+        .records = .{ .owned = records },
+        .requested = names,
         .fasta_size = fasta_stat.size,
         .source = .fai,
         .arena = arena,
@@ -2265,6 +2271,42 @@ test "[property] - [zfi loader]: radix sort orders keys with 8-bit and 11-bit di
     }
 }
 
+fn checkNameSet(allocator: std.mem.Allocator, seed: u64, count: usize, distinct: u64) !void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const random = prng.random();
+    var set = NameSet{};
+    defer set.deinit(allocator);
+    var model: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer model.deinit(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(null, set.find(""));
+    for (0..count) |_| {
+        const number = random.uintLessThan(u64, distinct);
+        const name = if (number == 0) "" else try std.fmt.allocPrint(arena.allocator(), "n{x}", .{number});
+        const entry = try model.getOrPut(std.testing.allocator, name);
+        try std.testing.expectEqual(entry.index, try set.add(allocator, name));
+    }
+    try std.testing.expectEqual(model.count(), set.count());
+    for (model.keys(), 0..) |name, ordinal| {
+        try std.testing.expectEqual(ordinal, set.find(name).?);
+        try std.testing.expectEqualStrings(name, set.nameAt(ordinal));
+    }
+    for (0..count) |_| {
+        const known = random.uintLessThan(usize, model.count());
+        try std.testing.expectEqual(known, set.find(model.keys()[known]).?);
+        const name = try std.fmt.allocPrint(arena.allocator(), "n{x}", .{random.uintLessThan(u64, 2 * distinct)});
+        try std.testing.expectEqual(model.getIndex(name), set.find(name));
+    }
+}
+
+test "[property] - [name set]: numbers distinct names in order and finds them in any order" {
+    for ([_]usize{ 1, 47, 48, 49, 500, 20_000 }) |count| {
+        for ([_]u64{ 1, 3, 1 << 40 }) |distinct| try checkNameSet(std.testing.allocator, std.testing.random_seed +% count, count, distinct);
+    }
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkNameSet, .{ 7, 200, 1 << 40 });
+}
+
 test "[property] - [zfi name table]: placement matches a plain first-empty-slot walk" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x6e74);
@@ -2312,7 +2354,7 @@ test "[property] - [zfi name table]: a digest has the sums of the whole table, a
             defer digest.deinit(allocator);
             for (0..count) |_| {
                 const name = random.uintLessThan(u64, distinct);
-                builder.insert(std.mem.asBytes(&name));
+                builder.insertHash(NameTable.hash(std.mem.asBytes(&name)));
                 digest.insert(std.mem.asBytes(&name));
             }
             try expectDigestOf(&builder, &digest);
@@ -2348,7 +2390,7 @@ test "[edge] - [zfi name table]: many records with one name place in near-linear
         const started = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
         for (0..count) |i| {
             const other = if (i % 8 == 0) i else name;
-            builder.insert(std.mem.asBytes(&other));
+            builder.insertHash(NameTable.hash(std.mem.asBytes(&other)));
             digest.insert(std.mem.asBytes(&other));
         }
         try expectDigestOf(&builder, &digest);
@@ -2361,12 +2403,33 @@ test "[edge] - [zfi name table]: many records with one name place in near-linear
     }
 }
 
+test "[edge] - [fai loader]: one name repeated many times does not slow the others" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const count = 200_000;
+    var rows: std.ArrayList(u8) = .empty;
+    for (0..count) |i| if (i % 2 == 0) try rows.print(allocator, "n{d}\t1\t3\t1\t2\n", .{i}) else try rows.appendSlice(allocator, "x\t1\t3\t1\t2\n");
+    var failure: diagnostics.Failure = undefined;
+    failure.reset(.get);
+    var context = Diagnostics{ .failure = &failure, .at = .{ .source = .fai } };
+    const started = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+    const names = (try loadFaiLazy(allocator, rows.items, &context)).names;
+    var buffer: [16]u8 = undefined;
+    for (0..count) |i| {
+        const name = try std.fmt.bufPrint(&buffer, "n{d}", .{i});
+        try std.testing.expectEqual(if (i % 2 == 0) i else null, names.find(name));
+    }
+    try std.testing.expectEqual(1, names.find("x"));
+    try std.testing.expect(started.durationTo(std.Io.Clock.Timestamp.now(std.testing.io, .awake)).raw.toNanoseconds() < 5 * std.time.ns_per_s);
+}
+
 test "[edge] - [zfi name table]: only a long walk makes the links, and their absence keeps every slot" {
     const allocator = std.testing.allocator;
     var unique = try NameTable.Builder.init(allocator, 20_000);
     defer unique.deinit(allocator);
     var name_buf: [16]u8 = undefined;
-    for (0..20_000) |i| unique.insert(try std.fmt.bufPrint(&name_buf, "n{d}", .{i}));
+    for (0..20_000) |i| unique.insertHash(NameTable.hash(try std.fmt.bufPrint(&name_buf, "n{d}", .{i})));
     try std.testing.expect(unique.next == null);
 
     const count = 4000;
@@ -2377,8 +2440,8 @@ test "[edge] - [zfi name table]: only a long walk makes the links, and their abs
     defer unlinked.deinit(failing.allocator());
     failing.fail_index = failing.alloc_index;
     for (0..count) |_| {
-        linked.insert("a");
-        unlinked.insert("a");
+        linked.insertHash(NameTable.hash("a"));
+        unlinked.insertHash(NameTable.hash("a"));
     }
     try std.testing.expect(linked.next != null and unlinked.next == null and failing.has_induced_failure);
     try std.testing.expectEqualSlices(u32, linked.finish(), unlinked.finish());
@@ -2395,7 +2458,7 @@ test "[edge] - [zfi name table]: a probe that fills the table's last window wrap
         const candidate = try std.fmt.bufPrint(&name_buf, "n{d}", .{i});
         if (NameTable.home(NameTable.hash(candidate), builder.slots.len) == 6) break candidate;
     } else unreachable;
-    for (0..count) |_| builder.insert(name);
+    for (0..count) |_| builder.insertHash(NameTable.hash(name));
     const slots = builder.finish();
     for (slots[6..]) |slot| try std.testing.expect(slot != 0);
     try std.testing.expect(slots[0] != 0);

@@ -742,7 +742,7 @@ test "[cli] - [get requests]: a pipe is matched against the .fai like a file, wi
     const allocator = arena.allocator();
     const line_limit = 69631;
     const pipe_buffer_bytes = 2 * line_limit;
-    const fai_bytes = 64 * pipe_buffer_bytes;
+    const fai_bytes = 16 * pipe_buffer_bytes;
     const fasta = try writeFastaArtifact(allocator, "piped-requests", ">seq1\nACGTACGT\n>seq2\nGGGG\n");
     defer std.Io.Dir.cwd().deleteFile(io, fasta) catch {};
     const fai = try std.fmt.allocPrint(allocator, "{s}.fai", .{fasta});

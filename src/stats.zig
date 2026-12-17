@@ -745,7 +745,7 @@ fn cannotHaveIndex(io: std.Io, fasta_path: []const u8) bool {
 fn computeStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, options: Options, computed: *ComputedStats, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
     computed.genome_size = options.genome_size;
     computed.assembly = null;
-    if (cannotHaveIndex(io, fasta_path) or (options.assembly and !index_format.hasZfiBeside(io, fasta_path))) return computeWithoutIndex(allocator, io, fasta_path, options, computed, buffer, diag);
+    if (cannotHaveIndex(io, fasta_path) or (options.assembly and index_format.sidecarBytes(io, fasta_path, ".zfi") == null)) return computeWithoutIndex(allocator, io, fasta_path, options, computed, buffer, diag);
     const stream = allocator.create(index_format.EntryStream) catch return diag.oom(.reader_buffer);
     defer allocator.destroy(stream);
     const unblamed = diag.failure.*;

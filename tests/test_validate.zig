@@ -1765,6 +1765,31 @@ test "[cli] - [validate index]: a .fai of many names may leave out repeats or ke
     }
 }
 
+test "[cli] - [validate index]: an unordered .fai pairs repeats in the order of its rows and is checked before that" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const path = try writeFastaArtifact(allocator, "validate-index-unordered", ">a\nAC\n>b\nGTT\n>a\nT\n>c\nA\n>a\nCCCC\n");
+    defer deletePair(allocator, path, ".fai");
+    const fai_path = try std.fmt.allocPrint(allocator, "{s}.fai", .{path});
+    const repeats = "error [fasta.duplicate_identifier] 2 records; first at line 5 column 2, record 3 \"a\": Identifier duplicates an earlier record. First defined at line 1 column 2.\n";
+    const matched = "complete: examined 31 bytes, 10 lines, 5 records, 11 symbols; nucleotide alphabet chosen from 11 symbols; fai index: 5 of 5 entries matched\n";
+    const first, const second, const third = .{ "a\t2\t3\t2\t3\n", "a\t1\t16\t1\t2\n", "a\t4\t26\t4\t5\n" };
+    const b, const c = .{ "b\t3\t9\t3\t4\n", "c\t1\t21\t1\t2\n" };
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = c ++ first ++ second ++ b ++ third });
+    try expectCliResult(allocator, &.{ ZFASTA_BIN, "validate", "--index", path }, 1, try std.fmt.allocPrint(allocator, "INVALID {s}: 2 errors in 1 code, 0 warnings in 0 codes; 2 of 5 records with errors, 0 with warnings\n{s}{s}", .{ path, repeats, matched }), "");
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = c ++ second ++ first ++ b ++ third });
+    const swapped = try std.process.run(allocator, io, .{ .argv = &.{ ZFASTA_BIN, "validate", "--index", path } });
+    try std.testing.expect(std.mem.find(u8, swapped.stdout, "error [pair.sequence_length_mismatch] 2 records; first at line 1 column 1, record 1 \"a\": Indexed sequence length differs from the FASTA. indexed_length=1 observed_length=2\n") != null);
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = c ++ first ++ second ++ b ++ "a\t4\t26\t4\n" });
+    const damaged = try std.process.run(allocator, io, .{ .argv = &.{ ZFASTA_BIN, "validate", "--index", path } });
+    try std.testing.expect(std.mem.startsWith(u8, damaged.stderr, "error [index.fai.field_missing] validate: "));
+    try std.testing.expect(std.mem.find(u8, damaged.stdout, "interrupted: examined 6 bytes, 2 lines, 1 record (0 completed)") != null);
+}
+
 test "[cli] - [validate index]: an index that leaves out later duplicates still matches" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -304,7 +304,7 @@ fn expectCorruptFaiFixture(allocator: std.mem.Allocator, stem: []const u8, code:
     const paths = try writeFastaAndFai(allocator, "gates-fai", fasta_data, fai_data);
     defer std.Io.Dir.cwd().deleteFile(io, paths.fasta_path) catch {};
     defer std.Io.Dir.cwd().deleteFile(io, paths.fai_path) catch {};
-    try expectLoadFailure(std.testing.allocator, paths.fasta_path, .catalog, code);
+    try expectLoadFailure(std.testing.allocator, paths.fasta_path, .stream, code);
 }
 
 fn recordAt(index: *const main.index_format.LoadedIndex, i: usize) !main.index_format.IndexRecord {
@@ -1637,7 +1637,7 @@ test "[failure] - [index loader]: every allocation failure releases a partial lo
         loadAndDeinitForAllocationCheck,
         .{ paths.fasta_path, LoadMode.stream },
     );
-    var idx = try support.loadIndex(std.testing.allocator, io, paths.fasta_path, .catalog);
+    var idx = try support.loadIndex(std.testing.allocator, io, paths.fasta_path, .lookup_full_map);
     defer idx.deinit();
     try expectStreamedRows(std.testing.allocator, paths.fasta_path, &idx);
     try std.testing.expectEqual(@as(usize, 64), idx.records.len());
@@ -1958,7 +1958,7 @@ test "[regression] - [index loader]: a FASTA dated ahead of the clock loads thro
     try support.writeZfi(allocator, fasta_path, ">seq1\nACGTACGT\n");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = "seq1\t8\t6\t8\t9\n" });
 
-    for ([_]LoadMode{ .lookup_full_map, .catalog, .stream, .on_access }) |mode| {
+    for ([_]LoadMode{ .lookup_full_map, .stream, .on_access }) |mode| {
         var index = try support.loadIndex(std.testing.allocator, io, fasta_path, mode);
         index.deinit();
     }
@@ -2118,13 +2118,9 @@ test "[integration] - [fai loader]: requested names retain first matches and che
         defer idx.deinit();
 
         try std.testing.expectEqual(main.index_format.LoadedIndex.IndexSource.fai, idx.source);
-        try std.testing.expect(idx.name_map != null);
-        try std.testing.expectEqual(@as(usize, 3), idx.records.len());
-        try std.testing.expectEqual(@as(usize, 3), idx.name_slices.len);
-        try std.testing.expectEqual(@as(?usize, 0), idx.lookupName("wanted"));
-        try std.testing.expectEqual(@as(?usize, 1), idx.lookupName("colon:name"));
-        try std.testing.expectEqual(@as(?usize, 2), idx.lookupName(""));
-        try std.testing.expectEqual(@as(?usize, null), idx.lookupName("missing"));
+        try std.testing.expectEqual(requested.len, idx.records.len());
+        for (requested, [_]?usize{ 0, null, 2, 3 }) |name, ordinal| try std.testing.expectEqual(ordinal, idx.lookupName(name));
+        try std.testing.expectEqual(@as(?usize, null), idx.lookupName("other"));
         try std.testing.expectEqual(@as(u64, 4), (try recordAt(&idx, 0)).seq_len);
         try std.testing.expectEqualStrings("wanted", try nameAt(&idx, 0));
     }
@@ -2141,7 +2137,7 @@ test "[integration] - [fai loader]: requested names retain first matches and che
     {
         var idx = try support.loadIndex(std.testing.allocator, io, fasta_path, .{ .requested = requested[0..] });
         defer idx.deinit();
-        try std.testing.expectEqual(@as(usize, 3), idx.records.len());
+        try std.testing.expectEqual(@as(?usize, 3), idx.lookupName(""));
     }
 
     {
@@ -2191,11 +2187,8 @@ test "[unit] - [fai loader]: full lookup borrows mapped names" {
 
     var idx = try support.loadIndex(std.testing.allocator, io, fasta_path, .on_access);
     defer idx.deinit();
-    const mapped_name = (try recordAt(&idx, 0)).getName(idx.fai_data.?);
-
-    try std.testing.expectEqual(@as(usize, 0), idx.name_slices.len);
-    try std.testing.expectEqual(null, idx.name_map);
-    try std.testing.expectEqual(mapped_name.ptr, (try nameAt(&idx, 0)).ptr);
+    try std.testing.expectEqual(null, idx.requested);
+    try std.testing.expectEqual(idx.fai_map.?.memory.ptr, (try nameAt(&idx, 0)).ptr);
 }
 
 test "[integration] - [fai loader]: a requested-names load keeps the FASTA descriptor" {
@@ -2272,7 +2265,7 @@ test "[failure] - [fai loader]: rejects malformed numeric fields and impossible 
         const paths = try writeFastaAndFai(allocator, case.stem, ">seq1\nACGT\n", case.fai);
         defer std.Io.Dir.cwd().deleteFile(io, paths.fasta_path) catch {};
         defer std.Io.Dir.cwd().deleteFile(io, paths.fai_path) catch {};
-        try expectLoadFailure(std.testing.allocator, paths.fasta_path, .catalog, case.code);
+        try expectLoadFailure(std.testing.allocator, paths.fasta_path, .stream, case.code);
     }
 }
 
@@ -2298,7 +2291,7 @@ test "[property] - [fai loader]: rejects malformed fields in every mode" {
         const paths = try writeFastaAndFai(allocator, case.stem, ">seq1\nACGT\n", case.fai);
         defer std.Io.Dir.cwd().deleteFile(io, paths.fasta_path) catch {};
         defer std.Io.Dir.cwd().deleteFile(io, paths.fai_path) catch {};
-        for ([_]LoadMode{ .catalog, .{ .requested = &.{"seq1"} }, .stream }) |mode| {
+        for ([_]LoadMode{ .{ .requested = &.{"seq1"} }, .stream }) |mode| {
             try expectLoadFailure(std.testing.allocator, paths.fasta_path, mode, case.code);
         }
     }
@@ -2344,7 +2337,7 @@ test "[failure] - [fai loader]: rejects names above the u16 limit" {
     defer std.Io.Dir.cwd().deleteFile(io, fasta_path) catch {};
     defer std.Io.Dir.cwd().deleteFile(io, paths.fai_path) catch {};
 
-    for ([_]LoadMode{ .catalog, .{ .requested = &.{"seq1"} }, .stream }) |mode| {
+    for ([_]LoadMode{ .{ .requested = &.{"seq1"} }, .stream }) |mode| {
         try expectLoadFailure(std.testing.allocator, fasta_path, mode, .@"index.identifier_too_long");
     }
 }
@@ -2389,7 +2382,7 @@ test "[edge] - [fai loader]: streamed modes accept the maximum sequence name" {
         try std.testing.expectEqualStrings(name, try nameAt(&idx, 0));
     }
     {
-        var idx = try support.loadIndex(std.testing.allocator, io, fasta_path, .catalog);
+        var idx = try support.loadIndex(std.testing.allocator, io, fasta_path, .lookup_full_map);
         defer idx.deinit();
         try expectStreamedRows(std.testing.allocator, fasta_path, &idx);
 
@@ -3004,7 +2997,7 @@ test "[failure] - [index loader]: a directory sidecar fails as a directory path 
                 child.close(io);
             }
             defer if (non_empty) std.Io.Dir.cwd().deleteFile(io, child_path) catch {};
-            for ([_]LoadMode{ .lookup_full_map, .catalog, .stream, .{ .requested = &.{"a"} }, .{ .requested = &.{ "a", "b" } }, .on_access }) |mode| {
+            for ([_]LoadMode{ .lookup_full_map, .stream, .{ .requested = &.{"a"} }, .{ .requested = &.{ "a", "b" } }, .on_access }) |mode| {
                 var failure: diagnostics.Failure = undefined;
                 failure.reset(.get);
                 try std.testing.expectError(error.Io, main.index_format.loadIndex(allocator, io, fasta_path, .automatic, mode, &failure));
@@ -3026,16 +3019,13 @@ test "[integration] - [fai loader]: rows ending in CRLF load in every mode" {
     defer allocator.free(fai_path);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = "chr1\t14\t6\t10\t11\r\nchr2\t8\t28\t8\t9\r\n" });
     defer std.Io.Dir.cwd().deleteFile(io, fai_path) catch {};
-    for ([_]LoadMode{ .lookup_full_map, .catalog, .{ .requested = &.{"chr2"} }, .{ .requested = &.{ "chr1", "chr2" } }, .on_access }) |mode| {
+    for ([_]LoadMode{ .lookup_full_map, .{ .requested = &.{"chr2"} }, .{ .requested = &.{ "chr1", "chr2" } }, .on_access }) |mode| {
         var failure: diagnostics.Failure = undefined;
         failure.reset(.get);
         var index = try main.index_format.loadIndex(allocator, io, fasta_path, .automatic, mode, &failure);
         defer index.deinit();
         try std.testing.expectEqual(main.index_format.LoadedIndex.IndexSource.fai, index.source);
-        const ordinal = switch (mode) {
-            .catalog => 1,
-            else => (try index.findName("chr2", &failure)).?,
-        };
+        const ordinal = (try index.findName("chr2", &failure)).?;
         const record = try index.checkedRecord(ordinal, &failure);
         try std.testing.expectEqual(@as(u64, 8), record.seq_len);
         try std.testing.expectEqual(@as(u32, 9), record.line_bytes);
@@ -3125,7 +3115,7 @@ test "[failure] - [index loader]: a dangling .zfi link blocks .fai fallback in e
     defer allocator.free(zfi_path);
     try std.Io.Dir.cwd().symLink(io, "missing-target.zfi", zfi_path, .{});
     defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
-    for ([_]LoadMode{ .lookup_full_map, .catalog, .stream, .{ .requested = &.{"a"} }, .on_access }) |mode| {
+    for ([_]LoadMode{ .lookup_full_map, .stream, .{ .requested = &.{"a"} }, .on_access }) |mode| {
         var failure: diagnostics.Failure = undefined;
         failure.reset(.get);
         try std.testing.expectError(error.Io, main.index_format.loadIndex(allocator, io, fasta_path, .automatic, mode, &failure));
@@ -3185,10 +3175,9 @@ test "[edge] - [fai loader]: accepts long decimal fields and ignored extra colum
     defer full.deinit();
     var selected = try support.loadIndex(allocator, io, paths.fasta_path, .{ .requested = &.{ "a", "b", "missing" } });
     defer selected.deinit();
-    try std.testing.expectEqual(@as(usize, 2), selected.records.len());
+    try std.testing.expectEqual(null, selected.lookupName("missing"));
     try std.testing.expectEqualStrings("a", try nameAt(&selected, 0));
     try std.testing.expectEqualStrings("b", try nameAt(&selected, 1));
-    try std.testing.expectEqual(full.records.len(), selected.records.len());
     for (0..full.records.len()) |i| {
         const actual = try recordAt(&selected, i);
         const expected = try recordAt(&full, i);
@@ -3212,7 +3201,6 @@ test "[regression] - [fai loader]: empty numeric columns never shift later value
         "seq1\t4\t6\t4\t\t5",
     };
     const modes = [_]LoadMode{
-        .catalog,
         .{ .requested = &.{"seq1"} },
         .stream,
     };
@@ -3252,7 +3240,7 @@ test "[regression] - [fai loader]: long rows preserve empty numeric columns" {
             defer allocator.free(paths.fai_path);
             defer std.Io.Dir.cwd().deleteFile(io, paths.fasta_path) catch {};
             defer std.Io.Dir.cwd().deleteFile(io, paths.fai_path) catch {};
-            for ([_]LoadMode{ .catalog, .{ .requested = &.{"a"} }, .{ .requested = &.{"missing"} } }) |mode| {
+            for ([_]LoadMode{ .{ .requested = &.{"a"} }, .{ .requested = &.{"missing"} } }) |mode| {
                 try expectLoadFailure(allocator, paths.fasta_path, mode, .@"index.fai.field_missing");
             }
         }
@@ -3332,7 +3320,7 @@ test "[failure] - [index diagnostics]: FAI fields retain original rows and byte 
         const paths = try writeFastaAndFai(allocator, "fai-diagnostic-fields", ">seq1\nACGT\n", text);
         defer std.Io.Dir.cwd().deleteFile(io, paths.fasta_path) catch {};
         defer std.Io.Dir.cwd().deleteFile(io, paths.fai_path) catch {};
-        for ([_]LoadMode{ .catalog, .stream }) |mode| {
+        for ([_]LoadMode{.stream}) |mode| {
             var failure: diagnostics.Failure = undefined;
             try expectIndexLoadCode(allocator, paths.fasta_path, mode, case.code, &failure);
             const primary = failure.primary().?;
@@ -3376,7 +3364,7 @@ test "[failure] - [index diagnostics]: FAI sequence extents retain wide products
         defer allocator.free(paths.fai_path);
         defer std.Io.Dir.cwd().deleteFile(io, paths.fasta_path) catch {};
         defer std.Io.Dir.cwd().deleteFile(io, paths.fai_path) catch {};
-        for ([_]LoadMode{ .catalog, .{ .requested = &.{"a"} }, .stream }) |mode| {
+        for ([_]LoadMode{ .{ .requested = &.{"a"} }, .stream }) |mode| {
             var failure: diagnostics.Failure = undefined;
             try expectIndexLoadCode(allocator, paths.fasta_path, mode, .@"index.sequence_span_out_of_bounds", &failure);
             const facts = failure.primary().?.details.@"index.sequence_span_out_of_bounds";
@@ -3402,7 +3390,7 @@ test "[failure] - [index diagnostics]: long FAI fields retain original lengths a
         defer std.Io.Dir.cwd().deleteFile(io, paths.fasta_path) catch {};
         defer std.Io.Dir.cwd().deleteFile(io, paths.fai_path) catch {};
         const code: diagnostics.Code = if (invalid_byte) .@"index.fai.invalid_integer" else .@"index.fai.integer_out_of_range";
-        for ([_]LoadMode{ .catalog, .stream, .{ .requested = &.{"missing"} }, .{ .requested = &.{"a"} } }) |mode| {
+        for ([_]LoadMode{ .stream, .{ .requested = &.{"missing"} }, .{ .requested = &.{"a"} } }) |mode| {
             var failure: diagnostics.Failure = undefined;
             try expectIndexLoadCode(allocator, paths.fasta_path, mode, code, &failure);
             const primary = failure.primary().?;
@@ -3767,7 +3755,7 @@ test "[failure] - [index loader]: a FIFO in place of a sidecar fails without wai
         const sidecar = try std.fmt.allocPrintSentinel(allocator, "{s}.{s}", .{ fasta_path, case.suffix }, 0);
         try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.mknodat(std.os.linux.AT.FDCWD, sidecar, std.os.linux.S.IFIFO | 0o600, 0)));
         defer std.Io.Dir.cwd().deleteFile(io, sidecar) catch {};
-        for ([_]LoadMode{ .lookup_full_map, .catalog, .stream, .on_access }) |mode| {
+        for ([_]LoadMode{ .lookup_full_map, .stream, .on_access }) |mode| {
             try expectLoadFailure(std.testing.allocator, fasta_path, mode, case.code);
         }
         try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "validate", "--index", fasta_path }, case.code);

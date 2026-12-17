@@ -306,7 +306,7 @@ const MAX_REQUEST_NAME_BYTES = std.math.maxInt(u16);
 const REQUEST_LINE_READER_BUFFER_BYTES = MAX_REQUEST_NAME_BYTES + 4096;
 const ACTIVE_NAME_BYTES = 4 * 1024 * 1024;
 const MAX_ACTIVE_NAME_BYTES = ACTIVE_NAME_BYTES + MAX_REQUEST_NAME_BYTES;
-const PIPED_SHARE_OF_FAI = 64;
+const PIPED_SHARE_OF_FAI = 16;
 const NAMES_REQUEST_BATCH_SIZE = 65536;
 const BED_REQUEST_BATCH_SIZE = 4096;
 const TYPE_SAMPLE_BASES: u64 = 256;
@@ -1330,55 +1330,23 @@ const StreamRequestSource = union(enum) {
     },
 };
 
-const RequestedNames = struct {
-    allocator: std.mem.Allocator,
-    copies: std.heap.ArenaAllocator,
-    names: std.ArrayList([]const u8) = .empty,
-    set: std.StringHashMapUnmanaged(void) = .empty,
-
-    fn init(allocator: std.mem.Allocator) RequestedNames {
-        return .{ .allocator = allocator, .copies = std.heap.ArenaAllocator.init(allocator) };
+fn gatherNames(allocator: std.mem.Allocator, names: *index_format.NameSet, reader: *std.Io.Reader, source: StreamRequestSource) error{OutOfMemory}!bool {
+    var previous: ?usize = null;
+    while (true) {
+        const available = reader.buffered();
+        const line = if (std.mem.findScalar(u8, available, '\n')) |end| buffered: {
+            reader.toss(end + 1);
+            break :buffered available[0..end];
+        } else (reader.takeDelimiter('\n') catch return false) orelse return true;
+        const name = switch (source) {
+            .names => bed_parser.requestText(line) orelse continue,
+            .bed => bed_parser.requestChrom(line) orelse continue,
+        };
+        if (name.len > MAX_REQUEST_NAME_BYTES) return false;
+        if (previous) |ordinal| if (std.mem.eql(u8, names.nameAt(ordinal), name)) continue;
+        previous = try names.add(allocator, name);
     }
-
-    fn deinit(self: *RequestedNames) void {
-        self.set.deinit(self.allocator);
-        self.names.deinit(self.allocator);
-        self.copies.deinit();
-    }
-
-    fn collect(self: *RequestedNames, reader: *std.Io.Reader, source: StreamRequestSource, stable_input: bool) !bool {
-        const allocator = self.allocator;
-        if (stable_input) {
-            const lines = 1 + std.mem.count(u8, reader.buffered(), "\n");
-            try self.set.ensureTotalCapacity(allocator, @intCast(lines));
-            try self.names.ensureTotalCapacityPrecise(allocator, lines);
-        }
-        var previous_name: ?[]const u8 = null;
-        while (true) {
-            const available = reader.buffered();
-            const line = if (std.mem.findScalar(u8, available, '\n')) |end| buffered: {
-                reader.toss(end + 1);
-                break :buffered available[0..end];
-            } else (reader.takeDelimiter('\n') catch return false) orelse return true;
-            const name = switch (source) {
-                .names => bed_parser.requestText(line) orelse continue,
-                .bed => bed_parser.requestChrom(line) orelse continue,
-            };
-            if (name.len > MAX_REQUEST_NAME_BYTES) return false;
-            if (previous_name) |previous| {
-                if (std.mem.eql(u8, previous, name)) continue;
-            }
-            if (self.set.getKey(name)) |existing| {
-                previous_name = existing;
-                continue;
-            }
-            const owned = if (stable_input) name else try self.copies.allocator().dupe(u8, name);
-            try self.set.put(allocator, owned, {});
-            try self.names.append(allocator, owned);
-            previous_name = owned;
-        }
-    }
-};
+}
 
 const SeekableRequest = struct {
     file: std.Io.File,
@@ -1555,8 +1523,8 @@ fn runFileGet(backing_allocator: std.mem.Allocator, io: std.Io, fasta_path: []co
     const request_file = openSeekableRequest(io, request_path);
     defer if (request_file) |opened| opened.file.close(io);
     const request_buffer = &buffers.request;
-    const has_zfi = sidecarBytes(io, fasta_path, ".zfi") != null;
-    const fai_bytes = if (request_file == null and !has_zfi) sidecarBytes(io, fasta_path, ".fai") else null;
+    const has_zfi = index_format.sidecarBytes(io, fasta_path, ".zfi") != null;
+    const fai_bytes = if (request_file == null and !has_zfi) index_format.sidecarBytes(io, fasta_path, ".fai") else null;
     const pipe_buffer: []u8 = if (fai_bytes) |bytes| backing_allocator.alloc(u8, @intCast(@max(request_buffer.len, bytes / PIPED_SHARE_OF_FAI))) catch &.{} else &.{};
     defer backing_allocator.free(pipe_buffer);
     const is_stdin = std.mem.eql(u8, request_path, "-");
@@ -1571,15 +1539,15 @@ fn runFileGet(backing_allocator: std.mem.Allocator, io: std.Io, fasta_path: []co
         break :buffered request_buffer[0..size];
     } else if (request_reader) |*reader| readToEnd(&reader.interface) else null;
     var small_reader = std.Io.Reader.fixed(buffered_requests orelse &.{});
-    var requested = RequestedNames.init(backing_allocator);
-    defer requested.deinit();
+    var names = index_format.NameSet{};
+    defer names.deinit(backing_allocator);
     var idx = load: {
         const load_mode: index_format.LoadMode = if (!has_zfi and (request_file != null or buffered_requests != null)) matched: {
             const reader = if (buffered_requests != null) &small_reader else &request_reader.?.interface;
-            const complete = requested.collect(reader, source, buffered_requests != null) catch return diag.oom(.request_collection);
+            const complete = gatherNames(backing_allocator, &names, reader, source) catch return diag.oom(.request_collection);
             if (!complete) break :matched .lookup_full_map;
             if (buffered_requests == null) diag.lookup_scope = .retained_matches;
-            break :matched .{ .requested = requested.names.items };
+            break :matched .{ .gathered = &names };
         } else .lookup_full_map;
         break :load try index_format.loadIndex(backing_allocator, io, fasta_path, .automatic, load_mode, diag.failure);
     };
@@ -1591,13 +1559,6 @@ fn runFileGet(backing_allocator: std.mem.Allocator, io: std.Io, fasta_path: []co
         request_reader = null;
     } else if (request_file) |opened| request_reader = opened.file.reader(io, request_buffer);
     return emitGet(backing_allocator, io, &idx, options, &.{}, request_file, if (buffered_requests != null) &small_reader else if (request_reader) |*reader| &reader.interface else null, if (request_reader) |*reader| reader else null, diag, buffers);
-}
-
-noinline fn sidecarBytes(io: std.Io, fasta_path: []const u8, suffix: []const u8) ?u64 {
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buffer, "{s}{s}", .{ fasta_path, suffix }) catch return null;
-    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
-    return stat.size;
 }
 
 fn readToEnd(reader: *std.Io.Reader) ?[]const u8 {
@@ -1649,17 +1610,17 @@ fn loadTestIndex(test_io: std.Io, fasta_path: []const u8) diagnostics.Error!Load
     return index_format.loadIndex(std.testing.allocator, test_io, fasta_path, .automatic, .on_access, &failure);
 }
 
-fn collectNamesForAllocationCheck(allocator: std.mem.Allocator, stable_input: bool) !void {
-    var requested = RequestedNames.init(allocator);
-    defer requested.deinit();
+fn gatherNamesForAllocationCheck(allocator: std.mem.Allocator) !void {
+    var names = index_format.NameSet{};
+    defer names.deinit(allocator);
     var buffer: [8192]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try writer.writeAll("# skip\na\nb\na\ncolon:name\na\n");
     for (0..300) |i| try writer.print("name{d}\n", .{i});
     var reader = std.Io.Reader.fixed(writer.buffered());
-    try std.testing.expect(try requested.collect(&reader, .{ .names = .{} }, stable_input));
-    try std.testing.expectEqual(@as(usize, 303), requested.names.items.len);
-    try std.testing.expectEqualStrings("name299", requested.names.items[302]);
+    try std.testing.expect(try gatherNames(allocator, &names, &reader, .{ .names = .{} }));
+    try std.testing.expectEqual(@as(usize, 303), names.count());
+    try std.testing.expectEqualStrings("name299", names.nameAt(302));
 }
 
 fn checkGetRequestAllocations(allocator: std.mem.Allocator) !void {
@@ -1694,9 +1655,7 @@ test "[unit] - [get regions]: range bounds are ASCII digits only" {
 }
 
 test "[failure] - [get requests]: releases partial collection" {
-    for ([_]bool{ false, true }) |stable_input| {
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, collectNamesForAllocationCheck, .{stable_input});
-    }
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, gatherNamesForAllocationCheck, .{});
 }
 
 test "[unit] - [get extraction]: shares a read across overlap and small gaps in either order" {
