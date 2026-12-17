@@ -4046,6 +4046,12 @@ test "[property] - [zfi name table]: every lookup returns the first record with 
         }
         var file = try ZfiFile.create(allocator, "zfi-name-table", fasta.items);
         defer file.remove();
+        var taken: usize = 0;
+        var blocks = std.mem.window(u8, file.section("NAME").?, 512, 512);
+        while (blocks.next()) |block| for (std.mem.bytesAsSlice(u32, block[8..])) |slot| {
+            taken += @intFromBool(slot != 0);
+        };
+        try std.testing.expectEqual(first.count(), taken);
         for (load_modes[0..2]) |mode| {
             var loaded = try support.loadIndex(std.testing.allocator, io, file.fasta_path, mode);
             defer loaded.deinit();
@@ -4164,44 +4170,52 @@ test "[property] - [zfi name table]: claims agree with one lookup at a time" {
     }
 }
 
-test "[edge] - [zfi name table]: names that share every bit the table keeps are told apart by their headers" {
+test "[edge] - [zfi name table]: names that share every bit the table keeps, or their whole hash, are told apart by their headers" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const twins = [_][]const u8{ "n27665", "n143839" };
-    const kept = [_]u64{ NameTable.hash(twins[0]), NameTable.hash(twins[1]) };
-    try std.testing.expect(kept[0] != kept[1] and kept[0] >> 62 == kept[1] >> 62 and kept[0] << 34 == kept[1] << 34);
-    const eight = ">n27665\nAAAAAAAA\n";
-    const four = ">n143839\nCCCC\n";
-    for ([_][]const u8{ eight ++ four ++ ">z\nGG\n", four ++ eight ++ ">z\nGG\n" }, [_][2]u32{ .{ 0, 1 }, .{ 1, 0 } }) |data, ordinals| {
-        var file = try ZfiFile.create(allocator, "zfi-twins", data);
-        defer file.remove();
-        for (load_modes[0..2]) |mode| {
-            var index = try support.loadIndex(std.testing.allocator, io, file.fasta_path, mode);
-            defer index.deinit();
-            for (twins, ordinals) |name, ordinal| try std.testing.expectEqual(@as(?usize, ordinal), try findName(&index, name));
-            var owners: [2]u32 = .{ 0, 1 };
-            var claims: [2]main.index_format.NameClaim = @splat(.{});
-            var buffer: [8192]u8 = undefined;
-            try index.claimNames(allocator, &twins, &owners, &claims, &buffer);
-            for (twins, &claims, ordinals) |name, *claim, ordinal| {
-                try std.testing.expectEqual(.by_hash, claim.state);
-                try std.testing.expectEqual(@as(u32, 0), claim.ordinal);
-                var failure: diagnostics.Failure = undefined;
-                failure.reset(.get);
-                try index.settleClaim(claim, name, "", 0, &failure);
-                try std.testing.expectEqual(.proven, claim.state);
-                try std.testing.expectEqual(ordinal, claim.ordinal);
+    inline for (.{ .{ "n27665", "n143839" }, .{ "XDB0Y33", "ES1RJMDY" } }, .{ false, true }) |names, same_hash| {
+        const twins = [_][]const u8{ names[0], names[1] };
+        const kept = [_]u64{ NameTable.hash(twins[0]), NameTable.hash(twins[1]) };
+        try std.testing.expect((kept[0] == kept[1]) == same_hash and kept[0] >> 62 == kept[1] >> 62 and kept[0] << 34 == kept[1] << 34);
+        const eight = ">" ++ names[0] ++ "\nAAAAAAAA\n";
+        const four = ">" ++ names[1] ++ "\nCCCC\n";
+        for ([_][]const u8{ eight ++ four ++ ">z\nGG\n", four ++ eight ++ ">z\nGG\n" }, [_][2]u32{ .{ 0, 1 }, .{ 1, 0 } }) |data, ordinals| {
+            var file = try ZfiFile.create(allocator, "zfi-twins", data);
+            defer file.remove();
+            for (load_modes[0..2]) |mode| {
+                var index = try support.loadIndex(std.testing.allocator, io, file.fasta_path, mode);
+                defer index.deinit();
+                for (twins, ordinals) |name, ordinal| try std.testing.expectEqual(@as(?usize, ordinal), try findName(&index, name));
+                var owners: [2]u32 = .{ 0, 1 };
+                var claims: [2]main.index_format.NameClaim = @splat(.{});
+                var buffer: [8192]u8 = undefined;
+                try index.claimNames(allocator, &twins, &owners, &claims, &buffer);
+                for (twins, &claims, ordinals) |name, *claim, ordinal| {
+                    try std.testing.expectEqual(.by_hash, claim.state);
+                    try std.testing.expectEqual(@as(u32, 0), claim.ordinal);
+                    var failure: diagnostics.Failure = undefined;
+                    failure.reset(.get);
+                    try index.settleClaim(claim, name, "", 0, &failure);
+                    try std.testing.expectEqual(.proven, claim.state);
+                    try std.testing.expectEqual(ordinal, claim.ordinal);
+                }
             }
+
+            const rows = (names[1] ++ "\t0\t2\n") ** 20 ++ (names[0] ++ "\t5\t8\n") ** 20 ++ (names[1] ++ "\t2\t4\n") ** 3;
+            const bed = try std.fmt.allocPrint(allocator, "{s}.bed", .{file.fasta_path});
+            defer std.Io.Dir.cwd().deleteFile(io, bed) catch {};
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bed, .data = rows });
+            try support.expectCliSuccess(allocator, &.{ ZFASTA_BIN, "get", file.fasta_path, "--bed", bed }, (">" ++ names[1] ++ ":1-2\nCC\n") ** 20 ++ (">" ++ names[0] ++ ":6-8\nAAA\n") ** 20 ++ (">" ++ names[1] ++ ":3-4\nCC\n") ** 3);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bed, .data = "z\t0\t1\n" ** 2 ++ names[1] ++ "\t5\t7\n" ++ rows ++ "absent\t0\t1\n" });
+            try support.expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", file.fasta_path, "--bed", bed }, 1, try std.fmt.allocPrint(allocator, "error [request.start_after_sequence] get: {s}:3 request=3: Request start exceeds the indexed sequence length. start=6 sequence_length=4\nhint: Choose a start inside the record.\n", .{try support.textLabel(allocator, bed)}));
         }
 
-        const rows = "n143839\t0\t2\n" ** 20 ++ "n27665\t5\t8\n" ** 20 ++ "n143839\t2\t4\n" ** 3;
-        const bed = try std.fmt.allocPrint(allocator, "{s}.bed", .{file.fasta_path});
-        defer std.Io.Dir.cwd().deleteFile(io, bed) catch {};
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bed, .data = rows });
-        try support.expectCliSuccess(allocator, &.{ ZFASTA_BIN, "get", file.fasta_path, "--bed", bed }, ">n143839:1-2\nCC\n" ** 20 ++ ">n27665:6-8\nAAA\n" ** 20 ++ ">n143839:3-4\nCC\n" ** 3);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bed, .data = "z\t0\t1\n" ** 2 ++ "n143839\t5\t7\n" ++ rows ++ "absent\t0\t1\n" });
-        try support.expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", file.fasta_path, "--bed", bed }, 1, try std.fmt.allocPrint(allocator, "error [request.start_after_sequence] get: {s}:3 request=3: Request start exceeds the indexed sequence length. start=6 sequence_length=4\nhint: Choose a start inside the record.\n", .{try support.textLabel(allocator, bed)}));
+        var alone = try ZfiFile.create(allocator, "zfi-one-twin", eight);
+        defer alone.remove();
+        var index = try support.loadIndex(std.testing.allocator, io, alone.fasta_path, .on_access);
+        defer index.deinit();
+        try std.testing.expectEqual(null, try findName(&index, twins[1]));
     }
 }
 

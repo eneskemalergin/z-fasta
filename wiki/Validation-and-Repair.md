@@ -239,7 +239,7 @@ A hash that comes up twice is only a suspicion. `validate` then reads the file a
 
 A pipe cannot be read twice. From there `validate` keeps the names themselves, and its memory grows with their number. With `--index`, checking the table of names of a `.zfi` adds a third of a byte for each record.
 
-`--max-name-memory BYTES` caps that part. When the cap is reached, the search for repeated names stops, every other check still finishes, and the report says it is incomplete. A file needs a cap of at least 1 MiB, and with 10 MiB or more it is reached only when hundreds of thousands of names are repeated. A cap as small as this one stops the search at once:
+`--max-name-memory BYTES` caps that part. When the cap is reached, the search for repeated names stops, and with it the check of a `.zfi`'s table of names, which has to know the repeats. Every other check still finishes, and the report says it is incomplete. A file needs a cap of at least 1 MiB, and with 10 MiB or more it is reached only when hundreds of thousands of names are repeated. A cap as small as this one stops the search at once:
 
 ```console
 $ z-fasta validate --max-name-memory 100 messy.fa > report.txt

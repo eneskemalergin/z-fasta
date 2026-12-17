@@ -5,9 +5,9 @@
 Decodes the records and side tables of a version 3 .zfi, reads each name in the
 FASTA where the index puts the record's header, and compares them with the .fai
 truth beside FASTA, or with a scan of FASTA when no .fai can describe it. The
-name table must lead to each record once, the letters must add up to the bases,
-and each run of N must be one in the FASTA, with none left out. Prints accept,
-or "wrong: " and the first difference.
+name table must hold the first record of each name, once, the letters must add up
+to the bases, and each run of N must be one in the FASTA, with none left out.
+Prints accept, or "wrong: " and the first difference.
 """
 
 import mmap
@@ -65,10 +65,10 @@ def records(parts, text):
             yield name[1], length, header + low(shape, 16), bases, bases + 1 + (b >> 54 & 1)
 
 
-def named(table, count):
-    """Whether the slots of a name table hold each record's number once."""
-    ordinals = (low(slot, count.bit_length()) for at in range(0, len(table), 512) for slot, in struct.iter_unpack("<I", table[at + 8 : at + 512]))
-    return sorted(filter(None, ordinals)) == list(range(1, count + 1))
+def numbers(table, count):
+    """The record numbers in the slots of a name table, ascending."""
+    slots = (slot for at in range(0, len(table), 512) for slot, in struct.iter_unpack("<I", table[at + 8 : at + 512]))
+    return sorted(filter(None, (low(slot, count.bit_length()) for slot in slots)))
 
 
 def cut(text, record, start, end):
@@ -134,17 +134,19 @@ def main(index, fasta):
     parts, truth = sections(data), Path(f"{fasta}.fai")
     letters = {word >> 56: low(word, 56) for word, in struct.iter_unpack("<Q", parts[b"LETT"][16:])}
     runs, bases, ns = deque(struct.iter_unpack("<QII", parts.get(b"NRUN", bytes(8))[8:])), 0, 0
+    first = {}
     with open(fasta, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as text:
         for at, (got, want) in enumerate(zip_longest(records(parts, text), described(truth) if truth.exists() else scanned(fasta))):
             if not same(got, want):
                 return f"wrong: record {at + 1}"
+            first.setdefault(got[0], at + 1)
             bases += got[1]
             while runs and runs[0][1] == at:
                 start, _, size = runs.popleft()
                 if not is_run(text, got, start, size):
                     return f"wrong: a run of N in record {at + 1}"
                 ns += size
-    if len(parts[b"RECS"]) != 16 * count or not named(parts[b"NAME"], count):
+    if len(parts[b"RECS"]) != 16 * count or numbers(parts[b"NAME"], count) != list(first.values()):
         return "wrong: the name table"
     if sum(letters.values()) != bases:
         return "wrong: the letters"

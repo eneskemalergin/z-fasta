@@ -193,6 +193,12 @@ if [[ -x "$bench/../zig-out/bin/z-fasta" ]]; then
     # A length changed in two bytes, which keeps the record's check right.
     python3 -I -c 'import sys; d = bytearray(open(sys.argv[1], "rb").read()); at = 48 + 16 * d[24]; d[at] ^= 1; d[at + 1] ^= 1; open(sys.argv[1], "wb").write(d)' "$work/bin/l.fa.zfi"
     [[ "$(python3 -I "$bench/lib/zfi.py" "$work/bin/l.fa.zfi" "$fa")" == 'wrong: record 1' ]] || fail 'zfi: a changed length'
+    # A repeated name has the slot of its first record, and an empty slot in its place is a fault.
+    printf '>b\nAC\n>a\nG\n>b\nT\n' >"$work/bin/r.fa"
+    "$bench/../zig-out/bin/z-fasta" index "$work/bin/r.fa" >/dev/null 2>&1
+    [[ "$(python3 -I "$bench/lib/zfi.py" "$work/bin/r.fa.zfi" "$work/bin/r.fa")" == accept ]] || fail 'zfi: a repeated name'
+    python3 -I -c 'import sys; d = bytearray(open(sys.argv[1], "rb").read()); at = 32 + 16 * d[24] + 8 + 48 + 8; d[at : at + 16] = bytes(16); open(sys.argv[1], "wb").write(d)' "$work/bin/r.fa.zfi"
+    [[ "$(python3 -I "$bench/lib/zfi.py" "$work/bin/r.fa.zfi" "$work/bin/r.fa")" == 'wrong: the name table' ]] || fail 'zfi: a missing name'
     # Every option of validate on eighty proteins, and with a tool that drops --strict.
     awk 'BEGIN { srand(1); for (i = 0; i < 80; i++) { printf ">sp|P%d|X_HUMAN protein %d\n", i, i; for (l = 0; l < 4; l++) { s = ""; for (j = 0; j < 60; j++) s = s substr("ACDEFGHIKLMNPQRSTVWY", 1 + int(rand() * 20), 1); print s } } }' >"$work/bin/p.fa"
     OUT="$work/bin/p.fa.fai" awk -f "$bench/lib/corpus/fai.awk" <"$work/bin/p.fa" >/dev/null

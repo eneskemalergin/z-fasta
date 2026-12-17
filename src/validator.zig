@@ -2,12 +2,12 @@
 //! writes the repaired copy during the same pass. Rules follow `fasta.zig`, but a line that starts
 //! with `;` is a comment unless a custom alphabet holds `;`. A line ends at LF or CRLF. Each code
 //! keeps an exact count, its records, and its first occurrence. The first 65,536 names of a file
-//! are compared as they come; of more only the hashes are kept, and when one comes up twice, the
-//! file is read again to compare the names behind it. A stream keeps every name. The alphabet comes
-//! from the first 100,000 symbols unless set. `--fix` refuses content it cannot keep and publishes
-//! atomically, from an unchanged file only; after a failed `repair` the caller discards the output.
-//! `--index` runs `index`'s scanner on the same windows and compares a `.zfi` in file order, a
-//! `.fai` by name. Neither `Pair` nor `Scan` may move once it is set up.
+//! are compared as they come; of more only the hashes are kept. If one repeats there, or beside a
+//! name table that differs, a second read compares the names behind it. A stream keeps every name.
+//! The alphabet comes from the first 100,000 symbols unless set. `--fix` refuses content it cannot
+//! keep and publishes atomically, from an unchanged file only; after a failed `repair` the caller
+//! discards the output. `--index` runs `index`'s scanner on the same windows and compares a `.zfi`
+//! in file order, a `.fai` by name. Neither `Pair` nor `Scan` may move once it is set up.
 
 const std = @import("std");
 
@@ -438,10 +438,13 @@ fn scan(allocator: std.mem.Allocator, source: *std.Io.Reader, buffer: []u8, name
     var hashed = state.hashed orelse return;
     state.hashed = null;
     defer hashed.deinit();
-    if (state.names != .stopped) return;
+    const is_settled = pair == null or pair.?.name_table == null or (namesTellRepeats(report) and report.finding(.@"pair.section_mismatch").occurrences == 0);
+    if (state.names != .stopped and is_settled) return;
     errdefer report.completion = .interrupted;
     const repeated = hashed.findRepeated() catch |err| return state.hashingFailed(err);
     if (repeated.len == 0) return;
+    var seen = std.DynamicBitSetUnmanaged.initEmpty(allocator, repeated.len) catch return state.outOfMemoryAt(.dedup_table, .{ .source = .fasta });
+    defer seen.deinit(allocator);
 
     var second_pair: Pair = undefined;
     if (pair) |first| {
@@ -453,9 +456,13 @@ fn scan(allocator: std.mem.Allocator, source: *std.Io.Reader, buffer: []u8, name
     var second_reader = names.?.file.reader(names.?.io, &.{});
     state.deinit();
     report.* = .{ .alphabet = alphabetPolicy(rules, 0, 0) };
-    state.init(allocator, rules, report, null, failure, names, if (pair != null) &second_pair else null, repeated);
+    state.init(allocator, rules, report, null, failure, names, if (pair != null) &second_pair else null, .{ .hashes = repeated, .seen = seen });
     try state.readAll(&second_reader.interface, buffer);
     report.copy = copy;
+}
+
+fn namesTellRepeats(report: *const Report) bool {
+    return report.finding(.@"fasta.duplicate_identifier").occurrences == 0 or report.finding(.@"fasta.empty_record").occurrences == 0;
 }
 
 const LineEnding = enum { lf, crlf };
@@ -488,6 +495,7 @@ const Record = struct {
     has_error: bool = false,
     has_warning: bool = false,
     duplicate: bool = false,
+    repeated_hash: ?usize = null,
 };
 
 const Line = struct {
@@ -625,6 +633,7 @@ const Pair = struct {
     taken_in_order: usize = 0,
     matched: u64 = 0,
     omitted: u64 = 0,
+    has_unnamed: bool = false,
 
     const Lookup = struct {
         index: index_format.LoadedIndex,
@@ -695,10 +704,10 @@ const Pair = struct {
         return if (self.stream.index.source == .zfi) .zfi else .fai;
     }
 
-    fn associate(self: *Pair, name: []const u8, duplicate: bool) diagnostics.Error!Association {
+    fn associate(self: *Pair, name: []const u8, repeats: bool) diagnostics.Error!Association {
         if (self.name_table) |*table| {
             const entry = try self.stream.next() orelse return .missing;
-            table.insert(name);
+            table.take(name, repeats);
             return .{ .entry = entry.record };
         }
         if (self.lookup == null) {
@@ -710,7 +719,7 @@ const Pair = struct {
                     return .{ .entry = head.record };
                 }
             }
-            if (duplicate) return .omitted;
+            if (repeats) return .omitted;
             try self.buildLookup();
         }
         const lookup = &self.lookup.?;
@@ -759,6 +768,8 @@ fn sideTableDifference(indexed: []const LineRun, observed: []const LineRun) ?dia
     return .{ .indexed_entries = indexed.len, .observed_entries = observed.len, .entry = same + 1 };
 }
 
+const Repeated = struct { hashes: []const u64, seen: std.DynamicBitSetUnmanaged };
+
 const Scan = struct {
     allocator: std.mem.Allocator,
     rules: Rules,
@@ -767,7 +778,7 @@ const Scan = struct {
     failure: *diagnostics.Failure,
     names: union(enum) { source: SourceNames, copied: PackedNames, stopped },
     hashed: ?fasta.HashedNames = null,
-    repeated: ?[]const u64 = null,
+    repeated: ?Repeated = null,
     budget: ?NameBudget = null,
     name_buf: std.ArrayList(u8) = .empty,
     first_duplicate: ?[]u8 = null,
@@ -799,7 +810,7 @@ const Scan = struct {
     window: []const u8 = &.{},
     window_base: u64 = 0,
 
-    fn init(self: *Scan, allocator: std.mem.Allocator, rules: Rules, report: *Report, rewrite: ?*Rewrite, failure: *diagnostics.Failure, file: ?NameSource, pair: ?*Pair, repeated: ?[]const u64) void {
+    fn init(self: *Scan, allocator: std.mem.Allocator, rules: Rules, report: *Report, rewrite: ?*Rewrite, failure: *diagnostics.Failure, file: ?NameSource, pair: ?*Pair, repeated: ?Repeated) void {
         const alphabets: [2][256]bool = if (rules.custom_alphabet) |custom|
             .{ buildAlphabet(custom), buildAlphabet(custom) }
         else switch (rules.alphabet) {
@@ -1311,12 +1322,12 @@ const Scan = struct {
     }
 
     fn takeName(self: *Scan, identifier: []const u8) diagnostics.Error!void {
-        const hash = fasta.hashName(identifier);
+        const hash = index_format.NameTable.hash(identifier);
         if (self.hashed) |*hashed| {
             if (hashed.hashes.items.len == COMPARED_NAMES) self.stopNames();
             hashed.add(hash) catch |err| return self.hashingFailed(err);
         }
-        if (self.repeated) |repeated| if (std.sort.binarySearch(u64, repeated, hash, orderOf) == null) return;
+        if (self.repeated) |repeated| self.record.repeated_hash = std.sort.binarySearch(u64, repeated.hashes, hash, orderOf) orelse return;
         switch (self.names) {
             .stopped => {},
             .source => |*set| self.pending_name = set.prefetch(hash),
@@ -1508,7 +1519,8 @@ const Scan = struct {
             var letters = index_format.EncodedLetters{};
             letters.encode(pair.letters.?.finish());
             const n_runs = if (pair.letters.?.n_runs) |runs| std.mem.sliceAsBytes(runs.items) else null;
-            self.countSectionFinding(.name_table, try pair.stream.nameTableDifference(table));
+            const knows_repeats = self.hashed != null or self.repeated != null or (self.report.name_budget_stop == null and namesTellRepeats(self.report));
+            if (knows_repeats) self.countSectionFinding(.name_table, try pair.stream.nameTableDifference(table));
             self.countSectionFinding(.letters, try pair.stream.sectionDifference(.letters, letters.checkedBytes()));
             self.countSectionFinding(.n_runs, try pair.stream.sectionDifference(.n_runs, n_runs));
         }
@@ -1534,7 +1546,8 @@ const Scan = struct {
         const pair = self.pair.?;
         const current = self.record.ordinal != 0 and self.record.header.offset == record.header_offset;
         const at: diagnostics.Reference = if (current) self.inRecord(self.record.header) else .{ .source = .fasta, .location = .{ .offset = record.header_offset } };
-        const entry = switch (try pair.associate(record.name, current and self.record.duplicate)) {
+        const repeats = if (pair.name_table == null) current and self.record.duplicate else self.hasSlot(record.name, current);
+        const entry = switch (try pair.associate(record.name, repeats)) {
             .entry => |entry| entry,
             .omitted => {
                 pair.omitted += 1;
@@ -1559,6 +1572,18 @@ const Scan = struct {
         } else if (indexed_layout == .side_table) {
             if (sideTableDifference(entry.side_table, side_table)) |mismatch| self.count(.{ .@"pair.side_table_mismatch" = mismatch }, at);
         }
+    }
+
+    fn hasSlot(self: *Scan, name: []const u8, current: bool) bool {
+        const pair = self.pair.?;
+        if (name.len == 0) {
+            defer pair.has_unnamed = true;
+            return pair.has_unnamed;
+        }
+        if (!current) return false;
+        const place = self.record.repeated_hash orelse return self.record.duplicate;
+        defer self.repeated.?.seen.set(place);
+        return self.repeated.?.seen.isSet(place);
     }
 
     fn pairFailed(self: *Scan, err: anyerror) diagnostics.Error {

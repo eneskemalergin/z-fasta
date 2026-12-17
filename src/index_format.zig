@@ -2,12 +2,12 @@
 //! `.zfi` wins, else the `.fai`, unless one is selected. A `.zfi` fails when its stored FASTA size
 //! or mtime differs, a `.fai` when it is older than the FASTA. `.zfi` version 3 is little-endian: a
 //! checked header that lists the sections, 16-byte records, side tables, name table, letters, and
-//! runs of N. It stores no names: a table entry is a claim, and only the header line in the FASTA
-//! proves it. Slot placement is part of the format and depends only on which slots are taken, so a
-//! `Digest` checks a table without its entries. A name read in the FASTA lasts until the next
-//! lookup; records and side tables last until `LoadedIndex.deinit`, which releases the FASTA too,
-//! and in an `EntryStream` until the next entry. Loaders never reset the `Failure`; an open
-//! `EntryStream` must not move. `Zfi.facts` is inline: 48 bytes are slow to hand back.
+//! runs of N. It stores no names: a slot is a claim that only the header line in the FASTA proves,
+//! and only the first record of a name hash has one. Its place depends only on which slots are
+//! taken, so a `Digest` checks a table without its entries. A name read in the FASTA lasts until
+//! the next lookup; records and side tables last until `LoadedIndex.deinit`, which releases the
+//! FASTA too, and in an `EntryStream` until the next entry. Loaders never reset the `Failure`; an
+//! open `EntryStream` must not move. `Zfi.facts` is inline: 48 bytes are slow to hand back.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -330,7 +330,7 @@ pub const NameTable = struct {
         }
     };
 
-    pub const PARTS = 128;
+    pub const PARTS = 256;
 
     pub fn partOf(name_hash: u64) u8 {
         return @intCast(name_hash >> 64 - std.math.log2(PARTS));
@@ -343,76 +343,103 @@ pub const NameTable = struct {
     pub const Name = extern struct { hash: u64 align(2), step: u16 };
 
     pub const PartBuilder = struct {
-        builder: Builder,
-        room: []u32,
+        allocator: std.mem.Allocator,
+        record_count: u64,
         slots: u64,
+        room: []u32,
+        hashes: []u64,
+        part: []u32 = &.{},
         first: u64 = 0,
-        incoming: std.ArrayList(u32) = .empty,
+        first_empty: usize = 0,
+        incoming: std.ArrayList(Carried) = .empty,
         placed: usize = 0,
-        outgoing: std.ArrayList(u32) = .empty,
-        is_full: bool = false,
+        outgoing: std.ArrayList(Carried) = .empty,
+        handed_on: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+        pub const Carried = extern struct { name_hash: u64 align(4), ordinal: u32 };
 
         pub fn init(allocator: std.mem.Allocator, record_count: u64) error{OutOfMemory}!PartBuilder {
             const slots = slotCount(record_count);
-            const room = try allocator.alloc(u32, std.math.cast(usize, slots / PARTS + 1) orelse return error.OutOfMemory);
-            return .{ .builder = .{ .slots = room, .ordinal_bits = ordinalBits(record_count), .allocator = allocator }, .room = room, .slots = slots };
+            const longest = std.math.cast(usize, slots / PARTS + 1) orelse return error.OutOfMemory;
+            const room = try allocator.alloc(u32, longest);
+            errdefer allocator.free(room);
+            return .{ .allocator = allocator, .record_count = record_count, .slots = slots, .room = room, .hashes = try allocator.alloc(u64, longest) };
         }
 
         pub fn deinit(self: *PartBuilder) void {
-            const allocator = self.builder.allocator;
-            if (self.builder.next) |next| allocator.free(next);
-            allocator.free(self.room);
-            self.incoming.deinit(allocator);
-            self.outgoing.deinit(allocator);
+            self.allocator.free(self.room);
+            self.allocator.free(self.hashes);
+            self.incoming.deinit(self.allocator);
+            self.outgoing.deinit(self.allocator);
+            self.handed_on.deinit(self.allocator);
         }
 
         pub fn begin(self: *PartBuilder, part: u64) void {
             self.first = partStart(part, self.slots);
-            self.builder.slots = self.room[0..@intCast(partStart(part + 1, self.slots) - self.first)];
-            clearSlots(self.builder.slots);
-            if (self.builder.next) |next| self.builder.allocator.free(next);
-            self.builder.next = null;
+            self.part = self.room[0..@intCast(partStart(part + 1, self.slots) - self.first)];
+            clearSlots(self.part);
+            self.first_empty = 0;
             self.placed = 0;
-            self.is_full = false;
             self.outgoing.clearRetainingCapacity();
+            self.handed_on.clearRetainingCapacity();
         }
 
         pub fn add(self: *PartBuilder, first: u32, names: []const Name) error{OutOfMemory}!void {
-            const slots = self.builder.slots;
-            const all = self.slots;
-            const first_slot = self.first;
-            const ordinal_bits = self.builder.ordinal_bits;
             var ordinal = first;
             for (names) |name| {
-                const name_hash = name.hash;
                 ordinal += name.step;
-                if (self.placed != self.incoming.items.len) try self.placeBefore(ordinal);
-                const start = home(name_hash, all) - first_slot;
-                const entry = entryFor(name_hash, ordinal_bits, @as(u64, ordinal) + 1);
-                if (start < slots.len and slots[@intCast(start)] == 0) {
-                    slots[@intCast(start)] = entry;
-                } else if (self.is_full or start >= slots.len or !self.builder.placeFrom(@intCast(start), entry)) try self.outgoing.append(self.builder.allocator, entry);
+                while (self.placed != self.incoming.items.len and self.incoming.items[self.placed].ordinal < ordinal) try self.placeIncoming();
+                const start: usize = @intCast(home(name.hash, self.slots) - self.first);
+                const carried = Carried{ .name_hash = name.hash, .ordinal = ordinal };
+                if (start < self.part.len and self.part[start] == 0) self.put(start, carried) else try self.placeFirst(start, carried);
             }
         }
 
-        fn placeBefore(self: *PartBuilder, ordinal: u32) error{OutOfMemory}!void {
-            const mask = (@as(u64, 1) << self.builder.ordinal_bits) - 1;
-            while (self.placed != self.incoming.items.len and self.incoming.items[self.placed] & mask <= ordinal) try self.placeIncoming();
+        inline fn put(self: *PartBuilder, slot: usize, name: Carried) void {
+            self.part[slot] = entryFor(name.name_hash, ordinalBits(self.record_count), @as(u64, name.ordinal) + 1);
+            self.hashes[slot] = name.name_hash;
+        }
+
+        fn placeFirst(self: *PartBuilder, start: usize, name: Carried) error{OutOfMemory}!void {
+            const slot = self.slotFor(start, name.name_hash) orelse {
+                if (!(try self.handed_on.getOrPut(self.allocator, name.name_hash)).found_existing) try self.outgoing.append(self.allocator, name);
+                return;
+            };
+            if (self.part[slot] == 0) self.put(slot, name);
+        }
+
+        fn slotFor(self: *const PartBuilder, start: usize, name_hash: u64) ?usize {
+            const ordinals = (@as(u64, 1) << ordinalBits(self.record_count)) - 1;
+            const wanted = entryFor(name_hash, ordinalBits(self.record_count), 0);
+            var first = start;
+            inline for (.{ 8, 1 }) |width| {
+                const Slots = @Vector(width, u32);
+                while (first + width <= self.part.len) : (first += width) {
+                    const window: Slots = self.part[first..][0..width].*;
+                    const empty: @Int(.unsigned, width) = @bitCast(window == @as(Slots, @splat(0)));
+                    var alike: @Int(.unsigned, width) = @bitCast(window & @as(Slots, @splat(@truncate(~ordinals))) == @as(Slots, @splat(wanted)));
+                    if (empty != 0) alike &= (empty & -%empty) -% 1;
+                    while (alike != 0) : (alike &= alike - 1) {
+                        if (self.hashes[first + @ctz(alike)] == name_hash) return first + @ctz(alike);
+                    }
+                    if (empty != 0) return first + @ctz(empty);
+                }
+            }
+            return null;
         }
 
         fn placeIncoming(self: *PartBuilder) error{OutOfMemory}!void {
-            const entry = self.incoming.items[self.placed];
+            const name = self.incoming.items[self.placed];
             self.placed += 1;
-            if (!self.is_full and self.builder.placeFrom(0, entry)) return;
-            self.is_full = true;
-            try self.outgoing.append(self.builder.allocator, entry);
+            while (self.first_empty < self.part.len and self.part[self.first_empty] != 0) self.first_empty += 1;
+            if (self.first_empty == self.part.len) return self.outgoing.append(self.allocator, name);
+            self.put(self.first_empty, name);
         }
 
         pub fn finish(self: *PartBuilder) error{OutOfMemory}![]const u32 {
-            while (self.placed != self.incoming.items.len and !self.is_full) try self.placeIncoming();
-            try self.outgoing.appendSlice(self.builder.allocator, self.incoming.items[self.placed..]);
-            std.mem.swap(std.ArrayList(u32), &self.incoming, &self.outgoing);
-            return self.builder.slots;
+            while (self.placed != self.incoming.items.len) try self.placeIncoming();
+            std.mem.swap(std.ArrayList(Carried), &self.incoming, &self.outgoing);
+            return self.part;
         }
     };
 
@@ -439,10 +466,12 @@ pub const NameTable = struct {
             allocator.free(self.blocks);
         }
 
-        pub fn insert(self: *Digest, name: []const u8) void {
+        pub fn take(self: *Digest, name: []const u8, repeats: bool) void {
+            _ = self.finish();
+            self.count += 1;
+            if (repeats) return;
             const name_hash = hash(name);
             @prefetch(&self.blocks[@intCast(home(name_hash, self.slots) / BLOCK_SLOTS)], .{ .rw = .write });
-            if (self.waiting) |earlier| self.place(earlier);
             self.waiting = name_hash;
         }
 
@@ -464,7 +493,6 @@ pub const NameTable = struct {
             }
             const slot = @ctz(~taken);
             block.taken |= @as(u128, 1) << @intCast(slot);
-            self.count += 1;
             block.sum +%= share(slot, entryFor(name_hash, self.ordinal_bits, self.count));
         }
 
@@ -514,108 +542,22 @@ pub const NameTable = struct {
         return .{ .slot = slot };
     }
 
-    pub const Builder = struct {
-        slots: []u32,
-        ordinal_bits: u6,
-        allocator: std.mem.Allocator,
-        next: ?[]u32 = null,
-        count: u64 = 0,
-        queue: [QUEUE]u64 = undefined,
-        head: usize = 0,
-        queued: usize = 0,
-        const QUEUE = 16;
+    fn addFirst(slots: []u32, record_count: u64, name_hash: u64, name: []const u8, ordinal: usize, names: anytype) void {
+        const place = find(slots, record_count, name_hash, name, names);
+        if (place.ordinal == null) slots[place.slot] = entryFor(name_hash, ordinalBits(record_count), ordinal + 1);
+    }
 
-        pub fn init(allocator: std.mem.Allocator, record_count: u64) error{OutOfMemory}!Builder {
-            const slots = try allocator.alloc(u32, std.math.cast(usize, slotCount(record_count)) orelse return error.OutOfMemory);
-            clearSlots(slots);
-            return .{ .slots = slots, .ordinal_bits = ordinalBits(record_count), .allocator = allocator };
-        }
+    pub fn fill(slots: []u32, hashes: []const u64) void {
+        const Hashes = struct {
+            all: []const u64,
 
-        pub fn deinit(self: *Builder, allocator: std.mem.Allocator) void {
-            if (self.next) |next| allocator.free(next);
-            allocator.free(self.slots);
-        }
-
-        pub fn insertHash(self: *Builder, name_hash: u64) void {
-            @prefetch(&self.slots[@intCast(home(name_hash, self.slots.len))], .{ .rw = .write });
-            if (self.queued == QUEUE) {
-                self.place(self.queue[self.head]);
-                self.queue[self.head] = name_hash;
-                self.head = (self.head + 1) % QUEUE;
-            } else {
-                self.queue[self.queued] = name_hash;
-                self.queued += 1;
+            fn nameAt(self: @This(), ordinal: usize) []const u8 {
+                return std.mem.asBytes(&self.all[ordinal]);
             }
-        }
-
-        pub fn finish(self: *Builder) []u32 {
-            for (0..self.queued) |i| self.place(self.queue[(self.head + i) % QUEUE]);
-            self.head = 0;
-            self.queued = 0;
-            if (self.next) |next| self.allocator.free(next);
-            self.next = null;
-            return self.slots;
-        }
-
-        const DIRECT_WINDOWS = 4;
-        const LINKED_WALK_SLOTS = 1024;
-
-        fn place(self: *Builder, name_hash: u64) void {
-            std.debug.assert(self.count + 1 < self.slots.len);
-            self.count += 1;
-            const entry = entryFor(name_hash, self.ordinal_bits, self.count);
-            if (!self.placeFrom(@intCast(home(name_hash, self.slots.len)), entry)) std.debug.assert(self.placeFrom(0, entry));
-        }
-
-        fn placeFrom(self: *Builder, start: usize, entry: u32) bool {
-            var slot = start;
-            var windows: usize = 0;
-            const direct_windows: usize = if (self.next == null) LINKED_WALK_SLOTS / 16 else DIRECT_WINDOWS;
-            while (slot + 16 <= self.slots.len and windows < direct_windows) : (slot += 16) {
-                const window: @Vector(16, u32) = self.slots[slot..][0..16].*;
-                const empty: u16 = @bitCast(window == @as(@Vector(16, u32), @splat(0)));
-                if (empty != 0) {
-                    self.slots[slot + @ctz(empty)] = entry;
-                    return true;
-                }
-                windows += 1;
-            }
-            const found = self.firstEmpty(slot, windows * 16);
-            if (found == self.slots.len) return false;
-            self.slots[found] = entry;
-            return true;
-        }
-
-        fn after(self: *const Builder, slot: usize) usize {
-            if (self.next) |next| {
-                if (next[slot] != 0) return next[slot];
-            }
-            return slot + 1;
-        }
-
-        fn links(self: *Builder) ?[]u32 {
-            if (self.slots.len >= std.math.maxInt(u32)) return null;
-            const next = self.allocator.alloc(u32, self.slots.len) catch return null;
-            @memset(next, 0);
-            return next;
-        }
-
-        fn firstEmpty(self: *Builder, start: usize, already_walked: usize) usize {
-            @branchHint(.unlikely);
-            var slot = start;
-            var walked: usize = 0;
-            while (slot != self.slots.len and self.slots[slot] != 0) : (walked += 1) slot = self.after(slot);
-            if (already_walked + walked >= LINKED_WALK_SLOTS and self.next == null) self.next = self.links();
-            const next = self.next orelse return slot;
-            var walk = start;
-            while (walk != slot) {
-                const following = self.after(walk);
-                next[walk] = @intCast(slot);
-                walk = following;
-            }
-            return slot;
-        }
-    };
+        };
+        clearSlots(slots);
+        for (hashes, 0..) |*name_hash, ordinal| addFirst(slots, hashes.len, name_hash.*, std.mem.asBytes(name_hash), ordinal, Hashes{ .all = hashes });
+    }
 };
 
 pub const NameSet = struct {
@@ -1130,19 +1072,24 @@ const Zfi = struct {
         var buffer: [NameTable.BLOCK_BYTES]u8 = undefined;
         var slots: []const u8 = &.{};
         var block: ?u64 = null;
+        var shares_hash = false;
         for (0..slot_count) |_| {
             if (block != slot / NameTable.BLOCK_SLOTS) {
                 block = slot / NameTable.BLOCK_SLOTS;
                 slots = try self.nameSlots(block.?, &buffer, context);
             }
             const value = std.mem.readInt(u32, slots[@intCast(slot % NameTable.BLOCK_SLOTS * @sizeOf(u32))..][0..4], .little);
-            const entry = (NameTable.entryOf(value, count) catch return self.damagedNames(block.?, context)) orelse return null;
+            const entry = (NameTable.entryOf(value, count) catch return self.damagedNames(block.?, context)) orelse break;
             if (entry.fingerprint == wanted) {
                 const found = try self.facts(entry.ordinal, context);
                 if (try self.isNamed(entry.ordinal, found, name, context)) return entry.ordinal;
+                shares_hash = shares_hash or NameTable.hash(try self.headers.name(found, entry.ordinal, context)) == name_hash;
             }
             slot = if (slot + 1 == slot_count) 0 else slot + 1;
         }
+        if (shares_hash) for (0..count) |ordinal| {
+            if (std.mem.eql(u8, try self.headers.name(try self.facts(ordinal, context), ordinal, context), name)) return ordinal;
+        };
         return null;
     }
 
@@ -1890,8 +1837,7 @@ const FaiNames = struct {
     const Row = struct { name_hash: u64, name: []const u8 };
 
     fn addFirst(self: FaiNames, row: Row, ordinal: usize) void {
-        const place = NameTable.find(self.slots, self.row_count, row.name_hash, row.name, self);
-        if (place.ordinal == null) self.slots[place.slot] = NameTable.entryFor(row.name_hash, NameTable.ordinalBits(self.row_count), ordinal + 1);
+        NameTable.addFirst(self.slots, self.row_count, row.name_hash, row.name, ordinal, self);
     }
 };
 
@@ -2307,32 +2253,61 @@ test "[property] - [name set]: numbers distinct names in order and finds them in
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkNameSet, .{ 7, 200, 1 << 40 });
 }
 
-test "[property] - [zfi name table]: placement matches a plain first-empty-slot walk" {
+test "[property] - [zfi name table]: only the first of equal hashes gets a slot, the first empty one from its home" {
     const allocator = std.testing.allocator;
-    var prng = std.Random.DefaultPrng.init(0x6e74);
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
     const random = prng.random();
+    errdefer std.debug.print("seed={d}\n", .{std.testing.random_seed});
     for ([_]usize{ 1, 17, 300, 5000 }) |count| {
-        for ([_]u64{ 1, 3, 1000 }) |distinct| {
-            var builder = try NameTable.Builder.init(allocator, count);
-            defer builder.deinit(allocator);
-            const reference = try allocator.alloc(u32, builder.slots.len);
-            defer allocator.free(reference);
+        const hashes = try allocator.alloc(u64, count);
+        defer allocator.free(hashes);
+        const slots = try allocator.alloc(u32, @intCast(NameTable.slotCount(count)));
+        defer allocator.free(slots);
+        const reference = try allocator.alloc(u32, slots.len);
+        defer allocator.free(reference);
+        const bits: u5 = @intCast(NameTable.ordinalBits(count));
+        for ([_][2]u64{ .{ std.math.maxInt(u64), 0 }, .{ 0, 5 }, .{ 0xFF00_0000_0000_0007, 0 }, .{ 0xFFFF, ~@as(u64, 0xFFFF) } }) |masks| {
+            var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            defer seen.deinit(allocator);
             @memset(reference, 0);
-            for (1..count + 1) |ordinal| {
-                const name_hash = NameTable.hash(std.mem.asBytes(&random.uintLessThan(u64, distinct)));
-                builder.insertHash(name_hash);
-                const entry: u32 = @intCast(NameTable.fingerprint(name_hash, builder.ordinal_bits) << builder.ordinal_bits | ordinal);
-                var slot: usize = @intCast(NameTable.home(name_hash, reference.len));
-                while (reference[slot] != 0) slot = (slot + 1) % reference.len;
-                reference[slot] = entry;
+            for (hashes, 1..) |*name_hash, ordinal| {
+                name_hash.* = random.int(u64) & masks[0] | masks[1];
+                if ((try seen.getOrPut(allocator, name_hash.*)).found_existing) continue;
+                var slot: usize = @intCast(@as(u128, name_hash.*) * slots.len >> 64);
+                while (reference[slot] != 0) slot = (slot + 1) % slots.len;
+                reference[slot] = @as(u32, @truncate(name_hash.*)) << bits | @as(u32, @intCast(ordinal));
             }
-            try std.testing.expectEqualSlices(u32, reference, builder.finish());
+            NameTable.fill(slots, hashes);
+            try std.testing.expectEqualSlices(u32, reference, slots);
         }
     }
 }
 
-fn expectDigestOf(builder: *NameTable.Builder, digest: *NameTable.Digest) !void {
-    const slots = builder.finish();
+test "[edge] - [zfi name table]: a full part hands a repeated name on once" {
+    var table = try NameTable.PartBuilder.init(std.testing.allocator, 100_000);
+    defer table.deinit();
+    table.begin(0);
+    const last = (@as(u128, table.part.len - 1) << 64) / table.slots + 1;
+    var names: [1000]NameTable.Name = undefined;
+    for (&names, 0..) |*name, i| name.* = .{ .hash = @intCast(last + i % 3), .step = @intFromBool(i != 0) };
+    try table.add(0, &names);
+    try std.testing.expectEqual(2, table.outgoing.items.len);
+    try std.testing.expectEqual(1, (try table.finish())[table.part.len - 1] & 0x1FFFF);
+}
+
+test "[edge] - [zfi name table]: a part begun again knows nothing of the names it held" {
+    var table = try NameTable.PartBuilder.init(std.testing.allocator, 100_000);
+    defer table.deinit();
+    for ([_][]const u64{ &.{ 0, 1 << 32, 2 << 32 }, &.{ 0, 2 << 32 } }) |hashes| {
+        table.begin(0);
+        for (hashes, 0..) |name_hash, i| try table.add(@intCast(i), &.{.{ .hash = name_hash, .step = 0 }});
+        const part = try table.finish();
+        for (0..hashes.len) |i| try std.testing.expectEqual(i + 1, part[i]);
+        try std.testing.expectEqual(0, part[hashes.len]);
+    }
+}
+
+fn expectDigestOf(slots: []const u32, digest: *NameTable.Digest) !void {
     for (digest.finish(), 0..) |block, i| {
         const first = i * NameTable.BLOCK_SLOTS;
         const held = slots[first..@min(first + NameTable.BLOCK_SLOTS, slots.len)];
@@ -2348,22 +2323,27 @@ test "[property] - [zfi name table]: a digest has the sums of the whole table, a
     errdefer std.debug.print("seed={d}\n", .{std.testing.random_seed});
     for ([_]usize{ 1, 2, 100, 101, 201, 3000, 20_000 }) |count| {
         for ([_]u64{ 1, 3, 1000, std.math.maxInt(u64) }) |distinct| {
-            var builder = try NameTable.Builder.init(allocator, count);
-            defer builder.deinit(allocator);
+            const hashes = try allocator.alloc(u64, count);
+            defer allocator.free(hashes);
+            const slots = try allocator.alloc(u32, @intCast(NameTable.slotCount(count)));
+            defer allocator.free(slots);
             var digest = try NameTable.Digest.init(allocator, count);
             defer digest.deinit(allocator);
-            for (0..count) |_| {
+            var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            defer seen.deinit(allocator);
+            for (hashes) |*name_hash| {
                 const name = random.uintLessThan(u64, distinct);
-                builder.insertHash(NameTable.hash(std.mem.asBytes(&name)));
-                digest.insert(std.mem.asBytes(&name));
+                name_hash.* = NameTable.hash(std.mem.asBytes(&name));
+                digest.take(std.mem.asBytes(&name), (try seen.getOrPut(allocator, name)).found_existing);
             }
-            try expectDigestOf(&builder, &digest);
+            NameTable.fill(slots, hashes);
+            try expectDigestOf(slots, &digest);
             for (0..40) |round| {
-                const slot = random.uintLessThan(usize, builder.slots.len);
+                const slot = random.uintLessThan(usize, slots.len);
                 const block = slot / NameTable.BLOCK_SLOTS;
                 const first = block * NameTable.BLOCK_SLOTS;
-                const held = builder.slots[first..@min(first + NameTable.BLOCK_SLOTS, builder.slots.len)];
-                const one = &builder.slots[slot];
+                const held = slots[first..@min(first + NameTable.BLOCK_SLOTS, slots.len)];
+                const one = &slots[slot];
                 const other = &held[random.uintLessThan(usize, held.len)];
                 const before = .{ one.*, other.* };
                 if (round % 2 == 0) one.* ^= @as(u32, 1) << random.int(u5) else std.mem.swap(u32, one, other);
@@ -2372,34 +2352,6 @@ test "[property] - [zfi name table]: a digest has the sums of the whole table, a
                 one.* = before[0];
             }
         }
-    }
-}
-
-test "[edge] - [zfi name table]: many records with one name place in near-linear time" {
-    const allocator = std.testing.allocator;
-    const count = 200_000;
-    for ([_]bool{ false, true }) |near_end| {
-        var builder = try NameTable.Builder.init(allocator, count);
-        defer builder.deinit(allocator);
-        var digest = try NameTable.Digest.init(allocator, count);
-        defer digest.deinit(allocator);
-        const name = for (0..1_000_000) |i| {
-            const start = NameTable.home(NameTable.hash(std.mem.asBytes(&i)), builder.slots.len);
-            if ((builder.slots.len - start < 100) == near_end) break i;
-        } else unreachable;
-        const started = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
-        for (0..count) |i| {
-            const other = if (i % 8 == 0) i else name;
-            builder.insertHash(NameTable.hash(std.mem.asBytes(&other)));
-            digest.insert(std.mem.asBytes(&other));
-        }
-        try expectDigestOf(&builder, &digest);
-        const slots = builder.finish();
-        const elapsed = started.durationTo(std.Io.Clock.Timestamp.now(std.testing.io, .awake));
-        try std.testing.expect(elapsed.raw.toNanoseconds() < 5 * std.time.ns_per_s);
-        var filled: usize = 0;
-        for (slots) |slot| filled += @intFromBool(slot != 0);
-        try std.testing.expectEqual(@as(usize, count), filled);
     }
 }
 
@@ -2422,45 +2374,4 @@ test "[edge] - [fai loader]: one name repeated many times does not slow the othe
     }
     try std.testing.expectEqual(1, names.find("x"));
     try std.testing.expect(started.durationTo(std.Io.Clock.Timestamp.now(std.testing.io, .awake)).raw.toNanoseconds() < 5 * std.time.ns_per_s);
-}
-
-test "[edge] - [zfi name table]: only a long walk makes the links, and their absence keeps every slot" {
-    const allocator = std.testing.allocator;
-    var unique = try NameTable.Builder.init(allocator, 20_000);
-    defer unique.deinit(allocator);
-    var name_buf: [16]u8 = undefined;
-    for (0..20_000) |i| unique.insertHash(NameTable.hash(try std.fmt.bufPrint(&name_buf, "n{d}", .{i})));
-    try std.testing.expect(unique.next == null);
-
-    const count = 4000;
-    var linked = try NameTable.Builder.init(allocator, count);
-    defer linked.deinit(allocator);
-    var failing = std.testing.FailingAllocator.init(allocator, .{});
-    var unlinked = try NameTable.Builder.init(failing.allocator(), count);
-    defer unlinked.deinit(failing.allocator());
-    failing.fail_index = failing.alloc_index;
-    for (0..count) |_| {
-        linked.insertHash(NameTable.hash("a"));
-        unlinked.insertHash(NameTable.hash("a"));
-    }
-    try std.testing.expect(linked.next != null and unlinked.next == null and failing.has_induced_failure);
-    try std.testing.expectEqualSlices(u32, linked.finish(), unlinked.finish());
-}
-
-test "[edge] - [zfi name table]: a probe that fills the table's last window wraps to slot 0" {
-    const allocator = std.testing.allocator;
-    const count = 17;
-    var builder = try NameTable.Builder.init(allocator, count);
-    defer builder.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 22), builder.slots.len);
-    var name_buf: [16]u8 = undefined;
-    const name = for (0..100_000) |i| {
-        const candidate = try std.fmt.bufPrint(&name_buf, "n{d}", .{i});
-        if (NameTable.home(NameTable.hash(candidate), builder.slots.len) == 6) break candidate;
-    } else unreachable;
-    for (0..count) |_| builder.insertHash(NameTable.hash(name));
-    const slots = builder.finish();
-    for (slots[6..]) |slot| try std.testing.expect(slot != 0);
-    try std.testing.expect(slots[0] != 0);
-    try std.testing.expectEqual(@as(u64, count), slots[0] & ((@as(u64, 1) << builder.ordinal_bits) - 1));
 }

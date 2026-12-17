@@ -406,10 +406,10 @@ const NameHashes = struct {
     count: u32 = 0,
 
     const KEPT = 1 << 16;
-    const BLOCK_NAMES = 818;
+    const BLOCK_NAMES = 408;
     const Block = extern struct { first: u32, used: u32, names: [BLOCK_NAMES]NameTable.Name };
     const Spaced = struct { block: Block, _: [std.atomic.cache_line - @sizeOf(Block) % std.atomic.cache_line + std.atomic.cache_line]u8 };
-    const Split = struct { used: [NameTable.PARTS]u32, last: [NameTable.PARTS]u32, started: [NameTable.PARTS]Spaced, staged: [8]Block, read: Block };
+    const Split = struct { used: [NameTable.PARTS]u32, last: [NameTable.PARTS]u32, started: [NameTable.PARTS]Spaced, staged: [16]Block, read: Block };
 
     fn deinit(self: *NameHashes) void {
         self.kept.deinit(self.allocator);
@@ -491,7 +491,7 @@ const NameHashes = struct {
         output.interface.flush() catch return error.WriteFailed;
         const start = output.pos;
         _ = try self.fillPart(split, &table, NameTable.PARTS - 1);
-        var wrapped: std.ArrayList(u32) = .empty;
+        var wrapped: std.ArrayList(NameTable.PartBuilder.Carried) = .empty;
         defer wrapped.deinit(self.allocator);
         for (0..2) |_| {
             wrapped.clearRetainingCapacity();
@@ -501,17 +501,17 @@ const NameHashes = struct {
             var writer = NameTable.Writer{ .output = &output.interface };
             for (0..NameTable.PARTS) |part| writer.write(try self.fillPart(split, &table, part)) catch return error.WriteFailed;
             writer.finish() catch return error.WriteFailed;
-            if (std.mem.eql(u32, wrapped.items, table.incoming.items)) return;
+            if (std.mem.eql(u8, std.mem.sliceAsBytes(wrapped.items), std.mem.sliceAsBytes(table.incoming.items))) return;
         }
         return self.diag.consistency(.codec_state);
     }
 
     fn writeKept(self: *NameHashes, output: *std.Io.File.Writer) !void {
-        var table = NameTable.Builder.init(self.allocator, self.count) catch return self.diag.oom(.name_map, null);
-        defer table.deinit(self.allocator);
-        for (self.kept.items) |name_hash| table.insertHash(name_hash);
+        const slots = self.allocator.alloc(u32, @intCast(NameTable.slotCount(self.count))) catch return self.diag.oom(.name_map, null);
+        defer self.allocator.free(slots);
+        NameTable.fill(slots, self.kept.items);
         var writer = NameTable.Writer{ .output = &output.interface };
-        writer.write(table.finish()) catch return error.WriteFailed;
+        writer.write(slots) catch return error.WriteFailed;
         writer.finish() catch return error.WriteFailed;
     }
 
@@ -783,17 +783,15 @@ fn expectSameTable(hashes: []const u64, spills: bool) !void {
     failure.reset(.index);
     var names = NameHashes{ .diag = .{ .failure = &failure }, .allocator = allocator, .io = io, .environ = .empty };
     defer names.deinit();
-    var whole = try NameTable.Builder.init(allocator, hashes.len);
-    defer whole.deinit(allocator);
-    for (hashes) |name_hash| {
-        try names.add(name_hash);
-        whole.insertHash(name_hash);
-    }
+    for (hashes) |name_hash| try names.add(name_hash);
+    const whole = try allocator.alloc(u32, @intCast(NameTable.slotCount(hashes.len)));
+    defer allocator.free(whole);
+    NameTable.fill(whole, hashes);
     var expected = std.Io.Writer.Allocating.init(allocator);
     defer expected.deinit();
     try expected.writer.writeAll(before);
     var writer = NameTable.Writer{ .output = &expected.writer };
-    try writer.write(whole.finish());
+    try writer.write(whole);
     try writer.finish();
 
     var tmp = std.testing.tmpDir(.{});
@@ -826,20 +824,32 @@ test "[property] - [zfi writer]: a table of names built in parts equals one buil
         name_hash.* = hashes[random.uintLessThan(usize, 5) * 3 + 1];
     };
     try expectSameTable(hashes, true);
+    for (hashes) |*name_hash| {
+        const place: u64 = random.uintLessThan(u32, 30_000) * @as(u32, std.math.maxInt(u32) / 30_000);
+        name_hash.* = place << 32 | random.uintLessThan(u64, 3) << 16 | random.uintLessThan(u64, 2);
+    }
+    try expectSameTable(hashes, true);
 }
 
-test "[edge] - [zfi writer]: a table built in parts holds one name repeated, names that wrap around, and a part long unused" {
+test "[edge] - [zfi writer]: a table built in parts holds one name repeated, names that fill parts and wrap around, and a part long unused" {
     const allocator = std.testing.allocator;
-    const hashes = try allocator.alloc(u64, NameHashes.KEPT + 5000);
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    errdefer std.debug.print("seed={d}\n", .{std.testing.random_seed});
+    const hashes = try allocator.alloc(u64, 130_000);
     defer allocator.free(hashes);
     const last_part = std.math.maxInt(u64) - (std.math.maxInt(u64) / NameTable.PARTS);
     for ([_]u64{ 0, 1 << 63, last_part - 1, last_part + 1, std.math.maxInt(u64) }) |repeated| {
         @memset(hashes, repeated);
         try expectSameTable(hashes, true);
     }
-    for (hashes, 0..) |*name_hash, i| name_hash.* = if (i % 2 == 0) last_part - 1 - i else std.math.maxInt(u64) - i;
+    for (hashes) |*name_hash| name_hash.* = switch (random.uintLessThan(u8, 16)) {
+        0 => last_part - 1 - random.uintLessThan(u64, 2000),
+        1 => std.math.maxInt(u64) - random.uintLessThan(u64, 2000),
+        else => random.int(u64),
+    };
     try expectSameTable(hashes, true);
-    for (hashes, 0..) |*name_hash, i| name_hash.* = if (i == 0 or i > hashes.len - 3) i else @as(u64, 1) << 60 | NameTable.hash(std.mem.asBytes(&i)) >> 8;
+    for (hashes, 0..) |*name_hash, i| name_hash.* = if (i == 0 or i > hashes.len - 3) i else random.intRangeAtMost(u64, std.math.maxInt(u64) / NameTable.PARTS + 1, std.math.maxInt(u64));
     try expectSameTable(hashes, true);
 }
 

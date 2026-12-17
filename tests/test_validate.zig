@@ -2034,6 +2034,63 @@ test "[cli] - [validate index]: a changed name table is reported at its first bl
     }
 }
 
+test "[property] - [validate index]: a name table needs only the first record with bases of a name, or of two names with one hash" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const one_hash = [_][]const u8{ "XDB0Y33", "ES1RJMDY" };
+    try std.testing.expectEqual(std.hash.XxHash3.hash(0, one_hash[0]), std.hash.XxHash3.hash(0, one_hash[1]));
+    const Kind = enum { repeated, repeated_after_empty, unnamed, unnamed_after_empty, one_hash, one_hash_repeated };
+    for ([_]usize{ 40, 66_000 }) |count| {
+        for (if (count == 40) std.enums.values(Kind) else &[_]Kind{ .repeated_after_empty, .unnamed_after_empty, .one_hash_repeated }) |kind| {
+            errdefer std.debug.print("count={d} kind={t}\n", .{ count, kind });
+            var data: std.ArrayList(u8) = .empty;
+            var indexed: u32 = 0;
+            var first: u32 = 0;
+            for (0..count) |i| {
+                const name: ?[]const u8 = if (i % 3 != 1) null else switch (kind) {
+                    .repeated, .repeated_after_empty => "x",
+                    .unnamed, .unnamed_after_empty => "",
+                    .one_hash => if (i == 1) one_hash[0] else if (i == 25) one_hash[1] else null,
+                    .one_hash_repeated => one_hash[i / 3 % 2],
+                };
+                if (name) |text| try data.print(allocator, ">{s}\n", .{text}) else try data.print(allocator, ">n{d}\n", .{i});
+                if (i < 6 and (kind == .repeated_after_empty or kind == .unnamed_after_empty)) continue;
+                try data.appendSlice(allocator, "AC\n");
+                indexed += 1;
+                if (name != null and first == 0) first = indexed;
+            }
+            var file = try support.ZfiFile.create(allocator, "validate-index-first", data.items);
+            defer file.remove();
+            const table = file.section("NAME").?;
+            const ordinals = std.math.ceilPowerOfTwoAssert(u32, indexed + 1) - 1;
+            const place = for (0..table.len / 4) |place| {
+                if (place % 128 > 1 and std.mem.readInt(u32, table[4 * place ..][0..4], .little) & ordinals == first) break 4 * place;
+            } else unreachable;
+            for ([_]enum { intact, another_name, no_name }{ .intact, .another_name, .no_name }) |change| {
+                switch (change) {
+                    .intact => {},
+                    .another_name => if (count == 40) {
+                        table[place + 3] ^= 0x80;
+                    } else continue,
+                    .no_name => @memset(table[place..][0..4], 0),
+                }
+                file.sealNameBlock(place / 512);
+                try file.save();
+                for ([_][]const u8{ "", "2000", "4000000" }) |limit| {
+                    if (limit.len != 0 and (count != 40 or kind == .one_hash or kind == .one_hash_repeated)) continue;
+                    const options: []const []const u8 = if (limit.len == 0) &.{} else &.{ "--max-name-memory", limit };
+                    const result = try std.process.run(allocator, io, .{ .argv = try std.mem.concat(allocator, []const u8, &.{ &.{ ZFASTA_BIN, "validate", "--index" }, options, &.{file.fasta_path} }) });
+                    const is_stopped = limit.len == 4;
+                    try std.testing.expect(std.mem.find(u8, result.stdout, if (is_stopped) "\nincomplete: examined " else "\ncomplete: examined ") != null);
+                    const settles = !is_stopped and (limit.len == 0 or kind != .repeated_after_empty);
+                    try std.testing.expectEqual(change != .intact and settles, std.mem.find(u8, result.stdout, "[pair.section_mismatch]") != null);
+                }
+            }
+        }
+    }
+}
+
 test "[cli] - [validate index]: an identifier too long for any index is counted and the scan goes on" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
