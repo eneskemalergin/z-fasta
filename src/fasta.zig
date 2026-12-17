@@ -2332,7 +2332,7 @@ pub const HashedNames = struct {
         var distinct: usize = 0;
         for (hashes) |hash| {
             if (distinct != 0 and hash == hashes[distinct - 1]) {
-                try self.repeated.append(self.allocator, hash);
+                if (self.repeated.getLastOrNull() != hash) try self.repeated.append(self.allocator, hash);
                 continue;
             }
             hashes[distinct] = hash;
@@ -2830,6 +2830,7 @@ test "[property] - [name catalog]: hashes that come up twice are found in memory
         const is_split = names.runs.items.len != 0;
         try std.testing.expect(!is_split or place.environ != null);
         if (place.writes and count > 64) try std.testing.expect(is_split and names.hashes.items.len <= 64);
+        if (is_split) try std.testing.expect(names.repeated.items.len <= names.runs.items.len * times.count());
         const repeated = try names.findRepeated();
         for (repeated, 0..) |hash, i| {
             if (i != 0) try std.testing.expect(repeated[i - 1] < hash);
