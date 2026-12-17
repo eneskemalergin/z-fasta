@@ -6,16 +6,14 @@ job "statistics of a FASTA file"
 
 lane z-fasta subject
 lane z-fasta-zfi subject "z-fasta with its own index beside the FASTA, which it answers from"
-lane z-fasta-fai subject "z-fasta with only a \`.fai\` beside the FASTA, which holds the lengths and not the letters"
 lane noodles complete "noodles-fasta reads the records, each one whole; the counting is this repository's, since the library has no such report"
 lane rust-bio complete "rust-bio reads the records, each one whole; the counting is this repository's, since the library has no such report"
 lane seqkit partial "\`stats -a\`: lengths and GC, no base counts; its GC is a share of all symbols, N included, where the others leave out what is not a known base"
 lane seqtk partial "\`comp\`: a row of base counts for each record; the totals checked here are the sums of its rows"
 
 family full "the statistics of one file"
-command z-fasta "{bin} stats {link}" stdout=.txt
+command z-fasta "{bin} stats {in}"
 command z-fasta-zfi "{bin} stats {zfi}"
-command z-fasta-fai "{bin} stats {in}"
 command noodles "{bin} stats {in}"
 command rust-bio "{bin} stats {in}"
 command seqkit "{bin} stats -a -T -j 1 {in}"
@@ -25,7 +23,7 @@ input "$SIZE_SWEEP"
 input records-1k,records-10k,records-100k,records-1m
 
 family uneven "a file with uneven lines"
-command z-fasta "{bin} stats {link}" stdout=.txt
+command z-fasta "{bin} stats {in}"
 command z-fasta-zfi "{bin} stats {zfi}"
 command noodles "{bin} stats {in}"
 command rust-bio "{bin} stats {in}"
@@ -35,8 +33,8 @@ input uneven
 
 PYTHON="$REPO/tools/venv/bin/python"
 facts_of() { printf '%s/facts/%s\n' "$DATA" "${1#"$BENCH"/}.facts"; } # fasta
-# The indexes, and the counted statistics, which fact reads as the last path.
-case_paths() { printf '%s%s %s.zfi %s\n' "$2" "$([[ ! -f "$2.fai" ]] || echo " $2.fai")" "$(zfi_link "$2")" "$(facts_of "$2")"; } # family fasta
+# The .zfi, and the counted statistics, which fact reads as the last path.
+case_paths() { printf '%s %s.zfi %s\n' "$2" "$(zfi_link "$2")" "$(facts_of "$2")"; } # family fasta
 feature_prepare() {
     local src fasta facts key
     for src in $(tr ' ' '\n' <<<"${FAM_INPUTS[*]}" | sort -u); do
@@ -55,7 +53,6 @@ feature_prepare() {
 fact() {
     local tool="$LANE" facts="${IN##* }"
     if [[ "$RC" != 0 ]]; then cat >/dev/null; reject_code; return; fi
-    [[ -z "$LINK" ]] || exec <"$LINK.txt"
     [[ "$tool" != z-fasta* ]] || tool=z-fasta
     if [[ "$EXPECTED" == reject ]]; then
         if [[ -f "$facts" ]]; then "$PYTHON" -I "$BENCH/lib/facts.py" --check "$facts" "$tool" | sed '1s/^accept$/right anyway/'; else cat >/dev/null; echo accept; fi
@@ -100,7 +97,6 @@ edge_codes() {
 nohead	index.initial_header_required
 notfasta	index.initial_header_required
 z-fasta-zfi:stale	index.source_size_mismatch
-z-fasta-fai:stale	index.older_than_source
 CODES
 }
 edge_list() { edge_rows | awk -F'\t' -v OFS='\t' '{ print $1, $2, $4 }'; }
@@ -127,11 +123,7 @@ make_stats_edges() {
     rm -- "$e/bare.fa"
     printf '%s\n' "$key" >"$e/edges.key"
 }
-edge_case() { # lane edge
-    EDGE_FAM=full EDGE_PATHS="$STATS_EDGES/$2.fa $STATS_EDGES/$2.facts"
-    # Without a .fai there is nothing for this lane to read.
-    [[ "$1" != z-fasta-fai || -f "$STATS_EDGES/$2.fa.fai" || "$2" == nohead || "$2" == notfasta ]] || EDGE_FAM=""
-}
+edge_case() { EDGE_FAM=full EDGE_PATHS="$STATS_EDGES/$2.fa $STATS_EDGES/$2.facts"; } # lane edge
 
 # --- options ------------------------------------------------------------------
 # z-fasta alone: a genome size, the assembly view, and every form of the report
@@ -142,7 +134,7 @@ option_one() { # source
     python3 -I "$BENCH/lib/assembly.py" "$ZFASTA" "$fasta" "$(zfi_link "$fasta")" | sed "s/^/$1\t/" || rc=$?
     ((rc <= 1))
 }
-memory_jobs() { printf '%s\n' 'stats without an index|none|stats' 'stats from a .zfi|zfi|stats' 'stats with a .fai|fai|stats' \
+memory_jobs() { printf '%s\n' 'stats without an index|none|stats' 'stats from a .zfi|zfi|stats' \
     'contigs without an index|none|stats --assembly' 'contigs from a .zfi|zfi|stats --assembly'; }
 feature_check() {
     memory_stays_level
@@ -160,16 +152,16 @@ figure edges edges "What each tool does with awkward files" "-"
 
 feature_readme() {
     local name
-    readme_head "Statistics" "\`z-fasta stats\` against $((${#LANES[@]} - 3)) other tools that summarize a FASTA."
+    readme_head "Statistics" "\`z-fasta stats\` against $((${#LANES[@]} - 2)) other tools that summarize a FASTA."
     cat <<MD
-A report on a FASTA has two halves: the lengths, with everything made from them such as N50, and the composition, for which every base has to be read and counted once. So the time follows the size of the file. A median needs every length, which costs most tools memory for each record; z-fasta counts equal lengths instead of keeping them. The comparison is on files without an index, which every tool here reads from start to end. A \`.zfi\` holds both halves already, and z-fasta answers from it without reading a base.
+A report on a FASTA has two halves: the lengths, with everything made from them such as N50, and the composition, for which every base has to be read and counted once. So the time follows the size of the file. A median needs every length, which costs most tools memory for each record; z-fasta counts equal lengths instead of keeping them. The comparison is on files without a \`.zfi\`, which every tool here reads from start to end. A \`.zfi\` holds both halves already, and z-fasta answers from it without reading a base.
 
 ## Findings
 
 - **A genome:** the full report on 3.1 billion bases takes $(rep value full human-genome z-fasta time). The fastest other tool with the same fields is $(rep lead full human-genome), and SeqKit, with fewer, takes $(rep value full human-genome seqkit time).
 - **Many records:** Swiss-Prot, 575,748 proteins, takes $(rep value full swissprot z-fasta time); the fastest full report by another tool is $(rep lead full swissprot).
 - **Memory:** $(rep range full z-fasta memory real) on the real files and $(rep value full records-1m z-fasta memory) with 1,000,000 records. Neither the bases nor the records make it grow.
-- **With an index:** a \`.zfi\` answers for the genome in $(rep value full human-genome z-fasta-zfi time) and for Swiss-Prot in $(rep value full swissprot z-fasta-zfi time). A \`.fai\` holds no letters, so the genome still takes $(rep value full human-genome z-fasta-fai time).
+- **With an index:** a \`.zfi\` answers for the genome in $(rep value full human-genome z-fasta-zfi time) and for Swiss-Prot in $(rep value full swissprot z-fasta-zfi time).
 
 $(picture isocost "Time and peak memory of each tool relative to z-fasta")
 ## What each tool reports
@@ -198,10 +190,6 @@ $(picture size "Time and peak memory as the file grows from 1 MiB to 1 GiB")
 Then the number of records, always in 100 MiB:
 
 $(picture records "Time and peak memory as the number of records grows from 100 to 1,000,000")
-## With an index
-
-$(rep formats full)
-
 ## Where z-fasta is not ahead
 
 $(rep behind full uneven)

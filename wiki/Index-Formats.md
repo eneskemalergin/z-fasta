@@ -111,7 +111,7 @@ It does not hold the names. The table says which record should have the name you
 
 ## Which index is used
 
-`get`, `stats`, and `validate --index` look beside the FASTA:
+`get` and `validate --index` look beside the FASTA:
 
 ```mermaid
 flowchart LR
@@ -129,7 +129,7 @@ flowchart LR
 
 <p align="center"><sub><b>Figure 3.</b> A <code>.zfi</code> that is present is always the one used. There is no arrow from a bad <code>.zfi</code> to the <code>.fai</code>.</sub></p>
 
-`stats` is the one command that can do without: where neither index exists, it reads the whole FASTA instead of stopping ([Statistics](Statistics#without-an-index)).
+`stats` uses a `.zfi` by the same rule. Without one it reads the whole FASTA instead of stopping, since a `.fai` has no letters to count ([Statistics](Statistics#without-an-index)).
 
 The arrow that is missing is missing on purpose. If z-fasta quietly fell back to an older `.fai`, a damaged index would go unnoticed. It stops instead, even with a good `.fai` right there:
 

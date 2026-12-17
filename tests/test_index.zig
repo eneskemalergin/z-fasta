@@ -1966,7 +1966,6 @@ test "[regression] - [index loader]: a FASTA dated ahead of the clock loads thro
 
     try std.Io.Dir.cwd().deleteFile(io, zfi_path);
     try expectLoadFailure(std.testing.allocator, fasta_path, .on_access, .@"index.source_mtime_in_future");
-    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "stats", fasta_path }, .@"index.source_mtime_in_future");
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
     const refused = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ ZFASTA_BIN, "get", fasta_path, "seq1" } });
@@ -3276,7 +3275,7 @@ test "[regression] - [fai loader]: valid column positions retain decimal and tra
     }
 }
 
-test "[regression] - [fai loader]: get and stats reject shifted empty columns" {
+test "[regression] - [fai loader]: get rejects shifted empty columns" {
     const allocator = std.testing.allocator;
     const paths = try writeFastaAndFai(allocator, "shifted-fai-cli", ">seq1\nACGT\n", "seq1\t\t4\t6\t4\t5\n");
     defer allocator.free(paths.fasta_path);
@@ -3292,7 +3291,6 @@ test "[regression] - [fai loader]: get and stats reject shifted empty columns" {
     try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", paths.fasta_path, "seq1" }, .@"index.fai.field_missing");
     try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", paths.fasta_path, "--names", names }, .@"index.fai.field_missing");
     try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", paths.fasta_path, "--bed", bed }, .@"index.fai.field_missing");
-    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "stats", paths.fasta_path }, .@"index.fai.field_missing");
 }
 
 test "[failure] - [index diagnostics]: FAI fields retain original rows and byte columns" {

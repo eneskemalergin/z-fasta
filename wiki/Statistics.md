@@ -1,6 +1,6 @@
 # Statistics
 
-`stats` answers what an assembly or a proteome looks like as a whole: how many sequences, how long, how evenly spread, and made of what. A `.zfi` already holds the lengths and the letter counts, so the report takes milliseconds, whatever the size of the genome. With a `.fai`, which holds only the lengths, or without any index, `stats` reads every base once.
+`stats` answers what an assembly or a proteome looks like as a whole: how many sequences, how long, how evenly spread, and made of what. A `.zfi` already holds the lengths and the letter counts, so the report takes milliseconds, whatever the size of the genome. Without one, `stats` reads every base once.
 
 <!-- file: contigs.fa -->
 ```text
@@ -69,7 +69,7 @@ Composition:
 
 ## Which records count
 
-`stats` describes every record with bases, including records that repeat a name. A `.fai` made by samtools leaves the repeats out, and so does the report made from it, until there is a `.zfi`. Records without bases are in neither, and [`validate`](Validation-and-Repair) is the command that counts those.
+`stats` describes every record with bases, including records that repeat a name. Records without bases are left out, and [`validate`](Validation-and-Repair) is the command that counts those.
 
 ## Lengths
 
@@ -161,7 +161,7 @@ The 15 N of `scaffold1` run over a line end and are one gap. The two in `scaffol
 - With `--genome-size`, the contigs get their own `contig_ng50`, `contig_ng90`, and so on.
 - The `n50` further up is that of the records. For a genome built into chromosomes it is higher than the scaffold N50 that NCBI publishes, because a FASTA does not say where one scaffold ends and the next begins.
 
-A `.zfi` knows where the runs of N are, so this takes milliseconds too. Without one, `stats` reads the file once, and does not use a `.fai`. It does the same for a file with more than 262,144 runs of N, which an index leaves out. A file with anything but nucleotide codes, gaps, and stops in it is refused, because N is asparagine in a protein.
+A `.zfi` knows where the runs of N are, so this takes milliseconds too. Without one, `stats` reads the file once. It does the same for a file with more than 262,144 runs of N, which an index leaves out. A file with anything but nucleotide codes, gaps, and stops in it is refused, because N is asparagine in a protein.
 
 ## Composition
 
@@ -224,7 +224,7 @@ A file that mixes DNA and protein gets one report for the mixture, which is rare
 
 ## Without an index
 
-A file that has no index is read once, from the first byte to the last, and nothing is written. `index: none` in the report says so. A name of `-` reads standard input, which is the way to a compressed file:
+A file that has no `.zfi` is read once, from the first byte to the last, and nothing is written. `index: none` in the report says so. A `.fai` beside the file changes nothing: it holds no letters, and one made by samtools leaves out the records that repeat a name. A name of `-` reads standard input, which is the way to a compressed file:
 
 ```console
 $ gzip -c contigs.fa | zcat | z-fasta stats - | head -8
@@ -294,7 +294,7 @@ protein.fa	30
 
 - Every number is a string, and a letter has its count alone, without the percentage.
 - An `at_least` line is an object with `count` and `symbols`.
-- `index` is `zfi` or `fai`, or `null` when `stats` read the whole file.
+- `index` is `zfi`, or `null` when `stats` read the whole file.
 - What the text calls `n/a` is `null`: an NG90 that is not reached, or the `gc` of a sequence of N.
 
 [Error diagnostics](Error-Diagnostics#reading-the-object) describes the object around `stats`, which every command shares.

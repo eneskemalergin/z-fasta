@@ -171,8 +171,7 @@ class Report:
     def formats(self, family):
         out = []
         for key, row in self.family(family):
-            # Where z-fasta's own row has no index, its .zfi has a row of its own.
-            zfi, fai, case = row.get("z-fasta-zfi", row.get(SUBJECT)), row.get("z-fasta-fai"), self.cases[key]
+            zfi, fai, case = row.get(SUBJECT), row.get("z-fasta-fai"), self.cases[key]
             if zfi and fai:
                 out.append([case["label"], f"{int(case['records']):,}", seconds(float(zfi["wall_ns"])), seconds(float(fai["wall_ns"])),
                             mib(float(zfi["rss_kib"])), mib(float(fai["rss_kib"]))])

@@ -1,11 +1,12 @@
 //! Computes `z-fasta stats` in memory that does not grow with the number of records: lengths are
 //! counted, not kept, and gaps are split while they are read. A `.zfi` gives the lengths, the
 //! letters, and the runs of N, so only the headers of the shortest and longest records are read
-//! from the FASTA. With a `.fai`, each record's span is read once, in the order of its rows.
-//! Without an index, or from a pipe, the scanner of `index` reads the FASTA once, whatever its line
-//! widths, and gives the same report as a `.zfi`. Names and the path are escaped, as diagnostics
-//! escape them.
-//! `describe` lists the values once, and a sink prints them as text, a table row, or JSON.
+//! from the FASTA. Without one, or from a pipe, the scanner of `index` reads the FASTA once,
+//! whatever its line widths, and gives the same report. A `.fai` is not used: it has no letters,
+//! and one from samtools lacks the records that repeat a name. `Population.add` stays out of line,
+//! because the scanner's loop is slower with it. Names and the path are escaped, as diagnostics
+//! escape them. `describe` lists the values once, and a sink prints them as text, a table row, or
+//! JSON.
 
 const std = @import("std");
 
@@ -48,12 +49,9 @@ pub fn runStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8
     failure.succeed();
 }
 
-const IndexRecord = index_format.IndexRecord;
-
 const Diagnostics = struct {
     failure: *diagnostics.Failure,
     index_source: diagnostics.SourceId = .zfi,
-    record: ?u64 = null,
     output_source: diagnostics.SourceId = .stdout,
 
     fn fail(self: *@This(), details: diagnostics.Details, stage: diagnostics.Stage, source: diagnostics.SourceId, offset: ?u64, cause: ?anyerror) diagnostics.Error {
@@ -61,7 +59,7 @@ const Diagnostics = struct {
         return self.failure.fail(.{
             .details = details,
             .stage = stage,
-            .at = .{ .source = source, .location = .{ .offset = offset }, .record = self.record },
+            .at = .{ .source = source, .location = .{ .offset = offset } },
             .cause = if (cause) |err| .{ .zig = err } else null,
         });
     }
@@ -86,23 +84,9 @@ const Diagnostics = struct {
         return self.fail(.{ .@"resource.out_of_memory" = .{ .allocation_role = role } }, .allocate, self.index_source, null, error.OutOfMemory);
     }
 
-    fn span(self: *@This(), end: u128, size: u64, entry: ?u64) diagnostics.Error {
-        @branchHint(.cold);
-        return self.fail(.{ .@"index.sequence_span_out_of_bounds" = .{
-            .required_end = end,
-            .source_bytes = size,
-            .entry = entry,
-        } }, .scan, self.index_source, null, null);
-    }
-
     fn damagedRuns(self: *@This()) diagnostics.Error {
         @branchHint(.cold);
         return self.fail(.{ .@"index.checksum_mismatch" = .{ .section = .n_runs } }, .scan, self.index_source, null, null);
-    }
-
-    fn read(self: *@This(), offset: u64, wanted: u64, received: ?u64, cause: ?anyerror) diagnostics.Error {
-        @branchHint(.cold);
-        return self.fail(diagnostics.readFailure(wanted, received), .read, .fasta, offset, cause);
     }
 };
 
@@ -465,7 +449,7 @@ const Value = union(enum) {
     percent: Fixed,
     word: []const u8,
     bytes: []const u8,
-    index: struct { path: []const u8, source: ?index_format.LoadedIndex.IndexSource },
+    zfi_of: ?[]const u8,
     unavailable,
 };
 
@@ -515,7 +499,7 @@ fn describe(fasta_path: []const u8, computed: *const ComputedStats, sink: *Sink)
     const lengths = &computed.summary;
     try sink.section(.file);
     try sink.field("path", .{ .bytes = path });
-    try sink.field("index", .{ .index = .{ .path = path, .source = computed.source } });
+    try sink.field("index", .{ .zfi_of = if (computed.is_from_zfi) path else null });
     try sink.field("size_bytes", .{ .count = computed.fasta_size });
     try sink.section(.lengths);
     try sink.field("records", .{ .count = lengths.count });
@@ -594,9 +578,9 @@ fn writeValue(writer: *std.Io.Writer, value: Value) std.Io.Writer.Error!void {
         .fixed, .percent => |fixed| try writeFixedSigned(writer, fixed.numerator, fixed.denominator, fixed.decimals),
         .word => |word| try writer.writeAll(word),
         .bytes => |bytes| try reporting.writeEscapedBytes(writer, bytes),
-        .index => |index| if (index.source) |source| {
-            try reporting.writeEscapedBytes(writer, index.path);
-            try writer.writeAll(if (source == .zfi) ".zfi" else ".fai");
+        .zfi_of => |fasta_path| if (fasta_path) |path| {
+            try reporting.writeEscapedBytes(writer, path);
+            try writer.writeAll(".zfi");
         } else try writer.writeAll("none"),
         .unavailable => try writer.writeAll("n/a"),
     }
@@ -679,7 +663,7 @@ const JsonSink = struct {
         try self.json.objectField(key);
         switch (value) {
             .bytes => |bytes| try reporting.writeIdentifier(self.json, bytes),
-            .index => |index| if (index.source) |source| try self.json.write(@tagName(source)) else try self.json.write(null),
+            .zfi_of => |fasta_path| if (fasta_path == null) try self.json.write(null) else try self.json.write("zfi"),
             .unavailable => try self.json.write(null),
             .tally => |tally| {
                 try self.json.beginObject();
@@ -724,7 +708,7 @@ const ComputedStats = struct {
     fasta_size: u64,
     genome_size: ?u64,
     assembly: ?Assembly,
-    source: ?index_format.LoadedIndex.IndexSource,
+    is_from_zfi: bool,
 
     fn deinit(self: *ComputedStats, allocator: std.mem.Allocator) void {
         allocator.free(self.shortest_name);
@@ -745,32 +729,24 @@ fn cannotHaveIndex(io: std.Io, fasta_path: []const u8) bool {
 fn computeStats(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, options: Options, computed: *ComputedStats, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
     computed.genome_size = options.genome_size;
     computed.assembly = null;
-    if (cannotHaveIndex(io, fasta_path) or (options.assembly and index_format.sidecarBytes(io, fasta_path, ".zfi") == null)) return computeWithoutIndex(allocator, io, fasta_path, options, computed, buffer, diag);
+    if (cannotHaveIndex(io, fasta_path) or index_format.sidecarBytes(io, fasta_path, ".zfi") == null) return computeWithoutIndex(allocator, io, fasta_path, options, computed, buffer, diag);
     const stream = allocator.create(index_format.EntryStream) catch return diag.oom(.reader_buffer);
     defer allocator.destroy(stream);
     const unblamed = diag.failure.*;
-    stream.open(allocator, io, fasta_path, .automatic, diag.failure) catch |err| {
-        if ((diag.failure.primary() orelse return err).code() != .@"index.not_found") return err;
-        diag.failure.* = unblamed;
-        return computeWithoutIndex(allocator, io, fasta_path, options, computed, buffer, diag);
-    };
+    try stream.open(allocator, io, fasta_path, .automatic, diag.failure);
     defer stream.close();
     const index = &stream.index;
-    var runs = if (options.assembly) try index.nRuns(diag.failure) orelse {
+    var runs = if (options.assembly) try index.nRuns(diag.failure) else null;
+    var letters: fasta.Letters = undefined;
+    if ((options.assembly and runs == null) or !try index.readLetters(&letters, diag.failure)) {
         diag.failure.* = unblamed;
         return computeWithoutIndex(allocator, io, fasta_path, options, computed, buffer, diag);
-    } else null;
-    diag.index_source = if (index.source == .zfi) .zfi else .fai;
-    computed.source = index.source;
+    }
+    computed.is_from_zfi = true;
     computed.fasta_size = index.fasta_size;
-
     var population = Population.init(allocator, options, diag);
     defer population.deinit();
-    var letters: fasta.Letters = undefined;
-    if (try index.readLetters(&letters, diag.failure))
-        try readIndex(stream, if (runs) |*found| found else null, letters.counts['N'], &population, buffer, diag)
-    else
-        try scanLetters(allocator, io, stream, &population, &letters, buffer, diag);
+    try readIndex(stream, if (runs) |*found| found else null, letters.counts['N'], &population, buffer, diag);
     try population.finish(computed, &letters);
 }
 
@@ -803,7 +779,7 @@ const Population = struct {
         if (most > self.longest.length) self.longest = .{ .length = most, .ordinal = first + std.mem.findScalar(u64, block, most).? };
     }
 
-    fn add(self: *Population, length: u64, name: []const u8) diagnostics.Error!void {
+    noinline fn add(self: *Population, length: u64, name: []const u8) diagnostics.Error!void {
         self.lengths.add(length) catch return self.diag.oom(.lengths);
         if (length < self.shortest.length) {
             self.shortest.length = length;
@@ -909,23 +885,9 @@ fn computeWithoutIndex(allocator: std.mem.Allocator, io: std.Io, fasta_path: []c
     const letters = counter.finish();
     if (letters.counts['>'] != 0) return diag.fail(.{ .@"fasta.sequence_header_marker" = {} }, .scan, .fasta, null, null);
     if (options.assembly and counter.n_runs == null) return diag.fail(.{ .@"usage.option_requires" = .{ .option = .assembly, .required = .nucleotides } }, .scan, .fasta, null, null);
-    computed.source = null;
+    computed.is_from_zfi = false;
     computed.fasta_size = reader.logicalPos();
     try population.finish(computed, letters);
-}
-
-fn scanLetters(allocator: std.mem.Allocator, io: std.Io, stream: *index_format.EntryStream, population: *Population, letters: *fasta.Letters, buffer: []u8, diag: *Diagnostics) diagnostics.Error!void {
-    const counter = allocator.create(fasta.LetterCounter) catch return diag.oom(.reader_buffer);
-    defer allocator.destroy(counter);
-    counter.* = .{ .allocator = allocator };
-    var reader = BoundedFastaReader{ .io = io, .file = stream.index.fasta_file, .file_size = stream.index.fasta_size, .buffer = buffer, .diag = diag };
-    while (try stream.next()) |entry| {
-        try population.add(entry.record.seq_len, entry.name);
-        diag.record = entry.ordinal;
-        try scanRecord(&reader, entry.record, counter);
-    }
-    diag.record = null;
-    letters.* = counter.finish().*;
 }
 
 fn checkTotal(indexed: u64, observed: u64, diag: *Diagnostics) diagnostics.Error!void {
@@ -964,80 +926,6 @@ fn renderReport(writer: *std.Io.Writer, fasta_path: []const u8, computed: *const
 
 const STATS_READ_BUFFER_BYTES: usize = 256 * 1024;
 
-const BoundedFastaReader = struct {
-    io: std.Io,
-    file: std.Io.File,
-    file_size: u64,
-    buffer: []u8,
-    start: u64 = 0,
-    len: usize = 0,
-    ahead: usize = 0,
-    diag: *Diagnostics,
-
-    const NEAR_BYTES = 64 * 1024;
-
-    fn read(self: *BoundedFastaReader, offset: u64, limit: u64) diagnostics.Error![]const u8 {
-        if (self.buffer.len == 0) return self.diag.consistency(.reader_buffer);
-        if (limit == 0) return self.diag.consistency(.traversal_position);
-        if (offset >= self.file_size) return self.diag.span(@as(u128, offset) + 1, self.file_size, null);
-
-        const buffered_end = std.math.add(u64, self.start, self.len) catch return self.diag.consistency(.traversal_position);
-        if (offset >= self.start and offset < buffered_end) {
-            const relative: usize = @intCast(offset - self.start);
-            const available = self.len - relative;
-            const take: usize = @intCast(@min(@as(u64, available), limit));
-            return self.buffer[relative..][0..take];
-        }
-
-        const is_next = offset >= buffered_end and offset - buffered_end < NEAR_BYTES;
-        self.ahead = if (!is_next) 0 else if (self.len == 0) self.buffer.len else @min(self.buffer.len, @max(self.ahead, NEAR_BYTES / 16) * 2);
-        const wanted: usize = @intCast(@min(@max(limit, self.ahead), self.buffer.len, self.file_size - offset));
-        const got = std.Io.File.readPositionalAll(
-            self.file,
-            self.io,
-            self.buffer[0..wanted],
-            offset,
-        ) catch |err| return self.diag.read(offset, wanted, null, err);
-        if (got != wanted) return self.diag.read(offset, wanted, got, null);
-        self.start = offset;
-        self.len = got;
-        const take: usize = @intCast(@min(@as(u64, got), limit));
-        return self.buffer[0..take];
-    }
-};
-
-fn scanRecord(reader: *BoundedFastaReader, rec: IndexRecord, counter: *fasta.LetterCounter) diagnostics.Error!void {
-    if (rec.seq_len == 0) return;
-    if (rec.line_bases == 0 or rec.line_bytes < rec.line_bases) return reader.diag.consistency(.traversal_position);
-
-    const last_base = rec.seq_len - 1;
-    const line = last_base / rec.line_bases;
-    const column = last_base % rec.line_bases;
-    const line_offset = std.math.mul(u64, line, rec.line_bytes) catch return reader.diag.consistency(.traversal_position);
-    const last_offset = std.math.add(u64, line_offset, column) catch return reader.diag.consistency(.traversal_position);
-    const span_len = std.math.add(u64, last_offset, 1) catch return reader.diag.consistency(.traversal_position);
-    const span_end = std.math.add(u64, rec.seq_offset, span_len) catch return reader.diag.consistency(.traversal_position);
-    if (span_end > reader.file_size) return reader.diag.span(span_end, reader.file_size, null);
-
-    var offset = rec.seq_offset;
-    while (offset < span_end) {
-        const data = try reader.read(offset, span_end - offset);
-        counter.add(data, fasta.countBases(data), 0) catch return reader.diag.oom(.n_runs);
-        offset += data.len;
-    }
-}
-
-fn testIndexRecord(seq_offset: u64, seq_len: u64, line_bases: u32, line_bytes: u32) IndexRecord {
-    return .{
-        .name_offset = 0,
-        .name_len = 0,
-        .seq_offset = seq_offset,
-        .seq_len = seq_len,
-        .line_bases = line_bases,
-        .line_bytes = line_bytes,
-    };
-}
-
 fn checkStatsAllocationFailure(allocator: std.mem.Allocator, path: []const u8, options: Options, seen: *u64) !void {
     var failure: diagnostics.Failure = undefined;
     failure.reset(.stats);
@@ -1062,154 +950,6 @@ fn recordStatsAllocationFailure(err: diagnostics.Error, failure: *const diagnost
     seen.* |= @as(u64, 1) << @intCast(@intFromEnum(role));
     try std.testing.expect(!failure.work_complete);
     try std.testing.expectEqual(.not_started, failure.outputs.file.state);
-}
-
-test "[integration] - [stats composition]: scans uniform line-ending variants" {
-    var failure: diagnostics.Failure = undefined;
-    failure.reset(.stats);
-    var diag = Diagnostics{ .failure = &failure };
-    const Case = struct {
-        bytes: []const u8,
-        record: IndexRecord,
-    };
-    const cases = [_]Case{
-        .{
-            .bytes = "prefixACGT\nacgt\nNN",
-            .record = testIndexRecord(6, 10, 4, 5),
-        },
-        .{
-            .bytes = "xACGT\r\nacgt\r\nNN\r\nsuffix",
-            .record = testIndexRecord(1, 10, 4, 6),
-        },
-    };
-    const buffer_sizes = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 15, 16, 17, 32, 33 };
-
-    for (cases) |case| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const file = try tmp.dir.createFile(std.testing.io, "source.fa", .{ .read = true });
-        defer file.close(std.testing.io);
-        try std.Io.File.writeStreamingAll(file, std.testing.io, case.bytes);
-        for (buffer_sizes) |buffer_size| {
-            var letters = fasta.LetterCounter{ .allocator = std.testing.allocator };
-            var storage: [33]u8 = undefined;
-            var reader = BoundedFastaReader{
-                .io = std.testing.io,
-                .file = file,
-                .file_size = case.bytes.len,
-                .buffer = storage[0..buffer_size],
-                .diag = &diag,
-            };
-
-            try scanRecord(&reader, case.record, &letters);
-            const found = letters.finish();
-            try std.testing.expectEqual(@as(u64, 10), found.total());
-            try std.testing.expectEqual(@as(u64, 4), found.lowercase);
-            try std.testing.expectEqual(@as(u64, 2), found.counts['A']);
-            try std.testing.expectEqual(@as(u64, 2), found.counts['N']);
-        }
-    }
-}
-
-test "[integration] - [stats composition]: excludes bytes outside indexed spans" {
-    var failure: diagnostics.Failure = undefined;
-    failure.reset(.stats);
-    var diag = Diagnostics{ .failure = &failure };
-    const bytes = ">one\nAC\nGT\n>two\nTT\n";
-    const buffer_sizes = [_]usize{ 3, 32 };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const file = try tmp.dir.createFile(std.testing.io, "source.fa", .{ .read = true });
-    defer file.close(std.testing.io);
-    try std.Io.File.writeStreamingAll(file, std.testing.io, bytes);
-    for (buffer_sizes) |buffer_size| {
-        var storage: [32]u8 = undefined;
-        var letters = fasta.LetterCounter{ .allocator = std.testing.allocator };
-        var reader = BoundedFastaReader{
-            .io = std.testing.io,
-            .file = file,
-            .file_size = bytes.len,
-            .buffer = storage[0..buffer_size],
-            .diag = &diag,
-        };
-
-        try scanRecord(&reader, testIndexRecord(5, 4, 2, 3), &letters);
-        try scanRecord(&reader, testIndexRecord(16, 2, 2, 3), &letters);
-        const found = letters.finish();
-
-        try std.testing.expectEqual(@as(u64, 6), found.total());
-        try std.testing.expectEqual(@as(u64, 1), found.counts['A']);
-        try std.testing.expectEqual(@as(u64, 1), found.counts['C']);
-        try std.testing.expectEqual(@as(u64, 1), found.counts['G']);
-        try std.testing.expectEqual(@as(u64, 3), found.counts['T']);
-        try std.testing.expectEqual(@as(u64, 0), found.counts['>']);
-    }
-}
-
-test "[failure] - [stats composition]: rejects invalid uniform geometry" {
-    var failure: diagnostics.Failure = undefined;
-    failure.reset(.stats);
-    var diag = Diagnostics{ .failure = &failure };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const file = try tmp.dir.createFile(std.testing.io, "source.fa", .{});
-    defer file.close(std.testing.io);
-    try std.Io.File.writeStreamingAll(file, std.testing.io, "ACGT");
-    var storage: [2]u8 = undefined;
-    var letters = fasta.LetterCounter{ .allocator = std.testing.allocator };
-    var reader = BoundedFastaReader{
-        .io = std.testing.io,
-        .file = file,
-        .file_size = 4,
-        .buffer = &storage,
-        .diag = &diag,
-    };
-    const invalid = [_]IndexRecord{
-        testIndexRecord(0, 1, 0, 0),
-        testIndexRecord(0, 1, 2, 1),
-        testIndexRecord(0, 5, 5, 6),
-        testIndexRecord(std.math.maxInt(u64), 1, 1, 1),
-        testIndexRecord(0, std.math.maxInt(u64), 1, std.math.maxInt(u32)),
-    };
-
-    for (invalid) |record| {
-        failure.reset(.stats);
-        const expected: diagnostics.Error = if (record.seq_offset == 0 and record.seq_len == 5) error.InvalidIndex else error.Internal;
-        try std.testing.expectError(expected, scanRecord(&reader, record, &letters));
-        const primary = failure.primary().?;
-        if (expected == error.InvalidIndex) {
-            const detail = primary.details.@"index.sequence_span_out_of_bounds";
-            try std.testing.expectEqual(@as(u128, 5), detail.required_end);
-            try std.testing.expectEqual(@as(u64, 4), detail.source_bytes);
-        } else {
-            try std.testing.expectEqual(diagnostics.Check.traversal_position, primary.details.@"internal.consistency_failed".check);
-        }
-    }
-}
-
-test "[failure] - [stats composition]: propagates positional read failure" {
-    var failure: diagnostics.Failure = undefined;
-    failure.reset(.stats);
-    var diag = Diagnostics{ .failure = &failure };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const file = try tmp.dir.createFile(std.testing.io, "source.fa", .{ .read = true });
-    std.Io.File.writeStreamingAll(file, std.testing.io, "A") catch |err| {
-        file.close(std.testing.io);
-        return err;
-    };
-    file.close(std.testing.io);
-
-    var storage: [1]u8 = undefined;
-    var reader = BoundedFastaReader{
-        .io = std.testing.io,
-        .file = file,
-        .file_size = 1,
-        .buffer = &storage,
-        .diag = &diag,
-    };
-
-    try std.testing.expectError(error.Io, reader.read(0, 1));
 }
 
 fn summarizeKept(sorted: []const u64, genome_size: u64) LengthSummary {
@@ -1336,7 +1076,7 @@ test "[failure] - [stats report]: propagates a full destination" {
         failure.reset(.stats);
         var diag = Diagnostics{ .failure = &failure };
         var name = "x".*;
-        const computed = ComputedStats{ .summary = summary, .lowercase = 0, .composition = try summarizeComposition(&letters, 4, &diag), .shortest_name = &name, .longest_name = &name, .fasta_size = 8, .genome_size = null, .assembly = null, .source = .zfi };
+        const computed = ComputedStats{ .summary = summary, .lowercase = 0, .composition = try summarizeComposition(&letters, 4, &diag), .shortest_name = &name, .longest_name = &name, .fasta_size = 8, .genome_size = null, .assembly = null, .is_from_zfi = true };
         var buffer: [1]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
 
@@ -1364,46 +1104,6 @@ test "[failure] - [stats composition]: rejects letters that do not fit the total
     }
 }
 
-test "[failure] - [stats composition]: retains read causes, short counts and original record" {
-    const Fault = struct {
-        fn read(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
-            return error.InputOutput;
-        }
-        fn short(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
-            return 0;
-        }
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const file = try tmp.dir.createFile(std.testing.io, "reader.fa", .{ .read = true });
-    defer file.close(std.testing.io);
-    for (0..2) |i| {
-        var failure: diagnostics.Failure = undefined;
-        failure.reset(.stats);
-        var diag = Diagnostics{ .failure = &failure, .record = 7 };
-        var vtable = std.testing.io.vtable.*;
-        vtable.fileReadPositional = if (i == 0) Fault.read else Fault.short;
-        var storage: [8]u8 = undefined;
-        var reader = BoundedFastaReader{ .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable }, .file = file, .file_size = 16, .buffer = &storage, .diag = &diag };
-        try std.testing.expectError(error.Io, reader.read(3, 2));
-        const primary = failure.primary().?;
-        try std.testing.expectEqual(@as(?u64, 3), primary.at.location.offset);
-        try std.testing.expectEqual(@as(?u64, 7), primary.at.record);
-        try std.testing.expectEqual(@as(?diagnostics.SourceId, .fasta), primary.at.source);
-        if (i == 0) {
-            try std.testing.expectEqual(diagnostics.Code.@"io.read_failed", primary.code());
-            try std.testing.expectEqual(error.InputOutput, primary.cause.?.zig);
-            try std.testing.expectEqual(@as(?u64, 8), primary.details.@"io.read_failed".requested_bytes);
-        } else {
-            try std.testing.expectEqual(diagnostics.Code.@"io.unexpected_eof", primary.code());
-            const detail = primary.details.@"io.unexpected_eof".exact;
-            try std.testing.expectEqual(@as(u64, 8), detail.requested_bytes);
-            try std.testing.expectEqual(@as(u64, 0), detail.received_bytes);
-            try std.testing.expect(primary.cause == null);
-        }
-    }
-}
-
 test "[failure] - [stats diagnostics]: reports the indexed and observed totals" {
     var failure: diagnostics.Failure = undefined;
     failure.reset(.stats);
@@ -1415,21 +1115,14 @@ test "[failure] - [stats diagnostics]: reports the indexed and observed totals" 
     try std.testing.expect(failure.primary().?.at.record == null);
 }
 
-test "[failure] - [stats diagnostics]: releases the lengths of an index in any order" {
+test "[failure] - [stats diagnostics]: releases the lengths, from an index and from the file" {
     var seen: u64 = 0;
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkStatsAllocationFailure, .{ "tests/data/simple.fasta", .{}, &seen });
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(directory);
-    const path = try std.fs.path.join(std.testing.allocator, &.{ directory, "unsorted.fa" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "direct.fa", .data = ">one\nA\n>two\nC\n" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "direct.fa", std.testing.allocator);
     defer std.testing.allocator.free(path);
-    const file = try tmp.dir.createFile(std.testing.io, "unsorted.fa", .{});
-    try std.Io.File.writeStreamingAll(file, std.testing.io, ">one\nA\n>two\nC\n");
-    file.close(std.testing.io);
-    const fai = try tmp.dir.createFile(std.testing.io, "unsorted.fa.fai", .{});
-    try std.Io.File.writeStreamingAll(fai, std.testing.io, "two\t1\t12\t1\t2\none\t1\t5\t1\t2\n");
-    fai.close(std.testing.io);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkStatsAllocationFailure, .{ path, .{}, &seen });
     try std.testing.expect(seen & (@as(u64, 1) << @intFromEnum(diagnostics.AllocationRole.lengths)) != 0);
 }

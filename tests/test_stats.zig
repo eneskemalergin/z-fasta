@@ -1,4 +1,5 @@
-//! Stats tests: type detection, exact reports, `.zfi` and `.fai` parity, and CLI failures.
+//! Stats tests: type detection, exact reports, the same report from a `.zfi` and from the file, and
+//! CLI failures.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -40,45 +41,6 @@ fn captureStats(allocator: std.mem.Allocator, argv: []const []const u8) ![]u8 {
     }
     try std.testing.expectEqualStrings("", result.stderr);
     return result.stdout;
-}
-
-fn writeSingleLineFaiFixture(
-    allocator: std.mem.Allocator,
-    stem: []const u8,
-    name: []const u8,
-    sequence: []const u8,
-) !struct { fasta_path: []u8, fai_path: []u8 } {
-    const fasta_path = try support.uniqueArtifactPath(allocator, stem, "fa");
-    errdefer allocator.free(fasta_path);
-    const fai_path = try std.fmt.allocPrint(allocator, "{s}.fai", .{fasta_path});
-    errdefer allocator.free(fai_path);
-    errdefer std.Io.Dir.cwd().deleteFile(io, fasta_path) catch {};
-    errdefer std.Io.Dir.cwd().deleteFile(io, fai_path) catch {};
-
-    {
-        const fasta_file = try std.Io.Dir.cwd().createFile(io, fasta_path, .{});
-        defer fasta_file.close(io);
-        try std.Io.File.writeStreamingAll(fasta_file, io, ">");
-        try std.Io.File.writeStreamingAll(fasta_file, io, name);
-        try std.Io.File.writeStreamingAll(fasta_file, io, "\n");
-        try std.Io.File.writeStreamingAll(fasta_file, io, sequence);
-        try std.Io.File.writeStreamingAll(fasta_file, io, "\n");
-    }
-    {
-        const fai_file = try std.Io.Dir.cwd().createFile(io, fai_path, .{});
-        defer fai_file.close(io);
-        var buffer: [128]u8 = undefined;
-        var writer = fai_file.writer(io, &buffer);
-        try writer.interface.print("{s}\t{d}\t{d}\t{d}\t{d}\n", .{
-            name,
-            sequence.len,
-            name.len + 2,
-            sequence.len,
-            sequence.len + 1,
-        });
-        try writer.interface.flush();
-    }
-    return .{ .fasta_path = fasta_path, .fai_path = fai_path };
 }
 
 fn expectComposition(expected: []const u8, report: []const u8) !void {
@@ -518,12 +480,11 @@ test "[cli] - [stats report]: JSON holds every value of the text, one object on 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const mixed = try writeSingleLineFaiFixture(allocator, "stats-json", "mixed", "acgtuACGTURYSWKMBDHVN?");
-    defer std.Io.Dir.cwd().deleteFile(io, mixed.fasta_path) catch {};
-    defer std.Io.Dir.cwd().deleteFile(io, mixed.fai_path) catch {};
+    const mixed = try support.writeFastaArtifact(allocator, "stats-json", ">mixed\nacgtuACGTURYSWKMBDHVN?\n");
+    defer std.Io.Dir.cwd().deleteFile(io, mixed) catch {};
     const ambiguous = try support.writeFastaArtifact(allocator, "stats-json-ambiguous", ">r\nRYNN\n>s\nNNNNNNNNN\n");
     defer std.Io.Dir.cwd().deleteFile(io, ambiguous) catch {};
-    const paths = [_][]const u8{ "tests/data/simple.fasta", "tests/data/proteome.fasta", mixed.fasta_path, ambiguous };
+    const paths = [_][]const u8{ "tests/data/simple.fasta", "tests/data/proteome.fasta", mixed, ambiguous };
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(allocator, &.{ ZFASTA_BIN, "stats", "--json" });
     try argv.appendSlice(allocator, &paths);
@@ -680,23 +641,16 @@ test "[cli] - [stats report]: renders the exact nucleotide report" {
     try std.testing.expectEqualStrings(expected, output);
 }
 
-test "[integration] - [stats report]: ZFI and FAI render identical mixed nucleotide statistics" {
+test "[integration] - [stats report]: a .zfi and the file alone render identical mixed nucleotide statistics" {
     const fasta_data = ">mixed\nacgtuACGTURYSWKMBDHVN?\n";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    const paths = try writeSingleLineFaiFixture(
-        allocator,
-        "stats-index-parity",
-        "mixed",
-        "acgtuACGTURYSWKMBDHVN?",
-    );
-    const fasta_path = paths.fasta_path;
+    const fasta_path = try support.writeFastaArtifact(allocator, "stats-index-parity", fasta_data);
     const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{fasta_path});
     defer std.Io.Dir.cwd().deleteFile(io, fasta_path) catch {};
     defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
-    defer std.Io.Dir.cwd().deleteFile(io, paths.fai_path) catch {};
     try support.writeZfi(allocator, fasta_path, fasta_data);
 
     const expected_composition =
@@ -724,19 +678,9 @@ test "[integration] - [stats report]: ZFI and FAI render identical mixed nucleot
     try expectComposition(expected_composition, zfi_output);
 
     try std.Io.Dir.cwd().deleteFile(io, zfi_path);
-    const fai_output = try runStatsAndCapture(allocator, fasta_path);
-    defer allocator.free(fai_output);
-    try expectComposition(expected_composition, fai_output);
-
-    const zfi_index = try std.fmt.allocPrint(allocator, "  index: {s}.zfi\n", .{fasta_path});
-    const fai_index = try std.fmt.allocPrint(allocator, "  index: {s}.fai\n", .{fasta_path});
-    const zfi_index_start = std.mem.indexOf(u8, zfi_output, zfi_index) orelse return error.TestExpectedEqual;
-    const fai_index_start = std.mem.indexOf(u8, fai_output, fai_index) orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings(zfi_output[0..zfi_index_start], fai_output[0..fai_index_start]);
-    try std.testing.expectEqualStrings(
-        zfi_output[zfi_index_start + zfi_index.len ..],
-        fai_output[fai_index_start + fai_index.len ..],
-    );
+    const direct = try runStatsAndCapture(allocator, fasta_path);
+    try expectComposition(expected_composition, direct);
+    try std.testing.expectEqualStrings(try std.mem.replaceOwned(u8, allocator, zfi_output, try std.fmt.allocPrint(allocator, "  index: {s}\n", .{zfi_path}), "  index: none\n"), direct);
 }
 
 test "[cli] - [stats report]: renders RNA and ambiguity-only nucleotide variants" {
@@ -801,16 +745,10 @@ test "[cli] - [stats report]: renders RNA and ambiguity-only nucleotide variants
     const allocator = arena.allocator();
 
     for (cases) |case| {
-        const paths = try writeSingleLineFaiFixture(
-            allocator,
-            case.stem,
-            case.name,
-            case.sequence,
-        );
-        defer std.Io.Dir.cwd().deleteFile(io, paths.fasta_path) catch {};
-        defer std.Io.Dir.cwd().deleteFile(io, paths.fai_path) catch {};
+        const path = try support.writeFastaArtifact(allocator, case.stem, try std.mem.concat(allocator, u8, &.{ ">", case.name, "\n", case.sequence, "\n" }));
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
 
-        const output = try runStatsAndCapture(allocator, paths.fasta_path);
+        const output = try runStatsAndCapture(allocator, path);
         defer allocator.free(output);
         try expectComposition(case.composition, output);
     }
@@ -890,14 +828,8 @@ test "[cli] - [stats report]: counts the complete protein alphabet and exception
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    const paths = try writeSingleLineFaiFixture(
-        allocator,
-        "stats-protein-categories",
-        "protein",
-        "ARNDCEQGHILKMFPSTWYVBZJXUOar*?",
-    );
-    defer std.Io.Dir.cwd().deleteFile(io, paths.fasta_path) catch {};
-    defer std.Io.Dir.cwd().deleteFile(io, paths.fai_path) catch {};
+    const path = try support.writeFastaArtifact(allocator, "stats-protein-categories", ">protein\nARNDCEQGHILKMFPSTWYVBZJXUOar*?\n");
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
 
     const expected =
         \\Composition:
@@ -936,7 +868,7 @@ test "[cli] - [stats report]: counts the complete protein alphabet and exception
         \\
     ;
 
-    const output = try runStatsAndCapture(allocator, paths.fasta_path);
+    const output = try runStatsAndCapture(allocator, path);
     defer allocator.free(output);
     try expectComposition(expected, output);
 }
@@ -1008,26 +940,37 @@ test "[failure] - [stats diagnostics]: retains final flush cause and resets oper
     }
 }
 
-test "[cli] - [stats]: ties go to the first indexed record, and an out-of-order .fai reports the same values" {
+test "[cli] - [stats]: ties go to the first record" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const fasta_path = try support.writeFastaArtifact(allocator, "stats-ties", ">b\nAC\n>a\nACG\n>c\nAC\n>d\nACGT\n");
-    defer std.Io.Dir.cwd().deleteFile(io, fasta_path) catch {};
-    const fai_path = try std.fmt.allocPrint(allocator, "{s}.fai", .{fasta_path});
-    defer std.Io.Dir.cwd().deleteFile(io, fai_path) catch {};
+    const path = try support.writeFastaArtifact(allocator, "stats-ties", ">b\nAC\n>a\nACG\n>c\nAC\n>d\nACGT\n>e\nACGT\n");
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    const report = try runStatsAndCapture(allocator, path);
+    try std.testing.expect(std.mem.find(u8, report, "  shortest_name: b\n") != null);
+    try std.testing.expect(std.mem.find(u8, report, "  longest_name: d\n") != null);
+}
 
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = "b\t2\t3\t2\t3\na\t3\t9\t3\t4\nc\t2\t16\t2\t3\nd\t4\t22\t4\t5\n" });
-    const ordered = try runStatsAndCapture(allocator, fasta_path);
-    try std.testing.expect(std.mem.find(u8, ordered, "  shortest_name: b\n") != null);
-    try std.testing.expect(std.mem.find(u8, ordered, "  longest_name: d\n") != null);
-
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = "d\t4\t22\t4\t5\nc\t2\t16\t2\t3\na\t3\t9\t3\t4\nb\t2\t3\t2\t3\n" });
-    const reversed = try runStatsAndCapture(allocator, fasta_path);
-    try std.testing.expect(std.mem.find(u8, reversed, "  shortest_name: c\n") != null);
-    const ordered_rest = try std.mem.replaceOwned(u8, allocator, ordered, "  shortest_name: b\n", "");
-    const reversed_rest = try std.mem.replaceOwned(u8, allocator, reversed, "  shortest_name: c\n", "");
-    try std.testing.expectEqualStrings(ordered_rest, reversed_rest);
+test "[cli] - [stats]: a .fai beside the file changes nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+    const path = try support.writeFastaArtifact(allocator, "stats-beside-fai", ">a one\nACGT\n>b\nGG\n>a two\nTTTTTT\n");
+    defer cwd.deleteFile(io, path) catch {};
+    const fai = try std.fmt.allocPrint(allocator, "{s}.fai", .{path});
+    defer cwd.deleteFile(io, fai) catch {};
+    const forms = [_][]const []const u8{ &.{}, &.{"--table"}, &.{"--json"}, &.{ "--assembly", "--genome-size", "20" } };
+    var expected: [forms.len][]const u8 = undefined;
+    for (forms, &expected) |options, *report| report.* = try captureStats(allocator, try std.mem.concat(allocator, []const u8, &.{ &.{ ZFASTA_BIN, "stats", path }, options }));
+    try std.testing.expect(std.mem.find(u8, expected[0], "  records: 3\n  total_symbols: 12\n") != null);
+    const without_repeats = "a\t4\t7\t4\t5\nb\t2\t15\t2\t3\n";
+    for ([_][]const u8{ without_repeats, "b\t2\t15\t2\t3\na\t4\t7\t4\t5\n", "a\t9\t7\t9\t10\n", "a\t\t4\t7\t4\t5\n", "not an index\n", "", without_repeats }, 0..) |rows, i| {
+        errdefer std.debug.print("rows={d}\n", .{i});
+        try cwd.writeFile(io, .{ .sub_path = fai, .data = rows });
+        if (i == 0) try cwd.setTimestamps(io, fai, .{ .modify_timestamp = .{ .new = .zero } });
+        for (forms, expected) |options, report| try support.expectCliSuccess(allocator, try std.mem.concat(allocator, []const u8, &.{ &.{ ZFASTA_BIN, "stats", path }, options }), report);
+    }
 }
 
 test "[cli] - [stats]: names and the path are escaped as diagnostics escape them" {
@@ -1038,12 +981,12 @@ test "[cli] - [stats]: names and the path are escaped as diagnostics escape them
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = ">x\x1b[31mRED\x07\xff\nACGT\n>y\"\\\nAC\n" });
     defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
     try support.expectCliResult(allocator, &.{ ZFASTA_BIN, "index", "--emit-fai", path }, 0, "x\x1b[31mRED\x07\xff\t4\t13\t4\t5\ny\"\\\t2\t23\t2\t3\n", "");
-    const fai_path = try std.fmt.allocPrint(allocator, "{s}.fai", .{path});
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai_path, .data = "x\x1b[31mRED\x07\xff\t4\t13\t4\t5\ny\"\\\t2\t23\t2\t3\n" });
-    defer std.Io.Dir.cwd().deleteFile(io, fai_path) catch {};
+    const zfi_path = try std.fmt.allocPrint(allocator, "{s}.zfi", .{path});
+    defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
+    try support.writeZfi(allocator, path, ">x\x1b[31mRED\x07\xff\nACGT\n>y\"\\\nAC\n");
     const report = try runStatsAndCapture(allocator, path);
     const escaped_path = try std.mem.replaceOwned(u8, allocator, path, "\n", "\\x0a");
-    const head = try std.fmt.allocPrint(allocator, "File:\n  path: {s}\n  index: {s}.fai\n", .{ escaped_path, escaped_path });
+    const head = try std.fmt.allocPrint(allocator, "File:\n  path: {s}\n  index: {s}.zfi\n", .{ escaped_path, escaped_path });
     try std.testing.expect(std.mem.startsWith(u8, report, head));
     try std.testing.expect(std.mem.find(u8, report, "  shortest_name: y\\\"\\\\\n") != null);
     try std.testing.expect(std.mem.find(u8, report, "  longest_name: x\\x1b[31mRED\\x07\\xff\n") != null);

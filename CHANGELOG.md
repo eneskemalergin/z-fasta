@@ -6,18 +6,19 @@ All notable changes to z-fasta are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
-Two changes need action:
+Three changes need action:
 
 - **Index every FASTA again.** A `.zfi` has a new format: an older file stops this version with `index.unsupported_version`, and a new one stops older versions and programs built with the older package. A `.fai` works as before.
 - **Repair these files again, from the original.** Versions 0.4.0 to 0.4.3 could write a wrong copy of them.
   - A file with `;` comment lines: their text went into the sequence. Earlier versions did this with `--fix-format-only`.
   - A file with a `;` inside a sequence line: it could land at the start of a line, which makes that line a comment.
   - A file with a `>` inside a sequence line, repaired with `--type any`: it could land at the start of a line and split the record.
+- **Run `stats` again on files with repeated names that had only a `.fai` from samtools.** Up to 0.4.3 the report left out every record that repeats a name, because that `.fai` does.
 
 ### Added
 
 - **Open-ended regions** (`get`): `chr1:1000` reads from base 1000 to the end, and `chr1:-2000` reads the first 2000 bases. A record whose whole name has one of these forms is found first, so Ensembl names work as before.
-- **Statistics without an index** (`stats`): a FASTA that has no index is read once, and `-` reads standard input. So `zcat genome.fa.gz | z-fasta stats -` works, and `z-fasta get ref.fa --names ids.txt | z-fasta stats -` describes chosen records. Before, `stats` stopped with `index.not_found`.
+- **Statistics without an index** (`stats`): a FASTA that has no `.zfi` is read once, and `-` reads standard input. So `zcat genome.fa.gz | z-fasta stats -` works, and `z-fasta get ref.fa --names ids.txt | z-fasta stats -` describes chosen records. Before, `stats` stopped with `index.not_found`.
 - **Several files** (`stats`): one command reports on any number of files. `--table` prints one tab-separated row for each, and `--json` one JSON object on a line of its own. A pipe can take the place of a file, as in `z-fasta stats --table <(zcat a.fa.gz) <(zcat b.fa.gz)`.
 - **Genome size** (`stats --genome-size N`): the report adds NG50, LG50, NG90, LG90, and auNG, which measure an assembly against the size of the genome instead of its own. A mark the assembly does not reach is `n/a`.
 - **Gaps and contigs** (`stats --assembly`): the report counts runs of 10 or more N as gaps, and adds the number, N50, L50, N90, L90, and auN of the contigs between them. It also says how many records and contigs reach 1, 5, 10, 25, and 50 kb.
@@ -46,7 +47,7 @@ Two changes need action:
   - **Limits.** A FASTA up to 16 TiB, instead of 256, with sequences up to 1 TiB.
 - **Gaps and stops** (`stats`): `-` and `*` have lines of their own, `gap` and `stop`. Before, a gap counted as `invalid`, and so did a stop in a nucleotide file.
 - **Record count** (`stats`): the report calls it `records`, which was `indexed_records` before.
-- **`stats` reads no sequence with a `.zfi`.** The human genome takes 0.3 ms instead of 403, Swiss-Prot 3 ms instead of 166, and the transcripts 2 ms instead of 84. The report is the same. With a `.fai` it takes 10% to 45% less time.
+- **`stats` reads no sequence with a `.zfi`.** The human genome takes 0.3 ms instead of 403, Swiss-Prot 3 ms instead of 166, and the transcripts 2 ms instead of 84. The report is the same. Without a `.zfi` it reads the FASTA itself, which takes 20% to 60% less time than by way of a `.fai`.
 - **Memory** (`stats`): it no longer grows with the number of records, and stays near 1 MiB. Before, 16 million records took 61 MiB, and a `.fai` out of file order 111 MiB for each million.
 - **`get` with thousands of regions** takes 8% to 21% less time on files with many records, and up to 7% more on the human genome and proteome. With `--rc` it takes 38% to 47% less, because the index already says that a file holds only nucleotides.
 - **Zig package.** `RecordInfo.name` lasts until the next call on the reader, instead of until `deinit`. With a `.zfi`, `record` and `lookup` read the name in the FASTA, and a short record's bases with it. 1,000 lookups take a third to half less time on files with many records, and up to 13% more on the human genome and proteome. Fetching every record in file order takes 43% to 83% less time, but asking only for all the names takes longer.
@@ -65,6 +66,7 @@ Two changes need action:
 
 ### Fixed
 
+- **Repeated names beside a `.fai`** (`stats`): every record with bases counts. samtools leaves the later records of a name out of its `.fai`, and `stats` took the list of records from there. It does not use a `.fai` any more, so an old or damaged one no longer stops it either.
 - **Comment lines** (`validate`): a line that starts with `;` is an error of its own, `fasta.comment_line`, and its letters do not count as sequence. `--fix` refuses a file that holds one.
 - **Marks inside a sequence line** (`validate`):
   - A `;` there gets a warning, `fasta.sequence_comment_marker`, and `--fix` refuses the file, as it does for a `>`.

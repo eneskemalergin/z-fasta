@@ -51,6 +51,6 @@ with tempfile.TemporaryDirectory(prefix="zfasta-diagnostic-consumer-") as direct
     assert json.loads(result.stderr)["failure"]["primary"]["code"] == "index.no_indexable_records"
     report = json.loads(result.stdout)
     assert report["kind"] == "summary" and report["failure"] is None and report["accepted"] is True
-    assert report["stats"]["lengths"]["total_symbols"] == "4" and report["stats"]["file"]["index"] == "fai"
+    assert report["stats"]["lengths"]["total_symbols"] == "4" and report["stats"]["file"]["index"] is None
 print("diagnostic consumer: passed")
 PY
