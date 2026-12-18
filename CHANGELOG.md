@@ -6,77 +6,70 @@ All notable changes to z-fasta are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
-Three changes need action:
+`stats` works without an index, on pipes, and on several files, and it measures assemblies. The index has a new and smaller format, and `index`, `stats`, and `validate` need little memory however many records a file has. `get` returns the same sequences as in 0.4.3.
 
-- **Index every FASTA again.** A `.zfi` has a new format: an older file stops this version with `index.unsupported_version`, and a new one stops older versions and programs built with the older package. A `.fai` works as before.
-- **Repair these files again, from the original.** Versions 0.4.0 to 0.4.3 could write a wrong copy of them.
-  - A file with `;` comment lines: their text went into the sequence. Earlier versions did this with `--fix-format-only`.
-  - A file with a `;` inside a sequence line: it could land at the start of a line, which makes that line a comment.
-  - A file with a `>` inside a sequence line, repaired with `--type any`: it could land at the start of a line and split the record.
-- **Run `stats` again on files with repeated names that had only a `.fai` from samtools.** Up to 0.4.3 the report left out every record that repeats a name, because that `.fai` does.
+Four changes need action:
+
+- **Index every FASTA again.** The `.zfi` has a new version. An older file stops the commands with `index.unsupported_version`, and a new one stops 0.4.3 and programs that are built with its package. A `.fai` stays valid.
+- **Repair these files again, from the original.** Versions 0.4.0 to 0.4.3 could write a wrong copy of them, and so could older ones with `--fix-format-only`.
+  - A file with comment lines, which start with `;`. Their text went into the sequence.
+  - A file with a `;` inside a sequence line. It could start a line of the copy and turn it into a comment.
+  - A file with a `>` inside a sequence line that was repaired with `--type any`. The mark could start a new record in the copy.
+- **Run `stats` again on files with repeated names that had only a `.fai` from samtools.** The report left out every record that repeats a name, because such a `.fai` does not list it.
+- **Update scripts that read the report of `stats`.** `indexed_records` is called `records`, and gaps and stops are counted as `gap` and `stop`. Before, a gap was `invalid`, and so was a stop in a nucleotide file.
 
 ### Added
 
-- **Open-ended regions** (`get`): `chr1:1000` reads from base 1000 to the end, and `chr1:-2000` reads the first 2000 bases. A record whose whole name has one of these forms is found first, so Ensembl names work as before.
-- **Statistics without an index** (`stats`): a FASTA that has no `.zfi` is read once, and `-` reads standard input. So `zcat genome.fa.gz | z-fasta stats -` works, and `z-fasta get ref.fa --names ids.txt | z-fasta stats -` describes chosen records. Before, `stats` stopped with `index.not_found`.
-- **Several files** (`stats`): one command reports on any number of files. `--table` prints one tab-separated row for each, and `--json` one JSON object on a line of its own. A pipe can take the place of a file, as in `z-fasta stats --table <(zcat a.fa.gz) <(zcat b.fa.gz)`.
-- **Genome size** (`stats --genome-size N`): the report adds NG50, LG50, NG90, LG90, and auNG, which measure an assembly against the size of the genome instead of its own. A mark the assembly does not reach is `n/a`.
-- **Gaps and contigs** (`stats --assembly`): the report counts runs of 10 or more N as gaps, and adds the number, N50, L50, N90, L90, and auN of the contigs between them. It also says how many records and contigs reach 1, 5, 10, 25, and 50 kb.
-- **Records named like a region** (`get`): `chr1:3-6` finds the record of that name when the file has no `chr1`, so the output of `get` can be asked for its own records. Before, they needed `--names`.
-- **Help for one command** (`--help`): `z-fasta get --help` prints the help of `get` alone, and the other commands do the same. `z-fasta --help` still prints everything.
+- **Statistics without an index** (`stats`): a FASTA without a `.zfi` is read once, and `-` reads standard input. So `zcat genome.fa.gz | z-fasta stats -` works, and `z-fasta get ref.fa --names ids.txt | z-fasta stats -` describes chosen records ([#15](https://github.com/eneskemalergin/z-fasta/issues/15)). Before, the command stopped with `index.not_found`.
+- **Several files** (`stats`): one command reports on any number of files, and pipes can take the place of files. `--table` prints one tab-separated row for each, and `--json` one object on a line of its own ([#16](https://github.com/eneskemalergin/z-fasta/issues/16)).
+- **Genome size** (`stats --genome-size N`): NG50, LG50, NG90, LG90, and auNG measure an assembly against the size of its genome. A mark that the assembly does not reach is `n/a` ([#20](https://github.com/eneskemalergin/z-fasta/issues/20)).
+- **Gaps and contigs** (`stats --assembly`): runs of 10 or more N count as gaps. The report gives their number, the number, N50, L50, N90, L90, and auN of the contigs between them, and how many records and contigs reach 1, 5, 10, 25, and 50 kb ([#17](https://github.com/eneskemalergin/z-fasta/issues/17)).
+- **More forms of a region** (`get`):
+  - `chr1:1000` is everything from base 1000 on, and `chr1:-2000` is the first 2,000 bases. A record whose whole name has such a form is found first, so Ensembl names work as before.
+  - `chr1:3-6` finds the record of that name when there is no `chr1`, so the output of `get` can be asked for its own records.
+- **Comments in a FASTA** (`validate`): a line that starts with `;` is the error `fasta.comment_line`, and its letters do not count as sequence. A `;` inside a sequence line gets the warning `fasta.sequence_comment_marker`. `--fix` refuses both.
+- **Unknown symbols** (`index`): the command warns when a file holds symbols that are neither nucleotide nor protein codes. They often come from a header that lost its `>`.
+- **Help for one command** (`z-fasta get --help`): each command prints its own help. `z-fasta --help` still prints everything.
 
 ### Changed
 
-- **Damaged files** (`index`):
-  - A `>` inside a sequence line and zero bytes stop the command, and it writes no index. Before, two files joined without a line break between them were indexed, and `get` returned the second header as bases.
-  - Symbols that fit neither the nucleotide nor the protein codes get a warning, since they often come from a header that lost its `>`.
-- **Error messages**: some mistakes get a message that names the cause, and a hint with the next step.
-  - Without an index, or with one that is outdated, damaged, or from another version, the hint gives the command that makes one.
-  - A wrong file name, a compressed file, a FASTQ, a name that is not in the file, and a wrong value for `--type` or `--schema` each have a hint that says what to do.
-  - A region with commas, such as `chr1:1,000-2,000`, stops with `request.commas_in_region`. Before, the code was `request.sequence_not_found`.
-  - A BED row with spaces instead of tabs stops with `request.bed.not_tab_separated`. Before, the code was `request.bed.field_missing`.
-  - A FASTA dated in the future stops with `index.source_mtime_in_future` when it has only a `.fai`. Before, the code was `index.older_than_source`.
-  - A long path keeps its end, so the message shows the file name.
-- **`.zfi` version 3.**
-  - **Smaller.** A record takes 16 bytes instead of 24, the names stay in the FASTA, and a side table has one row for each run of equal lines, not one for each line. The index of the human transcripts is 5.4 MB instead of 36.5, of Swiss-Prot 12.1 instead of 28.3, and of human chromosome 1 with one odd line in it 3 KB instead of 99.6 MB.
-  - **It holds the letters of the FASTA:** how often each one occurs, how many are lower case, and, for nucleotides, where each run of N is.
-  - **Faster to write where a file has many records.** `index` takes about 40% less time on the transcripts and on 1 million records, 20% less on Swiss-Prot, and a twelfth of the time on that chromosome. Counting the letters costs about 10% more time on the human genome, up to 20% on a soft-masked chromosome, and up to 90% on a protein alignment. Memory stays below 3 MiB, however many records or bases there are; a list of many runs of N adds up to 4 MiB.
-  - **`get` compares a name with the header line in the FASTA.** An index of another file with the same size and time stops with `pair.header_mismatch`; it could give one record's bases under another's name.
-  - **Every part has a check.** A damaged index stops with `index.checksum_mismatch`; one changed byte could give wrong bases.
-  - **`validate --index`** compares a `.zfi` in file order, since it holds no names, and its table of names, its letters, and its runs of N as wholes. It takes 8% to 20% less time on files with many records, and about 10% more on a genome.
-  - **Limits.** A FASTA up to 16 TiB, instead of 256, with sequences up to 1 TiB.
-- **Gaps and stops** (`stats`): `-` and `*` have lines of their own, `gap` and `stop`. Before, a gap counted as `invalid`, and so did a stop in a nucleotide file.
-- **Record count** (`stats`): the report calls it `records`, which was `indexed_records` before.
-- **`stats` reads no sequence with a `.zfi`.** The human genome takes 0.3 ms instead of 403, Swiss-Prot 3 ms instead of 166, and the transcripts 2 ms instead of 84. The report is the same. Without a `.zfi` it reads the FASTA itself, which takes 20% to 60% less time than by way of a `.fai`.
-- **Memory** (`stats`): it no longer grows with the number of records, and stays near 1 MiB. Before, 16 million records took 61 MiB, and a `.fai` out of file order 111 MiB for each million.
-- **`get` with thousands of regions** takes 8% to 21% less time on files with many records, and up to 7% more on the human genome and proteome. With `--rc` it takes 38% to 47% less, because the index already says that a file holds only nucleotides.
-- **Zig package.** `RecordInfo.name` lasts until the next call on the reader, instead of until `deinit`. With a `.zfi`, `record` and `lookup` read the name in the FASTA, and a short record's bases with it. 1,000 lookups take a third to half less time on files with many records, and up to 13% more on the human genome and proteome. Fetching every record in file order takes 43% to 83% less time, but asking only for all the names takes longer.
-- **Diagnostics catalog `0.5.0-1`.** `index.checksum_mismatch`, `index.side_table_invalid`, `pair.header_mismatch`, and `pair.section_mismatch` are new, and `pair.side_table_mismatch` counts rows instead of lines (`indexed_entries`, `observed_entries`, `entry`).
-- **Files with many records** (`validate`): the check is faster, by 20% on the human transcripts and proteome, 40% on Swiss-Prot, 55% on a million short records, and 65% on 16 million.
-- **Uneven lines** (`validate`, `validate --fix`): a file whose lines differ in width is checked in 40% less time and repaired in a third less.
-- **Memory of a file with many records** (`validate`): it stays below 9 MiB, where a million records took 19 MiB and 16 million 283. Past 65,536 records only an 8-byte hash of each name is kept, and past about a million the hashes go to a temporary file. The report is the same. A file with more than 65,536 records and a repeated name is read twice. With `--index`, 4 million records take 10 MiB instead of 110, and a million with a `.fai` in another order 49 instead of 127. From a pipe nothing changes. `--max-name-memory` of 10 MiB or more is no longer reached by the number of records.
-- **Zig package**: `validation.NameSource` has `environ`, which allows the check a temporary file. Without it the hashes stay in memory.
-- **Long lists of names, with a `.zfi`** (`get --names`): they take about half the memory, 8 MiB instead of 17 for all 575,748 names of Swiss-Prot. In file order they take up to 6% more time.
-- **Lists of names, with a `.fai`** (`get --names`, `get --bed`): a long list takes less than half the memory and up to 60% less time. All names of Swiss-Prot take 39 MiB instead of 99. A list from a pipe costs what it costs from a file, up to 1/16 of the size of the `.fai`: on 4 million records, 1,000 names take 19 ms and 1 MiB instead of 490 ms and 318 MiB. A longer one takes about half the memory it did, and less time.
-- **Opening a `.fai`** (Zig package): on files with many records it needs less than half the memory and is faster.
-- **`index --emit-fai`** is faster on files with many records: about 25% less time on 1 million records and on Swiss-Prot, 14% on the human transcripts.
+- **Index files** (`index`, `get`, `stats`):
+  - A `.zfi` is much smaller for files with many records or uneven lines.
+  - It holds how often each letter occurs, how many are lower case, and where the runs of N are, so `stats` answers without reading the sequence.
+  - Every part has a check, and a damaged file stops the command with `index.checksum_mismatch`. Before, one changed byte could give wrong bases.
+  - It leaves the names in the FASTA, and `get` compares each name with its header line there. An index of another file with the same size and time stops with `pair.header_mismatch`. Before, it could give the bases of another record.
+  - A FASTA can have up to 16 TiB, with sequences of up to 1 TiB. Before, the limit was 256 TiB.
+- **Files that are refused** (`index`): a `>` inside a sequence line and NUL bytes stop the command. Before, two files that were joined without a line break got an index, and `get` returned the second header as bases.
+- **Speed**:
+  - `stats` takes milliseconds with a `.zfi`, for a genome too. Without one, it reads the FASTA in less time than it took with a `.fai`.
+  - `index` and `validate` are faster on files with many records, and `validate` also on files with uneven lines.
+  - `get` is faster with thousands of regions in a file with many records, with long lists of names and a `.fai`, and with `--rc` on nucleotides.
+  - `index` is slower on files with few and long sequences, because it counts their letters. A protein alignment takes the longest. `get` is a little slower with thousands of regions in a genome.
+- **Memory**:
+  - `index`, `stats`, and `validate` need no more for a file with millions of records. Past about a million, `validate` keeps what it needs to find repeated names in a temporary file, in the folder that `TMPDIR` names or in `/var/tmp`. When there is a repeated name, it reads a large file twice.
+  - So a `--max-name-memory` of 10 MiB is enough for a file with any number of records. Of a pipe, `validate` still keeps every name, and with `--index` every row of a `.fai` that is not in the order of the FASTA.
+  - `get` needs about half as much for long lists of names, also when the list comes from a pipe.
+- **Messages**:
+  - A missing, outdated, or damaged index, a wrong file name, a compressed file, a FASTQ, an unknown name, and a wrong value of an option have a hint with the next step.
+  - Three mistakes have a code of their own. A region with commas is `request.commas_in_region` instead of `request.sequence_not_found`, a BED row with spaces is `request.bed.not_tab_separated` instead of `request.bed.field_missing`, and a FASTA that is dated in the future and has only a `.fai` is `index.source_mtime_in_future` instead of `index.older_than_source`.
+  - A long path keeps its end, so the message shows the name of the file. The revision of the codes in the JSON output is `0.5.0-1`.
+- **Check of an index** (`validate --index`): the table of names, the letters, and the runs of N of a `.zfi` are compared too (`pair.section_mismatch`). `pair.side_table_mismatch` counts runs of equal lines instead of lines, in `indexed_entries`, `observed_entries`, and `entry`.
+- **Zig package** (`IndexedReader`, `validation`):
+  - `RecordInfo.name` is valid until the next call on the reader. Before, it was valid until `deinit`.
+  - Lookups are faster in files with many records and a little slower in a genome. Opening a `.fai` and fetching all records in the order of the file are faster, and asking only for all names takes longer.
+  - `validation.NameSource` has the field `environ`, which allows the check to use a temporary file. Without it, everything stays in memory.
 
 ### Removed
 
-- **Diagnostic codes for parts a `.zfi` no longer has:** `index.arithmetic_overflow`, `index.name_blob_out_of_bounds`, `index.name_footer_missing`, `index.name_out_of_bounds`, `index.name_table_invalid`, and the ten `index.side_` codes that `index.side_table_invalid` and `index.checksum_mismatch` replace. `index.record_count_limit_exceeded` loses `limit_role`, which had one value left.
+- **Error codes** (`index.arithmetic_overflow`, `index.name_blob_out_of_bounds`, `index.name_footer_missing`, `index.name_out_of_bounds`, `index.name_table_invalid`): the parts of a `.zfi` that they describe are gone. `index.side_table_invalid` and `index.checksum_mismatch` take the place of the ten codes that start with `index.side_`, and `index.record_count_limit_exceeded` has no `limit_role` any more.
 
 ### Fixed
 
-- **A wrong line in a long list** (`get --names`, `get --bed`): a list in a file is checked to its end before anything is written, so a name that is not in the index, a region past the end of its record, or a damaged row leaves the output empty. Before, a list of more than 65,536 names or 4,096 rows could write the records of the lines before it, and in `z-fasta get ref.fa --bed list.bed | z-fasta stats -` the report was about those. A list from a pipe is still checked in parts.
-- **Repeated names beside a `.fai`** (`stats`): every record with bases counts. samtools leaves the later records of a name out of its `.fai`, and `stats` took the list of records from there. It does not use a `.fai` any more, so an old or damaged one no longer stops it either.
-- **Comment lines** (`validate`): a line that starts with `;` is an error of its own, `fasta.comment_line`, and its letters do not count as sequence. `--fix` refuses a file that holds one.
-- **Marks inside a sequence line** (`validate`):
-  - A `;` there gets a warning, `fasta.sequence_comment_marker`, and `--fix` refuses the file, as it does for a `>`.
-  - With `--type any`, a `>` is found on every line. Before, it could go unnoticed after the first line of a record.
-- **Changes of a repaired copy** (`validate --fix`): the last line of the report, and `copy` in the JSON, say what the copy changed. Before, the report of a file with CRLF line endings, or with blank lines before the first header, said `no findings` although the copy differed.
-- **Temporary files** (`index`):
-  - They go to `/var/tmp` before `/tmp`, which many Linux systems keep in memory. Before, a run could be stopped for lack of memory although `index` itself needed little.
-  - A run that is stopped, with Ctrl-C for example, leaves none behind.
+- **Lists with a wrong line** (`get --names`, `get --bed`): a list in a file is checked to its end before anything is written, so an unknown name, a region past the end of its record, or a damaged row leaves the output empty. Before, a list of more than 65,536 names or 4,096 rows could write a part first, and `z-fasta get ref.fa --bed list.bed | z-fasta stats -` reported on that part. A long list from a pipe is still checked in parts.
+- **Changes of a repaired copy** (`validate --fix`): the last line of the report, and `copy` in the JSON, say what the copy changed. Before, the report said `no findings` for a file with CRLF line endings or with blank lines before the first header, although the copy differed.
+- **Header marks inside a sequence** (`validate --type any`): a `>` is found on every line. Before, it could go unnoticed after the first line of a record.
+- **Outdated `.fai`** (`stats`): an old or damaged `.fai` beside the FASTA no longer stops the command, which does not use it any more.
+- **Temporary files** (`index`): they go to `/var/tmp` before `/tmp`, which many Linux systems keep in memory, and an interrupted run leaves none behind.
 
 ## [0.4.3] - 2026-12-09
 
