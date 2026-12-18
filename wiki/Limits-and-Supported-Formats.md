@@ -31,7 +31,7 @@ z-fasta never changes a file it reads, and never builds an index you did not ask
 | a sequence in a `.zfi`                       |           1 TiB | `index` stops                            |
 | bases on one sequence line                   |   4,294,967,295 | `index` stops; wrap the line first       |
 
-A names file is answered 65,536 names at a time and a BED table 4,096 rows at a time. Those are batches, not limits. They matter only when a later request fails, because earlier batches may already have been written ([Extracting sequences](Extracting-Sequences#when-a-request-fails)).
+Names are answered up to 65,536 at a time and BED rows up to 7,168. Those are batches, not limits. They matter only for a list from a pipe with a wrong line in it, because earlier batches may already have been written ([Extracting sequences](Extracting-Sequences#when-a-request-fails)).
 
 ## Samples
 

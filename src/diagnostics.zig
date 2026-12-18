@@ -616,6 +616,13 @@ pub const Failure = struct {
         self.outputs = .{};
     }
 
+    pub fn withdraw(self: *Failure, preview_len: u16) void {
+        self.has_primary = false;
+        self.secondary_len = 0;
+        self.secondary_truncated = false;
+        self.preview_len = preview_len;
+    }
+
     pub fn retain(self: *Failure, bytes: []const u8, limit: u16) Preview {
         return self.retainPrefix(bytes, .{ .exact = bytes.len }, limit);
     }

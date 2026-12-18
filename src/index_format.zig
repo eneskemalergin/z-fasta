@@ -89,6 +89,8 @@ pub const ZfiRecord = extern struct {
     };
     pub const Lines = struct { gap: u64, line_bases: u64, crlf: bool };
 
+    pub const none = ZfiRecord{ .words = .{ 0, 0 } };
+
     const OFFSET_BITS = 44;
     const LENGTH_BITS = 40;
     const GAP_BITS = 16;
@@ -643,11 +645,10 @@ pub const LoadMode = union(enum) {
 pub const NameClaim = struct {
     state: enum { unknown, missing, by_hash, proven } = .unknown,
     ordinal: u32 = 0,
-    record: ?ZfiRecord = null,
+    record: ZfiRecord = .none,
 
-    pub fn headerOffset(self: NameClaim) ?u64 {
-        const facts = (self.record orelse return null).decode() orelse return null;
-        return facts.header_offset;
+    pub fn facts(self: NameClaim) ?ZfiRecord.Facts {
+        return self.record.decode();
     }
 };
 
@@ -699,24 +700,29 @@ pub const LoadedIndex = struct {
         return if (self.requested) |names| names.nameAt(ordinal) else self.fai_names.nameAt(ordinal);
     }
 
-    pub fn claimNames(self: *const LoadedIndex, allocator: std.mem.Allocator, names: []const []const u8, owners: []u32, claims: []NameClaim, buffer: []u8) error{OutOfMemory}!void {
+    pub fn claimNames(self: *const LoadedIndex, allocator: std.mem.Allocator, names: anytype, owners: []u32, claims: []NameClaim, buffer: []u8) error{OutOfMemory}!void {
         if (self.zfi) |zfi| try zfi.claimNames(allocator, names, owners, claims, buffer);
     }
 
+    pub fn reaches(self: *const LoadedIndex, hashes: []const u64, starts: []const u64, keys: []u64, scratch: []u64, buffer: []u8) bool {
+        return if (self.zfi) |zfi| zfi.reaches(hashes, starts, keys, scratch, buffer) else false;
+    }
+
     pub fn claimedRecord(self: *const LoadedIndex, claim: NameClaim, failure: *diagnostics.Failure) diagnostics.Error!IndexRecord {
-        const record = claim.record orelse return self.checkedRecord(claim.ordinal, failure);
+        const found = claim.facts() orelse return self.checkedRecord(claim.ordinal, failure);
         const zfi = self.zfi.?;
         var context = Diagnostics{ .failure = failure, .at = zfi.reference(claim.ordinal) };
-        return zfi.locate(claim.ordinal, record.decode() orelse return context.damaged(.records), &context);
+        return zfi.locate(claim.ordinal, found, &context);
     }
 
     pub fn settleClaim(self: *const LoadedIndex, claim: *NameClaim, name: []const u8, nearby: []const u8, nearby_start: u64, failure: *diagnostics.Failure) diagnostics.Error!void {
         const zfi = self.zfi.?;
         var context = Diagnostics{ .failure = failure, .at = .{ .source = .zfi } };
-        const header_offset = claim.headerOffset().?;
+        const found = claim.facts().?;
+        const header_offset = found.header_offset;
         const seen = header_offset >= nearby_start and header_offset - nearby_start < nearby.len and
             headerNames(nearby[@intCast(header_offset - nearby_start)..], name);
-        if (seen or zfi.headers.names(header_offset, name) or try zfi.isNamed(claim.ordinal, claim.record.?.decode().?, name, &context)) {
+        if (seen or zfi.headers.names(header_offset, name) or try zfi.isNamed(claim.ordinal, found, name, &context)) {
             claim.state = .proven;
         } else if (try zfi.find(name, &context)) |ordinal| {
             claim.* = .{ .state = .proven, .ordinal = @intCast(ordinal) };
@@ -1064,34 +1070,52 @@ const Zfi = struct {
     }
 
     fn find(self: *Zfi, name: []const u8, context: *Diagnostics) diagnostics.Error!?usize {
-        const count: u64 = self.layout.record_count;
-        const slot_count = NameTable.slotCount(count);
         const name_hash = NameTable.hash(name);
-        const wanted = NameTable.fingerprint(name_hash, NameTable.ordinalBits(count));
-        var slot = NameTable.home(name_hash, slot_count);
-        var buffer: [NameTable.BLOCK_BYTES]u8 = undefined;
-        var slots: []const u8 = &.{};
-        var block: ?u64 = null;
         var shares_hash = false;
-        for (0..slot_count) |_| {
-            if (block != slot / NameTable.BLOCK_SLOTS) {
-                block = slot / NameTable.BLOCK_SLOTS;
-                slots = try self.nameSlots(block.?, &buffer, context);
-            }
-            const value = std.mem.readInt(u32, slots[@intCast(slot % NameTable.BLOCK_SLOTS * @sizeOf(u32))..][0..4], .little);
-            const entry = (NameTable.entryOf(value, count) catch return self.damagedNames(block.?, context)) orelse break;
-            if (entry.fingerprint == wanted) {
-                const found = try self.facts(entry.ordinal, context);
-                if (try self.isNamed(entry.ordinal, found, name, context)) return entry.ordinal;
-                shares_hash = shares_hash or NameTable.hash(try self.headers.name(found, entry.ordinal, context)) == name_hash;
-            }
-            slot = if (slot + 1 == slot_count) 0 else slot + 1;
+        var matches = self.matching(name_hash);
+        while (try matches.next(context)) |ordinal| {
+            const found = try self.facts(ordinal, context);
+            if (try self.isNamed(ordinal, found, name, context)) return ordinal;
+            shares_hash = shares_hash or NameTable.hash(try self.headers.name(found, ordinal, context)) == name_hash;
         }
-        if (shares_hash) for (0..count) |ordinal| {
+        if (shares_hash) for (0..self.layout.record_count) |ordinal| {
             if (std.mem.eql(u8, try self.headers.name(try self.facts(ordinal, context), ordinal, context), name)) return ordinal;
         };
         return null;
     }
+
+    fn matching(self: *Zfi, name_hash: u64) Matches {
+        const count: u64 = self.layout.record_count;
+        const slot_count = NameTable.slotCount(count);
+        return .{ .zfi = self, .wanted = NameTable.fingerprint(name_hash, NameTable.ordinalBits(count)), .slot = NameTable.home(name_hash, slot_count), .slot_count = slot_count, .unseen = slot_count };
+    }
+
+    const Matches = struct {
+        zfi: *Zfi,
+        wanted: u64,
+        slot: u64,
+        slot_count: u64,
+        unseen: u64,
+        block: ?u64 = null,
+        slots: []const u8 = &.{},
+        buffer: [NameTable.BLOCK_BYTES]u8 = undefined,
+
+        fn next(self: *Matches, context: *Diagnostics) diagnostics.Error!?usize {
+            while (self.unseen != 0) {
+                const slot = self.slot;
+                if (self.block != slot / NameTable.BLOCK_SLOTS) {
+                    self.block = slot / NameTable.BLOCK_SLOTS;
+                    self.slots = try self.zfi.nameSlots(self.block.?, &self.buffer, context);
+                }
+                const value = std.mem.readInt(u32, self.slots[@intCast(slot % NameTable.BLOCK_SLOTS * @sizeOf(u32))..][0..4], .little);
+                const entry = (NameTable.entryOf(value, self.zfi.layout.record_count) catch return self.zfi.damagedNames(self.block.?, context)) orelse return null;
+                self.slot = if (slot + 1 == self.slot_count) 0 else slot + 1;
+                self.unseen -= 1;
+                if (entry.fingerprint == self.wanted) return entry.ordinal;
+            }
+            return null;
+        }
+    };
 
     fn nameBlocks(self: *const Zfi, first: u64, count: u64) Extent {
         const table = self.layout.sections.get(.name_table);
@@ -1122,16 +1146,19 @@ const Zfi = struct {
     const REQUEST_BITS = 30;
     const REQUEST_MASK = (1 << REQUEST_BITS) - 1;
 
-    fn claimNames(self: *Zfi, allocator: std.mem.Allocator, names: []const []const u8, owners: []u32, claims: []NameClaim, buffer: []u8) error{OutOfMemory}!void {
-        if (names.len > REQUEST_MASK) return;
+    fn claimNames(self: *Zfi, allocator: std.mem.Allocator, names: anytype, owners: []u32, claims: []NameClaim, buffer: []u8) error{OutOfMemory}!void {
+        if (owners.len > REQUEST_MASK) return;
         const count: u64 = self.layout.record_count;
         const bits = NameTable.ordinalBits(count);
         const slots = NameTable.slotCount(count);
-        const wanted = try allocator.alloc(u32, names.len);
-        const keys = try allocator.alloc(u64, names.len);
-        const scratch = try allocator.alloc(u64, names.len);
-        for (names, wanted, keys, 0..) |name, *fingerprint, *key, i| {
-            const name_hash = NameTable.hash(name);
+        const wanted = try allocator.alloc(u32, owners.len);
+        defer allocator.free(wanted);
+        const keys = try allocator.alloc(u64, owners.len);
+        defer allocator.free(keys);
+        const scratch = try allocator.alloc(u64, owners.len);
+        defer allocator.free(scratch);
+        for (wanted, keys, 0..) |*fingerprint, *key, i| {
+            const name_hash = NameTable.hash(names.nameAt(i));
             fingerprint.* = @intCast(NameTable.fingerprint(name_hash, bits));
             key.* = NameTable.home(name_hash, slots) << REQUEST_BITS | i;
         }
@@ -1145,7 +1172,7 @@ const Zfi = struct {
             const request: u32 = @intCast(key & REQUEST_MASK);
             if (previous) |earlier| {
                 const same: u32 = @intCast(earlier & REQUEST_MASK);
-                if (earlier >> REQUEST_BITS == key >> REQUEST_BITS and std.mem.eql(u8, names[same], names[request])) {
+                if (earlier >> REQUEST_BITS == key >> REQUEST_BITS and std.mem.eql(u8, names.nameAt(same), names.nameAt(request))) {
                     owners[request] = same;
                     continue;
                 }
@@ -1156,9 +1183,61 @@ const Zfi = struct {
             keys[claimed] = @as(u64, claims[request].ordinal) << REQUEST_BITS | request;
             claimed += 1;
         }
-        self.readClaimedRecords(keys[0..claimed], scratch[0..claimed], claims, buffer);
+        self.readRecords(keys[0..claimed], scratch[0..claimed], buffer, ClaimedRecords{ .claims = claims });
         try self.readClaimedSideTables(keys[0..claimed], scratch[0..claimed], claims, buffer);
     }
+
+    fn reaches(self: *Zfi, hashes: []const u64, starts: []const u64, keys: []u64, scratch: []u64, buffer: []u8) bool {
+        const count: u64 = self.layout.record_count;
+        const bits = NameTable.ordinalBits(count);
+        const slots = NameTable.slotCount(count);
+        for (hashes, keys, 0..) |name_hash, *key, i| key.* = NameTable.home(name_hash, slots) << REQUEST_BITS | i;
+        radixSort(keys, scratch, REQUEST_BITS);
+        var window = SlotWindow{ .zfi = self, .buffer = buffer, .slot_count = slots };
+        for (keys, 1..) |*key, next| {
+            const request = key.* & REQUEST_MASK;
+            const claim = window.claim(key.* >> REQUEST_BITS, @intCast(NameTable.fingerprint(hashes[@intCast(request)], bits)), keys[next..]);
+            if (claim.state != .by_hash) return false;
+            key.* = @as(u64, claim.ordinal) << REQUEST_BITS | request;
+        }
+        if (std.mem.allEqual(u64, starts, 1)) return true;
+        var lengths = Lengths{ .zfi = self, .hashes = hashes, .starts = starts };
+        self.readRecords(keys, scratch, buffer, &lengths);
+        return lengths.reach_all;
+    }
+
+    const Lengths = struct {
+        zfi: *Zfi,
+        hashes: []const u64,
+        starts: []const u64,
+        reach_all: bool = true,
+
+        fn take(self: *Lengths, request: usize, record: ?ZfiRecord) void {
+            if (record) |stored| if (stored.decode()) |found| if (found.seq_len >= self.starts[request]) return;
+            self.reach_all = self.reach_all and self.zfi.hasMatchOfLength(self.hashes[request], self.starts[request]);
+        }
+    };
+
+    fn hasMatchOfLength(self: *Zfi, name_hash: u64, length: u64) bool {
+        var ignored: diagnostics.Failure = undefined;
+        ignored.reset(.get);
+        var context = Diagnostics{ .failure = &ignored, .at = .{ .source = .zfi } };
+        var matches = self.matching(name_hash);
+        while (matches.next(&context) catch return false) |ordinal| {
+            if ((self.facts(ordinal, &context) catch return false).seq_len >= length) return true;
+        }
+        return false;
+    }
+
+    const ClaimedRecords = struct {
+        claims: []NameClaim,
+
+        fn take(self: ClaimedRecords, request: usize, record: ?ZfiRecord) void {
+            const claim = &self.claims[request];
+            claim.record = record orelse .none;
+            if (claim.facts() == null) claim.* = .{};
+        }
+    };
 
     const SlotWindow = struct {
         zfi: *Zfi,
@@ -1214,7 +1293,7 @@ const Zfi = struct {
         }
     };
 
-    fn readClaimedRecords(self: *Zfi, keys: []u64, scratch: []u64, claims: []NameClaim, buffer: []u8) void {
+    fn readRecords(self: *Zfi, keys: []u64, scratch: []u64, buffer: []u8, sink: anytype) void {
         radixSort(keys, scratch, REQUEST_BITS);
         const section = self.layout.sections.get(.records);
         var i: usize = 0;
@@ -1228,9 +1307,8 @@ const Zfi = struct {
             const bytes = buffer[0..@intCast(((keys[end - 1] >> REQUEST_BITS) - first + 1) * @sizeOf(ZfiRecord))];
             const got = std.Io.File.readPositionalAll(self.file, self.io, bytes, section.start + first * @sizeOf(ZfiRecord)) catch 0;
             for (keys[i..end]) |key| {
-                const claim = &claims[@intCast(key & REQUEST_MASK)];
                 const record = std.mem.bytesToValue(ZfiRecord, bytes[@intCast(((key >> REQUEST_BITS) - first) * @sizeOf(ZfiRecord))..][0..@sizeOf(ZfiRecord)]);
-                if (got == bytes.len and record.decode() != null) claim.record = record else claim.* = .{};
+                sink.take(@intCast(key & REQUEST_MASK), if (got == bytes.len) record else null);
             }
             i = end;
         }
@@ -1240,7 +1318,7 @@ const Zfi = struct {
         var wanted: usize = 0;
         for (0..keys.len) |k| {
             const request = keys[k] & REQUEST_MASK;
-            const facts_ = (claims[@intCast(request)].record orelse continue).decode() orelse continue;
+            const facts_ = claims[@intCast(request)].facts() orelse continue;
             if (facts_.shape != .side_table or self.side_tables.contains(facts_.shape.side_table)) continue;
             keys[wanted] = facts_.shape.side_table / SECTION_ALIGNMENT << REQUEST_BITS | request;
             wanted += 1;
@@ -1273,7 +1351,7 @@ const Zfi = struct {
                 if (head.run_count > (table.len - @sizeOf(SideTableHead)) / @sizeOf(LineRun)) continue;
                 const runs = try self.arena.allocator().alloc(LineRun, @intCast(head.run_count));
                 @memcpy(std.mem.sliceAsBytes(runs), table[@sizeOf(SideTableHead)..][0 .. runs.len * @sizeOf(LineRun)]);
-                const seq_len = claims[@intCast(key & REQUEST_MASK)].record.?.decode().?.seq_len;
+                const seq_len = claims[@intCast(key & REQUEST_MASK)].facts().?.seq_len;
                 _ = self.keepSideTable(offsetOf(key), seq_len, head, runs, &context) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
             }
             i = end;

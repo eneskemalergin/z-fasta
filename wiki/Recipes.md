@@ -62,7 +62,7 @@ The names come from the index, so this needs a FASTA with even lines, and each n
 
 ## Publish only a complete result
 
-A long `--names` or `--bed` run can fail after it has written part of its output. Write beside the final name, and move it there on success:
+A run can fail after it has written part of its output, when the disk fills up, for example, or when a long list from a pipe has a wrong line far down. Write beside the final name, and move it there on success:
 
 ```bash
 if z-fasta get genome.fa --bed regions.bed > regions.fa.tmp; then

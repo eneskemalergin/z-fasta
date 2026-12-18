@@ -44,7 +44,7 @@ Its first 256 symbols look like protein. `--reverse-only` still works.
 
 ## Is partial output possible?
 
-With a long names file or BED table, yes, and it can end in the middle of a record. Check the exit status before you use the output. [Recipes](Recipes#publish-only-a-complete-result)
+Rarely from a list in a file, because `get` checks all of it before it writes. A long list from a pipe is checked in parts, and a full disk can stop any run in the middle of a record. Check the exit status before you use the output. [Recipes](Recipes#publish-only-a-complete-result)
 
 ## Can it read gzip?
 

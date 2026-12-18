@@ -44,6 +44,14 @@ fn runIndexCommand(allocator: std.mem.Allocator, spool_dir_path: []const u8, arg
     });
 }
 
+const Names = struct {
+    all: []const []const u8,
+
+    pub fn nameAt(self: @This(), i: usize) []const u8 {
+        return self.all[i];
+    }
+};
+
 fn lookUpForAllocationCheck(allocator: std.mem.Allocator, path: []const u8, mode: LoadMode, names: []const []const u8) !void {
     var failure: diagnostics.Failure = undefined;
     failure.reset(.get);
@@ -62,7 +70,7 @@ fn lookUpForAllocationCheck(allocator: std.mem.Allocator, path: []const u8, mode
         claim.* = .{};
     }
     var buffer: [8192]u8 = undefined;
-    try index.claimNames(arena.allocator(), names, owners, claims, &buffer);
+    try index.claimNames(arena.allocator(), Names{ .all = names }, owners, claims, &buffer);
     for (names, claims) |name, *claim| {
         _ = try index.findName(name, &failure);
         if (claim.state != .by_hash) continue;
@@ -4151,7 +4159,7 @@ test "[property] - [zfi name table]: claims agree with one lookup at a time" {
         defer lazy.deinit();
         for (owners, 0..) |*owner, i| owner.* = @intCast(i);
         @memset(claims, .{});
-        try lazy.claimNames(allocator, requests.items, owners, claims, buffer[0..window]);
+        try lazy.claimNames(allocator, Names{ .all = requests.items }, owners, claims, buffer[0..window]);
         for (requests.items, owners) |name, owner| {
             try std.testing.expectEqualStrings(name, requests.items[owner]);
             const expected = try findName(&full, name);
@@ -4164,6 +4172,25 @@ test "[property] - [zfi name table]: claims agree with one lookup at a time" {
                 try lazy.settleClaim(&claim, name, "", 0, &failure);
             }
             try std.testing.expectEqual(expected, if (claim.state == .missing) null else @as(usize, claim.ordinal));
+        }
+
+        var hashes: std.ArrayList(u64) = .empty;
+        for (requests.items, claims, owners) |name, _, owner| {
+            if (claims[owner].state == .by_hash) try hashes.append(allocator, NameTable.hash(name));
+        }
+        const starts = try allocator.alloc(u64, hashes.items.len);
+        const keys = try allocator.alloc(u64, 2 * starts.len);
+        for ([_]u64{ 1, 9 }) |start| {
+            @memset(starts, start);
+            try std.testing.expect(lazy.reaches(hashes.items, starts, keys[0..starts.len], keys[starts.len..], buffer[0..window]));
+            const at = random.uintLessThan(usize, starts.len);
+            starts[at] = 10;
+            try std.testing.expect(!lazy.reaches(hashes.items, starts, keys[0..starts.len], keys[starts.len..], buffer[0..window]));
+            starts[at] = start;
+            const kept = hashes.items[at];
+            hashes.items[at] = NameTable.hash("absent-0");
+            try std.testing.expect(!lazy.reaches(hashes.items, starts, keys[0..starts.len], keys[starts.len..], buffer[0..window]));
+            hashes.items[at] = kept;
         }
     }
 }
@@ -4188,7 +4215,7 @@ test "[edge] - [zfi name table]: names that share every bit the table keeps, or 
                 var owners: [2]u32 = .{ 0, 1 };
                 var claims: [2]main.index_format.NameClaim = @splat(.{});
                 var buffer: [8192]u8 = undefined;
-                try index.claimNames(allocator, &twins, &owners, &claims, &buffer);
+                try index.claimNames(allocator, Names{ .all = &twins }, &owners, &claims, &buffer);
                 for (twins, &claims, ordinals) |name, *claim, ordinal| {
                     try std.testing.expectEqual(.by_hash, claim.state);
                     try std.testing.expectEqual(@as(u32, 0), claim.ordinal);
@@ -4198,6 +4225,10 @@ test "[edge] - [zfi name table]: names that share every bit the table keeps, or 
                     try std.testing.expectEqual(.proven, claim.state);
                     try std.testing.expectEqual(ordinal, claim.ordinal);
                 }
+                var keys: [2]u64 = undefined;
+                var scratch: [2]u64 = undefined;
+                try std.testing.expectEqual(!same_hash or ordinals[0] == 0, index.reaches(&kept, &.{ 8, 4 }, &keys, &scratch, &buffer));
+                try std.testing.expect(!index.reaches(&kept, &.{ 9, 4 }, &keys, &scratch, &buffer));
             }
 
             const rows = (names[1] ++ "\t0\t2\n") ** 20 ++ (names[0] ++ "\t5\t8\n") ** 20 ++ (names[1] ++ "\t2\t4\n") ** 3;
@@ -4236,8 +4267,10 @@ test "[failure] - [zfi name table]: an intact slot that names no record is damag
         var buffer: [8192]u8 = undefined;
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        try index.claimNames(arena.allocator(), &.{"a"}, &owners, &claims, &buffer);
+        try index.claimNames(arena.allocator(), Names{ .all = &.{"a"} }, &owners, &claims, &buffer);
         try std.testing.expectEqual(.unknown, claims[0].state);
+        var keys: [2]u64 = undefined;
+        try std.testing.expect(!index.reaches(&.{NameTable.hash("a")}, &.{1}, keys[0..1], keys[1..], &buffer));
         var failure: diagnostics.Failure = undefined;
         failure.reset(.get);
         try std.testing.expectError(error.InvalidIndex, index.findName("a", &failure));
@@ -4273,12 +4306,14 @@ test "[failure] - [zfi name table]: claims leave damage to the lookup that reach
         var owners: [names.len]u32 = .{ 0, 1, 2, 3 };
         var claims: [names.len]main.index_format.NameClaim = @splat(.{});
         var buffer: [8192]u8 = undefined;
-        try lazy.claimNames(arena.allocator(), &names, &owners, &claims, &buffer);
+        try lazy.claimNames(arena.allocator(), Names{ .all = &names }, &owners, &claims, &buffer);
         var failure: diagnostics.Failure = undefined;
         failure.reset(.get);
         try std.testing.expectEqual(.missing, claims[3].state);
         try std.testing.expectEqual(@as(u64, 9), (try lazy.claimedRecord(claims[0], &failure)).seq_len);
         try std.testing.expectEqual(@as(u64, 1), (try lazy.claimedRecord(claims[2], &failure)).seq_len);
+        var keys: [2]u64 = undefined;
+        try std.testing.expectEqual(case.damage != .record, lazy.reaches(&.{NameTable.hash("b")}, &.{2}, keys[0..1], keys[1..], &buffer));
         if (case.damage == .record) {
             try std.testing.expectEqual(.unknown, claims[1].state);
             try std.testing.expectError(error.InvalidIndex, lazy.findName("b", &failure));

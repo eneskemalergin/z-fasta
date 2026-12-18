@@ -24,10 +24,10 @@ pub const ParseResult = union(enum) {
     region: Region,
 };
 
-pub fn parseBedLine(
+pub inline fn parseBedLine(
     line: []const u8,
     honor_strand: bool,
-    at: diagnostics.Reference,
+    at: *const diagnostics.Reference,
     failure: *diagnostics.Failure,
 ) diagnostics.Error!ParseResult {
     const diag = BedDiagnostics{ .failure = failure, .at = at };
@@ -39,13 +39,6 @@ pub fn parseBedLine(
         return diag.fail(.{ .@"request.bed.invalid_strand" = .{ .strand = diag.preview(field) } }, @intFromPtr(field.ptr) - @intFromPtr(line.ptr));
     }
     return parsed;
-}
-
-pub fn requestChrom(line: []const u8) ?[]const u8 {
-    const trimmed = requestLine(line) orelse return null;
-    const end = std.mem.findScalar(u8, trimmed, '\t') orelse trimmed.len;
-    if (end == 0) return null;
-    return trimmed[0..end];
 }
 
 fn parseStrand(field: []const u8) Strand {
@@ -61,16 +54,20 @@ fn parseStrand(field: []const u8) Strand {
 
 const BedDiagnostics = struct {
     failure: *diagnostics.Failure,
-    at: diagnostics.Reference = .{},
+    at: *const diagnostics.Reference,
 
     fn fail(self: @This(), details: diagnostics.Details, field_start: usize) diagnostics.Error {
         @branchHint(.cold);
-        var at = self.at;
+        var at = self.at.*;
         if (at.location.offset) |offset| {
             at.location.offset = std.math.add(u64, offset, field_start) catch null;
         }
         at.location.column = std.math.add(u64, at.location.column orelse 1, field_start) catch null;
         return self.failure.fail(.{ .details = details, .stage = .parse, .at = at });
+    }
+
+    fn missing(self: @This(), field: diagnostics.BedField, column_number: u8, field_start: usize) diagnostics.Error {
+        return self.fail(.{ .@"request.bed.field_missing" = .{ .field = field, .column_number = column_number } }, field_start);
     }
 
     fn preview(self: @This(), bytes: []const u8) ?diagnostics.Preview {
@@ -96,8 +93,8 @@ fn rejectedCoordinate(remaining: []const u8) Coordinate {
     return .out_of_range;
 }
 
-fn checkedCoordinate(field: []const u8, kind: diagnostics.BedCoordinate, field_start: usize, diag: BedDiagnostics) diagnostics.Error!u64 {
-    return switch (parseCoordinate(field)) {
+inline fn checkedCoordinate(coordinate: Coordinate, field: []const u8, kind: diagnostics.BedCoordinate, field_start: usize, diag: BedDiagnostics) diagnostics.Error!u64 {
+    return switch (coordinate) {
         .value => |value| value,
         .invalid => diag.fail(.{ .@"request.bed.invalid_coordinate" = .{
             .field = kind,
@@ -113,54 +110,47 @@ fn checkedCoordinate(field: []const u8, kind: diagnostics.BedCoordinate, field_s
     };
 }
 
-fn parseLine(line: []const u8, diag: BedDiagnostics) diagnostics.Error!ParseResult {
-    const trimmed = requestLine(line) orelse return .skip;
-    var fields = std.mem.splitScalar(u8, trimmed, '\t');
-
-    const chrom = fields.next() orelse "";
-    if (chrom.len == 0) return diag.fail(.{ .@"request.bed.field_missing" = .{
-        .field = .chrom,
-        .column_number = 1,
-    } }, 0);
-
-    const start_field = fields.next() orelse {
-        if (std.mem.findScalar(u8, trimmed, ' ')) |space| return diag.fail(.{ .@"request.bed.not_tab_separated" = {} }, space);
-        return diag.fail(.{ .@"request.bed.field_missing" = .{ .field = .start, .column_number = 2 } }, trimmed.len);
+inline fn parseLine(line: []const u8, diag: BedDiagnostics) diagnostics.Error!ParseResult {
+    const row = requestLine(line) orelse return .skip;
+    const chrom_end = std.mem.findScalar(u8, row, '\t') orelse {
+        if (std.mem.findScalar(u8, row, ' ')) |space| return diag.fail(.{ .@"request.bed.not_tab_separated" = {} }, space);
+        return diag.missing(.start, 2, row.len);
     };
-    const start_pos = @intFromPtr(start_field.ptr) - @intFromPtr(trimmed.ptr);
-    if (start_field.len == 0) return diag.fail(.{ .@"request.bed.field_missing" = .{
-        .field = .start,
-        .column_number = 2,
-    } }, start_pos);
+    if (chrom_end == 0) return diag.missing(.chrom, 1, 0);
 
-    const end_field = fields.next() orelse return diag.fail(.{ .@"request.bed.field_missing" = .{
-        .field = .end,
-        .column_number = 3,
-    } }, trimmed.len);
-    const end_pos = @intFromPtr(end_field.ptr) - @intFromPtr(trimmed.ptr);
-    if (end_field.len == 0) return diag.fail(.{ .@"request.bed.field_missing" = .{
-        .field = .end,
-        .column_number = 3,
-    } }, end_pos);
+    const start_pos = chrom_end + 1;
+    const start_end, const start_value = readCoordinate(row, start_pos);
+    if (start_end == start_pos) return diag.missing(.start, 2, start_pos);
+    if (start_end == row.len) return diag.missing(.end, 3, row.len);
+    const end_pos = start_end + 1;
+    const end_end, const end_value = readCoordinate(row, end_pos);
+    if (end_end == end_pos) return diag.missing(.end, 3, end_pos);
 
-    const start_0based = try checkedCoordinate(start_field, .start, start_pos, diag);
-    const end_0based = try checkedCoordinate(end_field, .end, end_pos, diag);
+    const start_0based = try checkedCoordinate(start_value, row[start_pos..start_end], .start, start_pos, diag);
+    const end_0based = try checkedCoordinate(end_value, row[end_pos..end_end], .end, end_pos, diag);
     if (end_0based <= start_0based) return diag.fail(.{ .@"request.bed.invalid_interval" = .{
         .start = start_0based,
         .end = end_0based,
         .coordinate_system = .zero_based_half_open,
     } }, start_pos);
 
-    _ = fields.next();
-    _ = fields.next();
-    const strand_field = fields.next();
-    const strand = if (strand_field) |field| parseStrand(field) else .forward;
+    var others = std.mem.splitScalar(u8, row[@min(end_end + 1, row.len)..], '\t');
+    for (0..2) |_| _ = others.next();
     return .{ .region = .{
-        .chrom = chrom,
+        .chrom = row[0..chrom_end],
         .start_1based = start_0based + 1,
         .end_1based = end_0based,
-        .strand = strand,
+        .strand = parseStrand(others.next() orelse ""),
     } };
+}
+
+inline fn readCoordinate(row: []const u8, start: usize) struct { usize, Coordinate } {
+    var value: u64 = 0;
+    var i = start;
+    while (i < row.len and i - start < 19 and row[i] -% '0' <= 9) : (i += 1) value = value * 10 + (row[i] - '0');
+    if (i == row.len or row[i] == '\t') return .{ i, .{ .value = value } };
+    const end = std.mem.findScalarPos(u8, row, i, '\t') orelse row.len;
+    return .{ end, parseCoordinate(row[start..end]) };
 }
 
 pub fn requestText(line: []const u8) ?[]const u8 {
@@ -171,7 +161,8 @@ pub fn requestText(line: []const u8) ?[]const u8 {
 
 fn requestLine(line: []const u8) ?[]const u8 {
     const trimmed = requestText(line) orelse return null;
-    if (std.mem.eql(u8, trimmed, "track") or std.mem.startsWith(u8, trimmed, "track ")) return null;
-    if (std.mem.eql(u8, trimmed, "browser") or std.mem.startsWith(u8, trimmed, "browser ")) return null;
+    for ([_][]const u8{ "track", "browser" }) |word| {
+        if (std.mem.startsWith(u8, trimmed, word) and (trimmed.len == word.len or trimmed[word.len] == ' ')) return null;
+    }
     return trimmed;
 }

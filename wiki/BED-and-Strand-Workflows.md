@@ -117,7 +117,7 @@ $ awk '$6 == "-"' genes.bed | z-fasta get example.fa --bed - --strand-aware
 CCTTAAG
 ```
 
-Rows are answered in batches of 4,096. A bad row late in the table stops the run when output from earlier batches is already written, possibly cut in the middle of a record, so check the exit status before you use it ([Recipes](Recipes#publish-only-a-complete-result)):
+A table in a file is read to its end before anything is written, so a bad row anywhere leaves the output empty. Rows from a pipe are checked and answered in parts of up to 7,168, and a bad row late in the pipe comes after the output of the parts before it ([When a request fails](Extracting-Sequences#when-a-request-fails)):
 
 <!-- file: late.bed -->
 ```text

@@ -122,7 +122,7 @@ The bases are the ones `samtools faidx` prints. The text around them differs in 
 
 ## When a request fails
 
-The first request that cannot be answered stops the run with exit status 1. By then, earlier ones may already have been written:
+A request that cannot be answered stops the run with exit status 1. `get` looks for one before it writes anything:
 
 ```console
 $ z-fasta get example.fa chr2 chr9 > out.fa
@@ -133,7 +133,15 @@ $ echo $?
 $ cat out.fa
 ```
 
-On the command line, every request is checked before anything is written, so `out.fa` is empty. A names file or a BED table is worked through in batches, so with thousands of requests `out.fa` can hold part of the answer, and end in the middle of a record. Look at the exit status, or write to a temporary file and rename it on success ([Recipes](Recipes#publish-only-a-complete-result)).
+So `out.fa` is empty. A names file or a BED table is read to its end first, however long it is: every name has to be in the index, and every region has to start inside its record.
+
+A run can still stop later, and then `out.fa` holds part of the answer and may end in the middle of a record:
+
+- A list from a pipe cannot be read twice. `get` checks and answers it in parts of up to 65,536 names or 7,168 rows, so a wrong line far down comes after the output of the parts before it.
+- A full disk, a read error, or a protein record under `--rc` shows only on the way.
+- A `.zfi` tells names apart by a few bits of a hash, and the header line in the FASTA settles it. In a file with a million records, about 3 of 1,000 missing names look present until `get` reaches that line.
+
+Look at the exit status, or write to a temporary file and rename it on success ([Recipes](Recipes#publish-only-a-complete-result)).
 
 ## A summary
 

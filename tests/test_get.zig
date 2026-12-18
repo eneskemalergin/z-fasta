@@ -546,53 +546,58 @@ test "[cli] - [get]: invalid zfi blocks a valid fai" {
     try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", fasta, "--names", "missing.txt" }, .@"index.invalid_magic");
 }
 
-test "[cli] - [get names]: failures preserve only valid output prefixes" {
+test "[cli] - [get requests]: a wrong request anywhere in a file is found before any output" {
+    const diagnostics = main.index_format.diagnostics;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
+    const fasta = ">seq1\nACGTACGT\n>n143839\nCCCC\n>n27665\nAAAAAAAA\n>XDB0Y33\nGG\n>ES1RJMDY\nTTTT\n";
+    const with_zfi = try writeFastaArtifact(allocator, "list-checks-zfi", fasta);
+    defer std.Io.Dir.cwd().deleteFile(io, with_zfi) catch {};
+    try support.writeZfi(allocator, with_zfi, fasta);
+    defer std.Io.Dir.cwd().deleteFile(io, std.fmt.allocPrint(allocator, "{s}.zfi", .{with_zfi}) catch unreachable) catch {};
+    const with_fai = try writeFastaArtifact(allocator, "list-checks-fai", fasta);
+    defer std.Io.Dir.cwd().deleteFile(io, with_fai) catch {};
+    const fai = try std.fmt.allocPrint(allocator, "{s}.fai", .{with_fai});
+    defer std.Io.Dir.cwd().deleteFile(io, fai) catch {};
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fai, .data = "seq1\t8\t6\t8\t9\nn143839\t4\t24\t4\t5\nn27665\t8\t37\t8\t9\nXDB0Y33\t2\t55\t2\t3\nES1RJMDY\t4\t68\t4\t5\n" });
+    const list = try uniqueArtifactPath(allocator, "list-checks", "txt");
+    defer std.Io.Dir.cwd().deleteFile(io, list) catch {};
 
-    const early_path = try uniqueArtifactPath(allocator, "names-early-failure", "txt");
-    const late_path = try uniqueArtifactPath(allocator, "names-late-failure", "txt");
-    defer std.Io.Dir.cwd().deleteFile(io, early_path) catch {};
-    defer std.Io.Dir.cwd().deleteFile(io, late_path) catch {};
-    {
-        const file = try std.Io.Dir.cwd().createFile(io, early_path, .{});
-        defer file.close(io);
-        try std.Io.File.writeStreamingAll(file, io, "missing\nseq1\n");
-    }
-    var late_names = std.ArrayList(u8).empty;
-    try late_names.ensureTotalCapacity(allocator, 5 * (65536 + 1) + 3);
-    for (0..65536) |_| try late_names.appendSlice(allocator, "seq1\n");
-    try late_names.appendSlice(allocator, "missing\n");
-    {
-        const file = try std.Io.Dir.cwd().createFile(io, late_path, .{});
-        defer file.close(io);
-        try std.Io.File.writeStreamingAll(file, io, late_names.items);
-    }
+    for ([_][]const u8{ with_zfi, with_fai }) |path| {
+        for ([_]struct { option: []const u8, row: []const u8, before: usize, last: []const u8, after: usize, code: diagnostics.Code, extra: []const []const u8 = &.{} }{
+            .{ .option = "--names", .row = "seq1\n", .before = 1, .last = "missing\n", .after = 1, .code = .@"request.sequence_not_found" },
+            .{ .option = "--names", .row = "seq1\n", .before = 65_600, .last = "missing\n", .after = 0, .code = .@"request.sequence_not_found" },
+            .{ .option = "--names", .row = "seq1\n", .before = 200_000, .last = "missing\n", .after = 70_000, .code = .@"request.sequence_not_found" },
+            .{ .option = "--names", .row = "seq1\n", .before = 65_600, .last = "x" ** 65_536 ++ "\n", .after = 1, .code = .@"request.identifier_too_long" },
+            .{ .option = "--names", .row = "seq1\n", .before = 65_600, .last = "x" ** 70_000 ++ "\n", .after = 1, .code = .@"resource.line_buffer_exceeded" },
+            .{ .option = "--bed", .row = "seq1\t0\t1\n", .before = 9_000, .last = "missing\t0\t1\n", .after = 0, .code = .@"request.sequence_not_found" },
+            .{ .option = "--bed", .row = "seq1\t0\t1\nn27665\t0\t1\n", .before = 4_000, .last = "missing\t0\t1\n", .after = 8_000, .code = .@"request.sequence_not_found" },
+            .{ .option = "--bed", .row = "seq1\t7\t8\n", .before = 9_000, .last = "seq1\t8\t9\n", .after = 9_000, .code = .@"request.start_after_sequence" },
+            .{ .option = "--bed", .row = "n27665\t7\t8\n", .before = 9_000, .last = "n27665\t8\t9\n", .after = 9_000, .code = .@"request.start_after_sequence" },
+            .{ .option = "--bed", .row = "seq1\t0\t1\n", .before = 30_000, .last = "seq1\t0\n", .after = 1, .code = .@"request.bed.field_missing" },
+            .{ .option = "--bed", .row = "seq1\t0\t1\t.\t0\t-\n", .before = 9_000, .last = "seq1\t0\t1\t.\t0\t?\n", .after = 1, .code = .@"request.bed.invalid_strand", .extra = &.{"--strand-aware"} },
+        }) |case| {
+            var rows: std.ArrayList(u8) = .empty;
+            for (0..case.before) |_| try rows.appendSlice(allocator, case.row);
+            try rows.appendSlice(allocator, case.last);
+            for (0..case.after) |_| try rows.appendSlice(allocator, case.row);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = list, .data = rows.items });
+            try support.expectCliFailureCode(allocator, try std.mem.concat(allocator, []const u8, &.{ &.{ ZFASTA_BIN, "get", path, case.option, list }, case.extra }), case.code);
+        }
 
-    try support.expectCliFailureCode(allocator, &.{ ZFASTA_BIN, "get", "tests/data/simple.fasta", "--names", early_path, "--summary" }, .@"request.sequence_not_found");
-
-    var threaded = std.Io.Threaded.init(allocator, .{});
-    defer threaded.deinit();
-    const result = try std.process.run(allocator, threaded.io(), .{
-        .argv = &.{ ZFASTA_BIN, "get", "--error-format=json", "tests/data/simple.fasta", "--names", late_path, "--summary" },
-        .stdout_limit = .limited(4 * 1024 * 1024),
-        .stderr_limit = .limited(64 * 1024),
-    });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    switch (result.term) {
-        .exited => |code| try std.testing.expectEqual(@as(u8, 1), code),
-        else => return error.ChildProcessFailed,
-    }
-    try std.testing.expect(result.stdout.len > 0);
-    try support.expectDiagnostic(allocator, result.stderr, .@"request.sequence_not_found");
-    const one_output = ">seq1\nACGTACGTACGTACGTACGTACGT\n";
-    try std.testing.expect(result.stdout.len < one_output.len * 65536);
-    try std.testing.expect(one_output.len * 65536 - result.stdout.len <= 2 * 64 * 1024);
-    for (result.stdout, 0..) |byte, i| {
-        try std.testing.expectEqual(one_output[i % one_output.len], byte);
+        const rows = "seq1\t7\t9\n" ** 4_000;
+        const records = ">seq1:8-9\nT\n" ** 4_000;
+        for ([_][2][]const u8{
+            .{ rows ++ "n27665\t4\t8\nn143839\t3\t4\n", records ++ ">n27665:5-8\nAAAA\n>n143839:4-4\nC\n" },
+            .{ rows ++ "ES1RJMDY\t2\t4\nXDB0Y33\t1\t2\n", records ++ ">ES1RJMDY:3-4\nTT\n>XDB0Y33:2-2\nG\n" },
+        }) |right| {
+            const twice = try std.mem.concat(allocator, u8, &.{ right[0], right[0] });
+            const expected = try std.mem.concat(allocator, u8, &.{ right[1], right[1] });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = list, .data = twice });
+            try expectCliSuccess(allocator, &.{ ZFASTA_BIN, "get", path, "--bed", list }, expected);
+            try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "get", path, "--bed", "-" }, twice, 0, expected, "");
+        }
     }
 }
 
@@ -1006,6 +1011,7 @@ test "[failure] - [bed parser]: retains field locations and distinguishes decima
         .{ .row = "seq\t0\t", .code = .@"request.bed.field_missing", .column = 7, .field = .end },
         .{ .row = "seq\tx\t1", .code = .@"request.bed.invalid_coordinate", .column = 5, .field = .start, .value = "x" },
         .{ .row = "seq\t0\t-1", .code = .@"request.bed.invalid_coordinate", .column = 7, .field = .end, .value = "-1" },
+        .{ .row = "seq\t0\t12\x00", .code = .@"request.bed.invalid_coordinate", .column = 7, .field = .end, .value = "12\x00" },
         .{ .row = "seq\t18446744073709551616\t1", .code = .@"request.bed.coordinate_out_of_range", .column = 5, .field = .start, .value = "18446744073709551616" },
         .{ .row = "seq\t0\t18446744073709551616", .code = .@"request.bed.coordinate_out_of_range", .column = 7, .field = .end, .value = "18446744073709551616" },
         .{ .row = "seq\t18446744073709551616000x\t1", .code = .@"request.bed.invalid_coordinate", .column = 5, .field = .start, .value = "18446744073709551616000x" },
@@ -1016,7 +1022,7 @@ test "[failure] - [bed parser]: retains field locations and distinguishes decima
     for (cases) |case| {
         var failure: diagnostics.Failure = undefined;
         failure.reset(.get);
-        try std.testing.expectError(error.InvalidRequest, main.bed_parser.parseBedLine(case.row, false, .{
+        try std.testing.expectError(error.InvalidRequest, main.bed_parser.parseBedLine(case.row, false, &.{
             .source = .bed,
             .location = .{ .offset = 100, .line = 12 },
             .request = 8,
@@ -1067,7 +1073,7 @@ test "[edge] - [bed parser]: preserves skips, leading zeros, maximum coordinates
     for ([_][]const u8{ "", "\r", "# comment", "track", "track name=x", "browser", "browser position chr1" }) |row| {
         var failure: diagnostics.Failure = undefined;
         failure.reset(.get);
-        const parsed = try main.bed_parser.parseBedLine(row, true, .{}, &failure);
+        const parsed = try main.bed_parser.parseBedLine(row, true, &.{}, &failure);
         try std.testing.expect(parsed == .skip);
         try std.testing.expect(failure.primary() == null);
     }
@@ -1076,23 +1082,27 @@ test "[edge] - [bed parser]: preserves skips, leading zeros, maximum coordinates
         "seq\t18446744073709551614\t18446744073709551615",
         "seq\t0\t1\tname\t0\t?",
         "seq\t0\t1\tname\t0\t",
+        "trackless\t0\t1",
+        "browser\t0\t1\t\t\t-\tmore",
     };
     const expected = [_]main.bed_parser.Region{
         .{ .chrom = "seq", .start_1based = 1, .end_1based = 1, .strand = .reverse },
         .{ .chrom = "seq", .start_1based = std.math.maxInt(u64), .end_1based = std.math.maxInt(u64), .strand = .forward },
         .{ .chrom = "seq", .start_1based = 1, .end_1based = 1, .strand = .invalid },
         .{ .chrom = "seq", .start_1based = 1, .end_1based = 1, .strand = .forward },
+        .{ .chrom = "trackless", .start_1based = 1, .end_1based = 1, .strand = .forward },
+        .{ .chrom = "browser", .start_1based = 1, .end_1based = 1, .strand = .reverse },
     };
     for (rows, expected) |row, want| {
         var failure: diagnostics.Failure = undefined;
         failure.reset(.get);
-        const parsed = try main.bed_parser.parseBedLine(row, false, .{}, &failure);
+        const parsed = try main.bed_parser.parseBedLine(row, false, &.{}, &failure);
         try std.testing.expect(failure.primary() == null);
         try std.testing.expectEqualDeep(main.bed_parser.ParseResult{ .region = want }, parsed);
     }
     var failure: diagnostics.Failure = undefined;
     failure.reset(.get);
-    try std.testing.expectError(error.InvalidRequest, main.bed_parser.parseBedLine(rows[2], true, .{
+    try std.testing.expectError(error.InvalidRequest, main.bed_parser.parseBedLine(rows[2], true, &.{
         .source = .bed,
         .location = .{ .line = 9, .offset = 40 },
     }, &failure));
@@ -1110,7 +1120,7 @@ test "[failure] - [bed parser]: owns bounded previews after the input is reused"
     @memcpy(row[0..6], "seq\t0\t");
     var failure: diagnostics.Failure = undefined;
     failure.reset(.get);
-    try std.testing.expectError(error.InvalidRequest, main.bed_parser.parseBedLine(&row, false, .{ .source = .bed }, &failure));
+    try std.testing.expectError(error.InvalidRequest, main.bed_parser.parseBedLine(&row, false, &.{ .source = .bed }, &failure));
     @memset(&row, 0);
     const primary = failure.primary().?;
     const preview = primary.details.@"request.bed.coordinate_out_of_range".value.?;
@@ -1248,7 +1258,7 @@ test "[failure] - [get diagnostics]: captures the actual protein sample and sour
     try std.testing.expectEqual(@as(?diagnostics.SourceId, .fasta), failure.primary().?.at.source);
 }
 
-test "[cli] - [get diagnostics]: discards pending stdout after a later malformed BED row" {
+test "[cli] - [get diagnostics]: a malformed BED row in a pipe discards what is still pending" {
     const allocator = std.testing.allocator;
     const path = try uniqueArtifactPath(allocator, "get-abort-bed", "bed");
     defer allocator.free(path);
@@ -1257,17 +1267,19 @@ test "[cli] - [get diagnostics]: discards pending stdout after a later malformed
     defer rows.deinit();
     for (0..8192) |_| try rows.writer.writeAll("seq1\t0\t1\n");
     try rows.writer.writeAll("seq1\n");
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
-    try std.Io.File.writeStreamingAll(file, io, rows.written());
-    file.close(io);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = rows.written() });
     var expected = std.Io.Writer.Allocating.init(allocator);
     defer expected.deinit();
     for (0..8192) |_| try expected.writer.writeAll(">seq1:1-1\nA\n");
     const label = try support.textLabel(allocator, path);
     defer allocator.free(label);
-    const expected_delivery = try std.fmt.allocPrint(allocator, "error [request.bed.field_missing] get: {s}:8193 column=5 offset=73732 request=8193: A required BED field is missing or empty. field=start column_number=2\nhint: Correct the request named above.\n", .{label});
-    defer allocator.free(expected_delivery);
-    try support.expectCliResult(allocator, &.{ ZFASTA_BIN, "get", "tests/data/simple.fasta", "--bed", path, "--summary" }, 1, expected.written()[0..65537], expected_delivery);
+    for ([_][]const u8{ "\"stdin\"", label }, [_]usize{ 65537, 0 }) |source, delivered| {
+        const message = try std.fmt.allocPrint(allocator, "error [request.bed.field_missing] get: {s}:8193 column=5 offset=73732 request=8193: A required BED field is missing or empty. field=start column_number=2\nhint: Correct the request named above.\n", .{source});
+        defer allocator.free(message);
+        if (delivered == 0) {
+            try expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", "tests/data/simple.fasta", "--bed", path, "--summary" }, 1, message);
+        } else try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "get", "tests/data/simple.fasta", "--bed", "-", "--summary" }, rows.written(), 1, expected.written()[0..delivered], message);
+    }
 }
 
 test "[failure] - [get diagnostics]: releases allocation failures in positional and cached file modes" {
@@ -1440,7 +1452,7 @@ test "[cli] - [get]: many .zfi lookups keep every record's bytes, uniform or not
     var fasta: std.ArrayList(u8) = .empty;
     var names: std.ArrayList(u8) = .empty;
     var expected: std.ArrayList(u8) = .empty;
-    var bases: [600][10]u8 = undefined;
+    var bases: [2_500][10]u8 = undefined;
     for (&bases, 0..) |*seq, i| {
         var rest = i;
         for (seq) |*base| {
@@ -1448,13 +1460,13 @@ test "[cli] - [get]: many .zfi lookups keep every record's bytes, uniform or not
             rest /= 4;
         }
     }
-    for (0..600) |i| {
+    for (0..2_500) |i| {
         const seq: []const u8 = &bases[i];
         try fasta.print(allocator, ">rec{d}\n", .{i});
         if (i % 3 == 0) try fasta.print(allocator, "{s}\n{s}\n{s}\n", .{ seq[0..3], seq[3..8], seq[8..] }) else try fasta.print(allocator, "{s}\n{s}\n{s}\n", .{ seq[0..4], seq[4..8], seq[8..] });
     }
-    for (0..600) |k| {
-        const i = (k * 7) % 600;
+    for (0..2_500) |k| {
+        const i = (k * 7) % 2_500;
         try names.print(allocator, "rec{d}\n", .{i});
         try expected.print(allocator, ">rec{d}\n{s}\n", .{ i, &bases[i] });
     }
@@ -1464,6 +1476,6 @@ test "[cli] - [get]: many .zfi lookups keep every record's bytes, uniform or not
     defer std.Io.Dir.cwd().deleteFile(io, zfi_path) catch {};
     const names_path = try writeFastaArtifact(allocator, "get-many-lookups-names", names.items);
     defer std.Io.Dir.cwd().deleteFile(io, names_path) catch {};
-    try support.expectCliResult(allocator, &.{ ZFASTA_BIN, "index", fasta_path }, 0, "", try std.fmt.allocPrint(allocator, "wrote {s} (600 sequences)\n", .{zfi_path}));
+    try support.expectCliResult(allocator, &.{ ZFASTA_BIN, "index", fasta_path }, 0, "", try std.fmt.allocPrint(allocator, "wrote {s} (2500 sequences)\n", .{zfi_path}));
     try expectCliSuccess(allocator, &.{ ZFASTA_BIN, "get", fasta_path, "--names", names_path }, expected.items);
 }

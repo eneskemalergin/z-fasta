@@ -56,7 +56,8 @@ Three changes need action:
 - **Uneven lines** (`validate`, `validate --fix`): a file whose lines differ in width is checked in 40% less time and repaired in a third less.
 - **Memory of a file with many records** (`validate`): it stays below 9 MiB, where a million records took 19 MiB and 16 million 283. Past 65,536 records only an 8-byte hash of each name is kept, and past about a million the hashes go to a temporary file. The report is the same. A file with more than 65,536 records and a repeated name is read twice. With `--index`, 4 million records take 10 MiB instead of 110, and a million with a `.fai` in another order 49 instead of 127. From a pipe nothing changes. `--max-name-memory` of 10 MiB or more is no longer reached by the number of records.
 - **Zig package**: `validation.NameSource` has `environ`, which allows the check a temporary file. Without it the hashes stay in memory.
-- **Lists of names, with a `.fai`** (`get --names`, `get --bed`): a long list takes half the memory and up to half the time. All 575,748 names of Swiss-Prot take 47 MiB instead of 99. A list from a pipe costs what it costs from a file, up to 1/16 of the size of the `.fai`: on 4 million records, 1,000 names take 19 ms and 1 MiB instead of 490 ms and 318 MiB. A longer one takes about half the memory it did, and less time.
+- **Long lists of names, with a `.zfi`** (`get --names`): they take about half the memory, 8 MiB instead of 17 for all 575,748 names of Swiss-Prot. In file order they take up to 6% more time.
+- **Lists of names, with a `.fai`** (`get --names`, `get --bed`): a long list takes less than half the memory and up to 60% less time. All names of Swiss-Prot take 39 MiB instead of 99. A list from a pipe costs what it costs from a file, up to 1/16 of the size of the `.fai`: on 4 million records, 1,000 names take 19 ms and 1 MiB instead of 490 ms and 318 MiB. A longer one takes about half the memory it did, and less time.
 - **Opening a `.fai`** (Zig package): on files with many records it needs less than half the memory and is faster.
 - **`index --emit-fai`** is faster on files with many records: about 25% less time on 1 million records and on Swiss-Prot, 14% on the human transcripts.
 
@@ -66,6 +67,7 @@ Three changes need action:
 
 ### Fixed
 
+- **A wrong line in a long list** (`get --names`, `get --bed`): a list in a file is checked to its end before anything is written, so a name that is not in the index, a region past the end of its record, or a damaged row leaves the output empty. Before, a list of more than 65,536 names or 4,096 rows could write the records of the lines before it, and in `z-fasta get ref.fa --bed list.bed | z-fasta stats -` the report was about those. A list from a pipe is still checked in parts.
 - **Repeated names beside a `.fai`** (`stats`): every record with bases counts. samtools leaves the later records of a name out of its `.fai`, and `stats` took the list of records from there. It does not use a `.fai` any more, so an old or damaged one no longer stops it either.
 - **Comment lines** (`validate`): a line that starts with `;` is an error of its own, `fasta.comment_line`, and its letters do not count as sequence. `--fix` refuses a file that holds one.
 - **Marks inside a sequence line** (`validate`):
