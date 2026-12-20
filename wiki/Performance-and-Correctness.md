@@ -70,6 +70,8 @@ So ask for regions together. A thousand calls for one region each cost a thousan
 z-fasta get genome.fa --bed regions.bed > regions.fa
 ```
 
+The order of a list starts to matter when it is long. Up to 10,000 names it makes little difference, but a list of every record is answered 2.5 to 4 times faster in the order of the file than shuffled, because `get` can read the file from front to back. A list that was taken from the file itself is in that order already.
+
 ## Why memory stays flat
 
 - **Sequence** passes through fixed buffers in every command, so a longer chromosome takes longer and no more memory. Only a record with uneven lines costs more, for the table of its lines.
