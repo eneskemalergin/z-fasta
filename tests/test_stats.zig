@@ -512,6 +512,7 @@ test "[cli] - [stats]: a file without an index and standard input get the report
         "\n\r\n>a\r\nAC GT\r\nACGTACGT\r\n\r\nAC\r\n>b\r\nTT",
         ">p\nMKV*-X\nMKVLLAA\n>q\nMK;?\n",
         ">long\n" ++ "ACGTTGCAAC\n" ** 400 ++ "ACG\n>short\nT\n",
+        ";~ GGGG >x\r\n;NNNN\n>a\r\nACGT\r\n>b\nTT\n",
     };
     for (cases) |data| {
         errdefer std.debug.print("{s}\n", .{data[0..@min(data.len, 80)]});
@@ -526,6 +527,7 @@ test "[cli] - [stats]: a file without an index and standard input get the report
         try std.testing.expectEqualStrings(try std.mem.replaceOwned(u8, allocator, indexed, line, "  index: none\n"), direct);
         const piped = try std.mem.replaceOwned(u8, allocator, direct, try std.fmt.allocPrint(allocator, "  path: {s}\n", .{path}), "  path: stdin\n");
         try support.expectCliStdinResult(allocator, &.{ ZFASTA_BIN, "stats", "-" }, data, 0, piped, "");
+        if (data[0] == ';') for ([_][]const u8{ "  records: 2\n", "  total_symbols: 6\n", "\n  g: 1 16.67%\n", "\n  t: 3 50.00%\n", "\n  n: 0 0.00%\n" }) |wanted| try std.testing.expect(std.mem.find(u8, direct, wanted) != null);
     }
 }
 

@@ -17,7 +17,7 @@ Every option of the command line and every call of the package, with the Zig tes
   - `--genome-size`, `--assembly`: `test_stats.zig`. Real files: every value, from the file, its index, and a pipe, against `bench/lib/assembly.py`.
   - `--table`, `--json`, several files: `test_stats.zig`. Real files: the table and the JSON hold the values of the text.
 - **`validate`**, all on the four real files by `bench/lib/findings.py`, except where a file is too large for a second pass
-  - The report, its codes, and the exit status: `test_validate.zig`. Copies with one defect each: 13 made for the exact set of codes, and 600 in the defect sweep.
+  - The report, its codes, and the exit status: `test_validate.zig`. Copies with one defect each: 14 made for the exact set of codes, and 600 in the defect sweep.
   - `--strict`, `--json`: `test_validate.zig`. One copy with a warning, which has to become an error, and every check reads the JSON.
   - `--type`, `--custom-alphabet`: `test_validate.zig`. The bytes outside each alphabet, counted with `grep` and `tr`.
   - `--schema`, `--max-header-len`: `test_validate.zig`. Names and headers counted with a regular expression.

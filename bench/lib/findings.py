@@ -87,6 +87,7 @@ def crafted(records):
     yield "a digit", edited(records, 10, line=lambda s: s[:5] + b"1" + s[6:]), (), 1, ["sequence.invalid_symbol"]
     yield "a NUL in a header", edited(records, 20, header=lambda s: s[:4] + b"\0" + s[4:]), (), 1, ["fasta.header_control_byte"]
     yield "a byte order mark", b"\xef\xbb\xbf" + whole, (), 2, ["format.leading_bom"]
+    yield "a comment above the first header", b";~ made by hand\n" + whole, (), 2, ["fasta.leading_comment"]
     empty = join([*records[:30], (b">an_empty_record\n", []), *records[30:]])
     yield "an empty record", empty, (), 2, ["fasta.empty_record"]
     yield "an empty record, --strict", empty, ("--strict",), 1, ["fasta.empty_record"]

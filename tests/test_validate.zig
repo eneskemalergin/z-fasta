@@ -73,11 +73,11 @@ fn differencesOf(allocator: std.mem.Allocator, input: []const u8, output: []cons
             const end = std.mem.findScalar(u8, rest, '\n');
             const line = rest[0 .. end orelse rest.len];
             rest = rest[if (end) |at| at + 1 else rest.len..];
-            const is_header = line.len != 0 and line[0] == '>';
+            const is_header = line.len != 0 and (line[0] == '>' or (line[0] == ';' and records.items.len == 0));
             var symbols: usize = 0;
             for (line) |byte| symbols += @intFromBool(byte > ' ');
             if (is_header) {
-                try records.append(allocator, .empty);
+                if (line[0] == '>') try records.append(allocator, .empty);
             } else if (symbols != 0) try records.items[records.items.len - 1].append(allocator, symbols);
             if (side == 1) continue;
             if (!is_header and symbols == 0) {
@@ -257,11 +257,13 @@ const Content = struct {
     const Piece = union(enum) { header: []const u8, symbol: u8 };
     rest: []const u8,
     at_line_start: bool = true,
+    in_records: bool = false,
 
     fn next(self: *Content) ?Piece {
         while (self.rest.len != 0) {
             const byte = self.rest[0];
-            if (self.at_line_start and byte == '>') {
+            if (self.at_line_start and (byte == '>' or (byte == ';' and !self.in_records))) {
+                self.in_records = byte == '>';
                 const end = std.mem.findScalar(u8, self.rest, '\n') orelse self.rest.len;
                 const line = self.rest[0..end];
                 self.rest = self.rest[end..];
@@ -410,16 +412,20 @@ test "[unit] - [validate report]: names comment lines and leaves their text out 
         const report = try reportBytes(allocator, data, rules);
         defer allocator.destroy(report);
         try expectFindings(report, &.{
-            .{ .code = .@"fasta.comment_line", .occurrences = 3, .records = 2, .offset = 0, .line = 1, .column = 1, .record = null },
+            .{ .code = .@"fasta.leading_comment", .occurrences = 1, .records = 0, .offset = 0, .line = 1, .column = 1, .record = null },
+            .{ .code = .@"fasta.comment_line", .occurrences = 2, .records = 2, .offset = 26, .line = 4, .column = 1, .record = 1 },
         });
         try std.testing.expectEqual(@as(u64, 14), report.examined.symbols);
         try std.testing.expectEqual(@as(u64, 8), report.examined.lines);
         if (report.alphabet.sample) |sample| try std.testing.expectEqual(@as(u32, 14), sample.symbols);
         try std.testing.expectEqual(@as(u8, 1), report.status(false, false));
     }
-    const symbol = try reportBytes(allocator, ">a\nACGT\n;CGT\n", .{ .custom_alphabet = "ACGT;" });
+    const symbol = try reportBytes(allocator, "\n;~ x\n>a\nACGT\n;CGT\n", .{ .custom_alphabet = "ACGT;" });
     defer allocator.destroy(symbol);
-    try expectFindings(symbol, &.{});
+    try expectFindings(symbol, &.{
+        .{ .code = .@"fasta.leading_comment", .occurrences = 1, .records = 0, .offset = 1, .line = 2, .column = 1, .record = null },
+    });
+    try std.testing.expectEqual(@as(u8, 2), symbol.status(false, false));
     try std.testing.expectEqual(@as(u64, 8), symbol.examined.symbols);
 }
 
@@ -770,6 +776,7 @@ test "[fuzz] - [validate scan]: completes on any bytes and repairs idempotently"
         support.fuzzSeed(">a b\nACGTAC\nACG;AC\nACGTAC\n", &.{ @intFromEnum(validator.Alphabet.any), 3, 64 }),
         support.fuzzSeed("\xEF\xBB\xBF\r\n>a b\r\nAC GT\r\n\r\nACG\r\n>a\r\n>c\r\nMKV*-", &.{ @intFromEnum(validator.Alphabet.auto), 3, 5 }),
         support.fuzzSeed(";note\n>a\nACGT\n;note\n", &.{ @intFromEnum(validator.Alphabet.dna), 60, 1 }),
+        support.fuzzSeed("\n;~ note >b \r\n;\n>a\nACGT\n", &.{ @intFromEnum(validator.Alphabet.dna), 3, 2 }),
         support.fuzzSeed("\x1f\x8b\x08", &.{ @intFromEnum(validator.Alphabet.auto), 60, 1 }),
     } });
 }
@@ -999,10 +1006,13 @@ test "[unit] - [validate fix]: rewrites layout and keeps headers and symbols" {
     const clean = try repairBytes(allocator, ">x\nACGTACGT\nACG\n", 8);
     defer allocator.free(clean);
     try std.testing.expectEqualStrings(">x\nACGTACGT\nACG\n", clean);
+    const commented = try repairBytes(allocator, "\xEF\xBB\xBF;~ made  by: >b \r\n\r\n;\n>x\nACGTAC\n", 4);
+    defer allocator.free(commented);
+    try std.testing.expectEqualStrings(";~ made  by: >b \n;\n>x\nACGT\nAC\n", commented);
 }
 
 test "[failure] - [validate fix]: refuses what it cannot keep" {
-    for ([_][]const u8{ "junk\n>a\nAC\n", ";note\n>a\nAC\n", ">a\n;note\nAC\n", ">a\x01\nAC\n", ">a\nA\x00C\n", "", "  \n" }) |data| {
+    for ([_][]const u8{ "junk\n>a\nAC\n", ";note\n", ">a\n;note\nAC\n", ";note\n>a\n;note\nAC\n", ">a\x01\nAC\n", ">a\nA\x00C\n", "", "  \n" }) |data| {
         try std.testing.expectError(error.RepairRefused, repairBytes(std.testing.allocator, data, 60));
     }
 }
@@ -1029,7 +1039,7 @@ test "[property] - [validate fix]: the report names every change of the copy, an
             const marks_nothing = byte.* == ';' or (byte.* == '>' and i != 0 and messy[i - 1] != '\n');
             if (lone_cr or marks_nothing or (byte.* < ' ' and std.mem.findScalar(u8, "\r\n\t", byte.*) == null)) byte.* = 'A';
         }
-        const lead = ([_][]const u8{ "", "\xEF\xBB\xBF", "\n \t\r\n", "\xEF\xBB\xBF\r\n" })[random.uintLessThan(usize, 4)];
+        const lead = ([_][]const u8{ "", "\xEF\xBB\xBF", "\n \t\r\n", "\xEF\xBB\xBF\r\n", ";~ a: >b \r\n\n;\n" })[random.uintLessThan(usize, 5)];
         const data = try std.mem.concat(allocator, u8, &.{ lead, messy });
         defer allocator.free(data);
         const width = ([_]u64{ 1, 7, 60, 61, 80, 1000 })[random.uintLessThan(usize, 6)];
@@ -1365,7 +1375,7 @@ test "[cli] - [validate fix]: refuses blocked rewrites and keeps the destination
         try support.expectDiagnostic(allocator, result.stderr, .@"repair.blocked");
         try std.testing.expectEqualStrings("previous destination\n", try readTestFile(allocator, output));
         try std.testing.expectEqualStrings(data, try readTestFile(allocator, input));
-        const hint = if (std.mem.find(u8, data, "\n;") == null) "Correct the file at the place named above first." else try std.fmt.allocPrint(allocator, "Take the comment lines out first: grep -v '^;' {s}", .{input});
+        const hint = if (std.mem.find(u8, data, "\n;") == null) "Correct the file at the place named above first." else try std.fmt.allocPrint(allocator, "Take the comment lines out of the records first: awk '/^>/ {{ r = 1 }} !r || !/^;/' {s}", .{input});
         const text = try std.process.run(allocator, threaded.io(), .{ .argv = &.{ ZFASTA_BIN, "validate", "--fix", "-o", output, input } });
         try std.testing.expect(std.mem.endsWith(u8, text.stderr, try std.fmt.allocPrint(allocator, "\nhint: {s}\n", .{hint})));
     }
@@ -1699,6 +1709,19 @@ test "[cli] - [validate index]: matches the records index writes" {
             \\
         , .{ path, "zfi index: 3 of 3 entries matched" });
         try expectCliResult(allocator, &.{ ZFASTA_BIN, "validate", "--index", path }, 1, expected, "");
+    }
+
+    {
+        const commented = ";~ GGGG\n\n>a\nACGT\n";
+        const path = try writeFastaArtifact(allocator, "validate-index-commented", commented);
+        defer deletePair(allocator, path, ".zfi");
+        try writeZfi(allocator, path, commented);
+        try expectCliResult(allocator, &.{ ZFASTA_BIN, "validate", "--index", path }, 2, try std.fmt.allocPrint(allocator,
+            \\WARNINGS {s}: 0 errors in 0 codes, 1 warning in 1 code; 0 of 1 record with errors, 0 with warnings
+            \\warning [fasta.leading_comment] 1 line; first at line 1 column 1: Line above the first header is a ';' comment, which some tools refuse.
+            \\complete: examined 17 bytes, 4 lines, 1 record, 4 symbols; nucleotide alphabet chosen from 4 symbols; zfi index: 1 of 1 entry matched
+            \\
+        , .{path}), "");
     }
 
     const uniform = try writeFastaArtifact(allocator, "validate-index-fai", ">a\nACGT\nAC\n>b\nGG\n");

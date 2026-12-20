@@ -1,9 +1,9 @@
 //! Validates FASTA for `z-fasta validate` in one streaming pass through a fixed buffer; `--fix`
-//! writes the repaired copy during the same pass. Rules follow `fasta.zig`, but a line that starts
-//! with `;` is a comment unless a custom alphabet holds `;`. A line ends at LF or CRLF. Each code
-//! keeps an exact count, its records, and its first occurrence. The first 65,536 names of a file
-//! are compared as they come; of more only the hashes are kept. If one repeats there, or beside a
-//! name table that differs, a second read compares the names behind it. A stream keeps every name.
+//! writes the repaired copy during the same pass. Rules follow `fasta.zig`, but in a record too a
+//! line that starts with `;` is a comment, unless a custom alphabet holds `;`. A line ends at LF or
+//! CRLF. Each code keeps an exact count, its records, and its first occurrence. The first 65,536
+//! names of a file are compared as they come; of more only the hashes are kept. If one repeats, or
+//! a name table differs, a second read compares the names behind it. A stream keeps every name.
 //! The alphabet comes from the first 100,000 symbols unless set. `--fix` refuses content it cannot
 //! keep and publishes atomically, from an unchanged file only; after a failed `repair` the caller
 //! discards the output. `--index` runs `index`'s scanner on the same windows and compares a `.zfi`
@@ -189,6 +189,7 @@ const HASHED_NAMES_BYTES = 10 * 1024 * 1024;
 const REPORT_CODES = [_]diagnostics.Code{
     .@"fasta.no_records",
     .@"fasta.content_before_header",
+    .@"fasta.leading_comment",
     .@"fasta.comment_line",
     .@"fasta.header_control_byte",
     .@"fasta.sequence_control_byte",
@@ -981,7 +982,7 @@ const Scan = struct {
                     i += 1;
                     continue;
                 }
-                const kind: @FieldType(Line, "kind") = if (data[i] == ';' and !self.semicolon_is_symbol) .comment else if (self.record.ordinal == 0) .preamble else .sequence;
+                const kind: @FieldType(Line, "kind") = if (data[i] == ';' and (!self.semicolon_is_symbol or self.record.ordinal == 0)) .comment else if (self.record.ordinal == 0) .preamble else .sequence;
                 if (kind == .sequence and self.mayBePlain(data[i])) {
                     const lines = self.denseLines(data, i);
                     if (lines != 0) {
@@ -1133,7 +1134,7 @@ const Scan = struct {
     fn content(self: *Scan, bytes: []const u8, at: u64) diagnostics.Error!void {
         switch (self.line.kind) {
             .start => unreachable,
-            .comment => {},
+            .comment => try self.copyComment(bytes),
             .preamble => {
                 if (self.line.content_at == null) {
                     for (bytes, 0..) |byte, index| {
@@ -1277,7 +1278,7 @@ const Scan = struct {
             .preamble => if (self.line.content_at) |index| {
                 self.count(.{ .@"fasta.content_before_header" = .{ .content_bytes = .{ .exact = self.line.len } } }, self.fileAt(self.line.start + index));
             },
-            .comment => self.count(.{ .@"fasta.comment_line" = {} }, self.recordAt(self.line.start)),
+            .comment => try self.endComment(),
             .header => try self.endHeader(),
             .sequence => self.endSequenceLine(ending),
         }
@@ -1291,8 +1292,21 @@ const Scan = struct {
         self.line = .{};
     }
 
+    fn copyComment(self: *Scan, bytes: []const u8) diagnostics.Error!void {
+        @branchHint(.cold);
+        if (self.record.ordinal != 0) return;
+        if (self.rewrite) |sink| sink.write(bytes) catch |err| return self.writeFailed(err);
+    }
+
+    fn endComment(self: *Scan) diagnostics.Error!void {
+        @branchHint(.cold);
+        const above = self.record.ordinal == 0;
+        if (above) self.count(.{ .@"fasta.leading_comment" = {} }, self.fileAt(self.line.start)) else self.count(.{ .@"fasta.comment_line" = {} }, self.recordAt(self.line.start));
+        try self.copyComment("\n");
+    }
+
     fn countCopiedLine(self: *Scan, ending: ?LineEnding) void {
-        if (self.line.kind != .header and self.line.symbols == 0) {
+        if (self.line.kind != .header and self.line.kind != .comment and self.line.symbols == 0) {
             self.copy.blank_lines_removed += 1;
             return;
         }

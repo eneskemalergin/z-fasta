@@ -78,7 +78,7 @@ On an ordinary FASTA the rows are the ones `samtools faidx` writes. The two tool
 - **Repeated names.** z-fasta writes a row for every record. samtools keeps the first and warns.
 - **Names after a space.** For `> chr1`, z-fasta reads an empty identifier. samtools skips the space and reads `chr1`.
 - **Spaces at the end of lines.** samtools indexes a record when every full line ends in the same number of them. z-fasta refuses to write a `.fai` for any.
-- **Layouts.** z-fasta accepts a file whose last record is empty, and a blank line before a record's first bases; samtools refuses both. When CRLF lines are followed by a last line that ends in a plain LF and holds one base more, samtools takes that base for the place of the carriage return and accepts the record; z-fasta refuses it.
+- **Layouts.** z-fasta accepts a file whose last record is empty, a blank line before a record's first bases, and [comments](FASTA-Records#comments) above the first header; samtools refuses all three. When CRLF lines are followed by a last line that ends in a plain LF and holds one base more, samtools takes that base for the place of the carriage return and accepts the record; z-fasta refuses it.
 
 ## Damaged files
 

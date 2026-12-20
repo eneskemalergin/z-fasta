@@ -72,7 +72,7 @@ An error means that a command, or another tool, will refuse the file or read it 
 | ------------------------------ | ------------------------------------------------------- |
 | `fasta.no_records`             | the file holds no header                                |
 | `fasta.content_before_header`  | text before the first `>`                               |
-| `fasta.comment_line`           | a line that starts with `;`, an old form of comment     |
+| `fasta.comment_line`           | a line in a record that starts with `;`                 |
 | `fasta.empty_identifier`       | nothing between `>` and the first space                 |
 | `fasta.duplicate_identifier`   | a name already used by an earlier record                |
 | `fasta.identifier_too_long`    | a name over 65,535 bytes, which no index can hold       |
@@ -82,6 +82,7 @@ An error means that a command, or another tool, will refuse the file or read it 
 
 | Warnings                          | What it means                                        |
 | --------------------------------- | ---------------------------------------------------- |
+| `fasta.leading_comment`           | a `;` comment line above the first header            |
 | `fasta.empty_record`              | a header with no symbols after it                    |
 | `fasta.long_header`               | more than 1,024 bytes after the `>`                  |
 | `fasta.sequence_header_marker`    | a `>` in the middle of a sequence line               |
@@ -110,7 +111,7 @@ complete: examined 9 bytes, 2 lines, 1 record, 4 symbols; dna alphabet
 - `--type dna` accepts the IUPAC codes without `U`, and `--type rna` the same codes with `U` in place of `T`. The automatic nucleotide alphabet accepts both letters.
 - `--type protein` accepts the 26 letters, `*` for a stop, and `-` for a gap.
 - `--type any` accepts every symbol and still checks everything else.
-- `--custom-alphabet` takes the exact bytes to accept, and here case matters. With `;` among them, it is a symbol and never starts a comment. An aligned DNA file is the usual reason. A gap is not a nucleotide code, so a few of them are reported as errors, and many of them make the file pass for protein:
+- `--custom-alphabet` takes the exact bytes to accept, and here case matters. With `;` among them, it is a symbol in every record. An aligned DNA file is the usual reason. A gap is not a nucleotide code, so a few of them are reported as errors, and many of them make the file pass for protein:
 
 ```console
 $ printf '>a\nACG--T\n>b\nACGTTT\n' | z-fasta validate --custom-alphabet ACGTN- -
@@ -164,7 +165,7 @@ error [sequence.invalid_symbol] 1 byte in 1 record; first at line 2 column 20, r
 complete: examined 70 bytes, 5 lines, 3 records, 26 symbols; nucleotide alphabet chosen from 26 symbols
 ```
 
-The report describes the input. The exit status leaves out the layout warnings, since the copy no longer has them; here it is 1 because of the two errors, which the copy still holds. Check the copy before you use it. Headers are copied byte for byte, and sequence lines are wrapped at 60 symbols, or at the number `--width` gives.
+The report describes the input. The exit status leaves out the layout warnings, since the copy no longer has them; here it is 1 because of the two errors, which the copy still holds. Check the copy before you use it. Headers and the [comments](FASTA-Records#comments) above the first one are copied byte for byte, and sequence lines are wrapped at 60 symbols, or at the number `--width` gives.
 
 The last line of the report says what the copy changed, and that can be more than the warnings name. CRLF line endings, blank lines before the first header, and even lines of another width are nothing to warn about, but the copy does not keep them:
 
@@ -187,7 +188,7 @@ The copy goes to the file named by `-o`, which cannot be the input, whether by a
 **Some files are refused**, with `repair.blocked`, because a copy could not keep what they hold:
 
 - text before the first header, which belongs to no record
-- a `;` comment line, whose text is no sequence and has no place in the copy
+- a `;` comment line in a record, whose text is no sequence and has no place in the copy
 - a control byte in a header or a sequence line
 - a `>` or a `;` in the middle of a sequence line, which new wrapping could turn into a header or a comment
 - no records at all

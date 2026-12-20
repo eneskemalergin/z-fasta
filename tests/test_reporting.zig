@@ -201,7 +201,7 @@ test "[unit] - [reporting]: a hint shows the command with the path as the shell 
         inline for (.{
             .{ diagnostics.Details{ .@"index.not_found" = .{ .zfi_source = .zfi, .fai_source = .fai } }, "Make one with: z-fasta index " },
             .{ diagnostics.Details{ .@"index.source_mtime_in_future" = .{ .source_mtime_ns = 2, .clock_ns = 1 } }, "Use a .zfi, which works with any date: z-fasta index " },
-            .{ diagnostics.Details{ .@"repair.blocked" = .{ .blocker = .{ .comment_line = {} }, .repair_policy = .preserve_symbols } }, "Take the comment lines out first: grep -v '^;' " },
+            .{ diagnostics.Details{ .@"repair.blocked" = .{ .blocker = .{ .comment_line = {} }, .repair_policy = .preserve_symbols } }, "Take the comment lines out of the records first: awk '/^>/ { r = 1 } !r || !/^;/' " },
             .{ diagnostics.Details{ .@"index.unsupported_version" = .{ .found_version = 2, .supported_version = 3 } }, "Another version of z-fasta wrote it. Make it again with: z-fasta index " },
             .{ diagnostics.Details{ .@"index.source_size_mismatch" = .{ .stored_bytes = 1, .actual_bytes = 2 } }, "If this is the right FASTA, make its index again with: z-fasta index " },
         }) |hint| {

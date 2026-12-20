@@ -22,7 +22,7 @@ TACA
 </p>
 <p align="center"><sub><b>Figure 1.</b> The first record of <code>example.fa</code>. The highlighted bytes are the whole name, the one <code>get</code> looks up. The description is never part of it. Each dashed box is one byte that is not part of the sequence.</sub></p>
 
-[The identifier](#the-identifier) | [Symbols](#symbols) | [Lines](#lines) | [Empty and repeated records](#empty-and-repeated-records) | [Nucleotide or protein](#nucleotide-or-protein)
+[The identifier](#the-identifier) | [Symbols](#symbols) | [Comments](#comments) | [Lines](#lines) | [Empty and repeated records](#empty-and-repeated-records) | [Nucleotide or protein](#nucleotide-or-protein)
 
 ## The identifier
 
@@ -67,7 +67,39 @@ ACgtA?-N
 
 `index` says that one symbol does not fit, and `get` returns the `?` all the same, because it is in the file. Where it is, and whether it is wrong, is for [`validate`](Validation-and-Repair) and you. The one exception is a `>` in the middle of a sequence line. Only a `>` at the start of a line begins a header, so `index` refuses such a file instead of taking a header for sequence ([Damaged files](Indexing#damaged-files)).
 
-Some old files hold comments, on lines that start with `;`. `index`, `get`, and `stats` read such a line as sequence, letters and all, as seqtk and SeqKit do, while samtools refuses the file unless the line is as long as its neighbors. `validate` reports each one as an error, so take them out first: `grep -v '^;' old.fa > clean.fa`.
+## Comments
+
+Some files begin with lines that start with `;` and say where the sequences come from:
+
+<!-- file: commented.fa -->
+```text
+;~ title: two pieces
+>a
+ACGTAC
+GT
+```
+
+```console
+$ z-fasta index --emit-fai commented.fa
+a	8	24	6	7
+$ z-fasta validate commented.fa
+WARNINGS commented.fa: 0 errors in 0 codes, 1 warning in 1 code; 0 of 1 record with errors, 0 with warnings
+warning [fasta.leading_comment] 1 line; first at line 1 column 1: Line above the first header is a ';' comment, which some tools refuse.
+complete: examined 34 bytes, 4 lines, 1 record, 8 symbols; nucleotide alphabet chosen from 8 symbols
+```
+
+Above the first header, `;` lines are skipped, as blank lines are. seqtk and pyfaidx do the same. samtools, bedtools, and SeqKit 2.14 refuse the file, though samtools and bedtools read it right once a `.fai` stands beside it, and the one that z-fasta prints will do.
+
+Inside a record there is no such agreement. `index`, `get`, and `stats` read a `;` line there as sequence, letters and all, as seqtk and SeqKit do, while samtools refuses the file unless the line is as long as its neighbors. `validate` reports each one as an error, so take them out first. This keeps the lines above the first header:
+
+```console
+$ printf ';~ from the lab\n>a\nACGT\n;checked twice\nGT\n' > old.fa
+$ awk '/^>/ { r = 1 } !r || !/^;/' old.fa
+;~ from the lab
+>a
+ACGT
+GT
+```
 
 ## Lines
 

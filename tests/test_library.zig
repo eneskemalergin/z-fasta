@@ -394,7 +394,7 @@ test "[unit] - [record reader]: a '>' inside a line is part of the sequence" {
 }
 
 test "[property] - [record reader]: unbuffered and one-byte reads give the same records" {
-    const input = ">a first desc\r\nAC GT\r\n  \r\nAC\tGT\n>b\n>c x\ty \r\nG>T\n\n>d\r\nAAAA";
+    const input = ";~ made by: >x\r\n\n;\n>a first desc\r\nAC GT\r\n  \r\nAC\tGT\n>b\n>c x\ty \r\nG>T\n\n>d\r\nAAAA";
     const expected = [_][3][]const u8{
         .{ "a", "first desc", "ACGTACGT" },
         .{ "c", "x\ty", "G>T" },
@@ -472,7 +472,7 @@ test "[unit] - [record reader]: splits headers like index and trims descriptions
 }
 
 test "[edge] - [record reader]: inputs without bases yield no records and complete" {
-    for ([_][]const u8{ "", ">a\n", ">a\n>b\n\n \t\r\n" }) |input| {
+    for ([_][]const u8{ "", ";", "\n;~ >a\n", ">a\n", ">a\n>b\n\n \t\r\n" }) |input| {
         var source: std.Io.Reader = .fixed(input);
         var storage: [16]u8 = undefined;
         var failure: diagnostics.Failure = undefined;
@@ -506,7 +506,7 @@ test "[unit] - [record reader]: reads UniProt-shaped protein records" {
 }
 
 test "[failure] - [record reader]: content before the first header fails at offset zero" {
-    for ([_][]const u8{ "ACGT\n>a\nA\n", "\xEF\xBB\xBF>a\nA\n", "x\n\n>a\nA\n" }) |input| {
+    for ([_][]const u8{ "ACGT\n>a\nA\n", "\xEF\xBB\xBF>a\nA\n", "x\n\n>a\nA\n", " ;x\n>a\nA\n" }) |input| {
         var source: std.Io.Reader = .fixed(input);
         var storage: [16]u8 = undefined;
         var failure: diagnostics.Failure = undefined;

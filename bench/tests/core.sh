@@ -204,7 +204,7 @@ if [[ -x "$bench/../zig-out/bin/z-fasta" ]]; then
     OUT="$work/bin/p.fa.fai" awk -f "$bench/lib/corpus/fai.awk" <"$work/bin/p.fa" >/dev/null
     tool="$(cd "$bench/.." && pwd)/zig-out/bin/z-fasta"
     python3 -I "$bench/lib/findings.py" "$tool" "$work/bin/p.fa" protein "$work/bin" >"$work/out" || fail "findings: $(grep wrong "$work/out")"
-    [[ "$(grep -c accept "$work/out")" == 28 ]] || fail "findings: $(wc -l <"$work/out") checks"
+    [[ "$(grep -c accept "$work/out")" == 29 ]] || fail "findings: $(wc -l <"$work/out") checks"
     printf '#!/bin/bash\nfor a; do shift; [[ "$a" == --strict ]] || set -- "$@" "$a"; done\nexec %q "$@"\n' "$tool" >"$work/bin/lax"
     chmod 755 "$work/bin/lax"
     if python3 -I "$bench/lib/findings.py" "$work/bin/lax" "$work/bin/p.fa" protein "$work/bin" >"$work/out"; then fail 'findings: a dropped option went unnoticed'; fi

@@ -700,7 +700,7 @@ pub const RecordReader = struct {
     source: *std.Io.Reader,
     storage: []u8,
     failure: *diagnostics.Failure,
-    state: enum { start, header, done } = .start,
+    state: enum { start, comment, header, done } = .start,
     failed: ?diagnostics.Error = null,
     offset: u64 = 0,
     header_offset: u64 = 0,
@@ -734,6 +734,17 @@ pub const RecordReader = struct {
             switch (self.state) {
                 .done => return null,
                 .header => {},
+                .comment => {
+                    const bytes = try self.window();
+                    if (bytes.len == 0) {
+                        self.finish();
+                        return null;
+                    }
+                    const line_end = findLineFeed(bytes, 0, bytes.len);
+                    if (line_end != bytes.len) self.state = .start;
+                    if (line_end != 0) self.consume(line_end);
+                    continue;
+                },
                 .start => {
                     const bytes = try self.window();
                     if (bytes.len == 0) {
@@ -743,6 +754,10 @@ pub const RecordReader = struct {
                     if (self.offset == 0) if (diagnostics.compressedInput(bytes)) |found| return self.failure.fail(found);
                     switch (bytes[0]) {
                         '>' => if (self.offset == self.preamble_line_start) self.startHeader() else return self.contentBeforeHeader(),
+                        ';' => if (self.offset == self.preamble_line_start) {
+                            self.state = .comment;
+                            continue;
+                        } else return self.contentBeforeHeader(),
                         ' ', '\t', '\r' => {
                             self.consume(1);
                             continue;
@@ -1637,6 +1652,7 @@ pub fn scanRecords(
     var file_offset: u64 = 0;
     var preamble = options.require_initial_header;
     var preamble_line_start: u64 = 0;
+    var in_comment = false;
 
     while (true) {
         var read_diag = state.diag;
@@ -1647,14 +1663,20 @@ pub fn scanRecords(
         if (preamble) {
             for (read_buf[0..n], 0..) |byte, i| {
                 const at = file_offset + i;
+                if (in_comment and byte != '\n') continue;
                 switch (byte) {
                     ' ', '\t', '\r' => {},
-                    '\n' => preamble_line_start = at + 1,
+                    '\n' => {
+                        preamble_line_start = at + 1;
+                        in_comment = false;
+                    },
                     else => {
                         if (byte == '>' and at == preamble_line_start) {
                             preamble = false;
                             break;
                         }
+                        in_comment = byte == ';' and at == preamble_line_start;
+                        if (in_comment) continue;
                         read_diag.at.location.offset = at;
                         return read_diag.fail(.{ .@"index.initial_header_required" = .{ .byte = byte, .required_offset = preamble_line_start } }, .scan, .fasta, null);
                     },

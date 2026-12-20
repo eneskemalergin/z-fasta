@@ -90,7 +90,7 @@ The message gives the row and the column.
 
 ### The file does not start with a header
 
-`index.initial_header_required` prints the first byte that is not blank. `0xef` is the start of a byte-order mark, which some editors add. `z-fasta validate --fix -o clean.fa input.fa` writes a copy without it.
+`index.initial_header_required` prints the first byte that is neither blank nor in a `;` comment. `0xef` is the start of a byte-order mark, which some editors add. `z-fasta validate --fix -o clean.fa input.fa` writes a copy without it.
 
 ### The file is damaged
 
@@ -135,7 +135,7 @@ The report covers part of the file, so it is not a pass, even with no findings. 
 
 ### `--fix` refuses the file
 
-`repair.blocked` names what a copy could not keep: text before the first header, a `;` comment line, a control byte, or a `>` or `;` inside a sequence line. It also refuses a file without records. Comment lines can go if you do not need them: `grep -v '^;' input.fa > clean.fa`. A `>` inside a line often comes from two files joined without a newline between them. Correct it in the source, since only you can know what was meant ([Validation and repair](Validation-and-Repair#repair)).
+`repair.blocked` names what a copy could not keep: text before the first header, a `;` comment line in a record, a control byte, or a `>` or `;` inside a sequence line. It also refuses a file without records. Such comment lines can go if you do not need them: `awk '/^>/ { r = 1 } !r || !/^;/' input.fa > clean.fa`. A `>` inside a line often comes from two files joined without a newline between them. Correct it in the source, since only you can know what was meant ([Validation and repair](Validation-and-Repair#repair)).
 
 ### `--fix` refuses the output
 

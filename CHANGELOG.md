@@ -12,7 +12,7 @@ Four changes need action:
 
 - **Index every FASTA again.** The `.zfi` has a new version. An older file stops the commands with `index.unsupported_version`, and a new one stops 0.4.3 and programs that are built with its package. A `.fai` stays valid.
 - **Repair these files again, from the original.** Versions 0.4.0 to 0.4.3 could write a wrong copy of them, and so could older ones with `--fix-format-only`.
-  - A file with comment lines, which start with `;`. Their text went into the sequence.
+  - A file with comment lines in its records, which start with `;`. Their text went into the sequence.
   - A file with a `;` inside a sequence line. It could start a line of the copy and turn it into a comment.
   - A file with a `>` inside a sequence line that was repaired with `--type any`. The mark could start a new record in the copy.
 - **Run `stats` again on files with repeated names that had only a `.fai` from samtools.** The report left out every record that repeats a name, because such a `.fai` does not list it.
@@ -27,7 +27,9 @@ Four changes need action:
 - **More forms of a region** (`get`):
   - `chr1:1000` is everything from base 1000 on, and `chr1:-2000` is the first 2,000 bases. A record whose whole name has such a form is found first, so Ensembl names work as before.
   - `chr1:3-6` finds the record of that name when there is no `chr1`, so the output of `get` can be asked for its own records.
-- **Comments in a FASTA** (`validate`): a line that starts with `;` is the error `fasta.comment_line`, and its letters do not count as sequence. A `;` inside a sequence line gets the warning `fasta.sequence_comment_marker`. `--fix` refuses both.
+- **Comments in a FASTA** (`index`, `stats`, `validate`):
+  - Above the first header, lines that start with `;` are skipped, as blank lines are, so `index`, `stats`, and the package read files that begin with metadata. `validate` gives the warning `fasta.leading_comment`, because samtools and SeqKit refuse such a file, and `--fix` keeps the lines.
+  - In a record, `validate` calls such a line the error `fasta.comment_line` and does not count its letters as sequence. A `;` inside a sequence line gets the warning `fasta.sequence_comment_marker`. `--fix` refuses both.
 - **Unknown symbols** (`index`): the command warns when a file holds symbols that are neither nucleotide nor protein codes. They often come from a header that lost its `>`.
 - **Help for one command** (`z-fasta get --help`): each command prints its own help. `z-fasta --help` still prints everything.
 
