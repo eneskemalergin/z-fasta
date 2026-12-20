@@ -101,6 +101,11 @@ jobs:
         shell: bash
         run: zig build test --summary all
 
+      - name: Run tests (ReleaseSafe on ARM)
+        if: matrix.name == 'Linux aarch64'
+        shell: bash
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+
       - name: Run tests (ReleaseFast ship mode)
         shell: bash
         run: zig build test -Doptimize=ReleaseFast --summary all

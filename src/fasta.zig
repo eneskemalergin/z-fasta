@@ -682,7 +682,7 @@ fn countEach(comptime n: usize, data: []const u8, matcher: anytype, line_ends: *
 }
 
 fn addHits(comptime n: usize, lanes: *[n]SimdVec, hits: [n]@Vector(SIMD_CHUNK_SIZE, bool)) void {
-    inline for (0..n) |k| lanes[k] += @select(u8, hits[k], @as(SimdVec, @splat(1)), @as(SimdVec, @splat(0)));
+    inline for (0..n) |k| lanes[k] +%= @select(u8, hits[k], @as(SimdVec, @splat(1)), @as(SimdVec, @splat(0)));
 }
 
 fn lastBytes(data: []const u8, count: usize) SimdVec {
@@ -2636,22 +2636,22 @@ fn countVectorized(comptime vector_len: usize, data: []const u8, comptime matche
     while (data.len - pos >= vector_len * group) {
         var lanes: Vec = zero;
         for (0..group / 4) |_| {
-            inline for (0..4) |k| lanes += @select(u8, matches(Vec, data[pos + k * vector_len ..][0..vector_len].*), one, zero);
+            inline for (0..4) |k| lanes +%= @select(u8, matches(Vec, data[pos + k * vector_len ..][0..vector_len].*), one, zero);
             pos += step;
         }
         count += @reduce(.Add, @as(Wide, lanes));
     }
     var lanes: Vec = zero;
     while (data.len - pos >= step) : (pos += step) {
-        inline for (0..4) |k| lanes += @select(u8, matches(Vec, data[pos + k * vector_len ..][0..vector_len].*), one, zero);
+        inline for (0..4) |k| lanes +%= @select(u8, matches(Vec, data[pos + k * vector_len ..][0..vector_len].*), one, zero);
     }
     while (data.len - pos >= vector_len) : (pos += vector_len) {
-        lanes += @select(u8, matches(Vec, data[pos..][0..vector_len].*), one, zero);
+        lanes +%= @select(u8, matches(Vec, data[pos..][0..vector_len].*), one, zero);
     }
     const rest = data.len - pos;
     if (rest != 0) {
         const fresh = std.simd.iota(u8, vector_len) >= @as(Vec, @splat(@intCast(vector_len - rest)));
-        lanes += @select(u8, matches(Vec, data[data.len - vector_len ..][0..vector_len].*), one, zero) & @select(u8, fresh, one, zero);
+        lanes +%= @select(u8, matches(Vec, data[data.len - vector_len ..][0..vector_len].*), one, zero) & @select(u8, fresh, one, zero);
     }
     return count + @reduce(.Add, @as(Wide, lanes));
 }

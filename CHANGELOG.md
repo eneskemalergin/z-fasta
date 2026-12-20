@@ -70,6 +70,7 @@ Four changes need action:
 - **Lists with a wrong line** (`get --names`, `get --bed`): a list in a file is checked to its end before anything is written, so an unknown name, a region past the end of its record, or a damaged row leaves the output empty. Before, a list of more than 65,536 names or 4,096 rows could write a part first, and `z-fasta get ref.fa --bed list.bed | z-fasta stats -` reported on that part. A long list from a pipe is still checked in parts.
 - **Changes of a repaired copy** (`validate --fix`): the last line of the report, and `copy` in the JSON, say what the copy changed. Before, the report said `no findings` for a file with CRLF line endings or with blank lines before the first header, although the copy differed.
 - **Header marks inside a sequence** (`validate --type any`): a `>` is found on every line. Before, it could go unnoticed after the first line of a record.
+- **Overflow checks on ARM** (Zig package): a program that builds the package in ReleaseSafe for ARM could stop with an integer overflow on a correct file. Release binaries have no such checks and were not affected.
 - **Outdated `.fai`** (`stats`): an old or damaged `.fai` beside the FASTA no longer stops the command, which does not use it any more.
 - **Temporary files** (`index`): they go to `/var/tmp` before `/tmp`, which many Linux systems keep in memory, and an interrupted run leaves none behind.
 
