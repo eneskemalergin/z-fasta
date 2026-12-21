@@ -84,6 +84,17 @@ command seqkit "{bin} faidx -l {regions} {in}"
 command seqtk "{bin} subseq {in} {regions}"
 input human-transcripts,human-proteome,swissprot
 
+family lists "1,000 whole records by name, 100,000, or all, in the order of the file or shuffled"
+repeat 5
+vary list 1000,1000-shuffled,100000,100000-shuffled,all,all-shuffled
+command z-fasta "{bin} get {zfi} --names {regions}"
+command z-fasta-fai "{bin} get {in} --names {regions}"
+command rust-bio "{bin} get {in} --names {regions}"
+command samtools "{bin} faidx -r {regions} {in}"
+command seqkit "{bin} grep -f {regions} {in}"
+command seqtk "{bin} subseq {in} {regions}"
+input swissprot
+
 family rc "the reverse complement of 1,000,000 bases"
 repeat 11
 command z-fasta "{bin} get {zfi} {region} --rc"
@@ -122,6 +133,7 @@ request() { # family source value -> stem
     case "$1" in
         requests | package | uneven) printf '%s/requests/%s/many-%s\n' "$DATA" "$2" "$3" ;;
         length) printf '%s/requests/%s/span-%s\n' "$DATA" "$2" "$3" ;;
+        lists) printf '%s/requests/%s/list-%s\n' "$DATA" "$2" "$3" ;;
         turn) printf '%s/requests/%s/%s\n' "$DATA" "$2" "$3" ;;
         record | names | rc) printf '%s/requests/%s/%s\n' "$DATA" "$2" "$1" ;;
         *) printf '%s/requests/%s/one\n' "$DATA" "$2" ;;
@@ -132,7 +144,7 @@ case_params() { # family source value
     stem="$(request "$1" "$2" "$3")"
     case "$1" in
         requests | package | uneven) printf 'bed=%s.bed;regions=%s.regions\n' "$stem" "$stem" ;;
-        names) printf 'regions=%s.regions\n' "$stem" ;;
+        names | lists) printf 'regions=%s.regions\n' "$stem" ;;
         *)
             region="$(head -1 "$stem.regions" 2>/dev/null)" || region=missing
             case "$1:$3" in turn:rc) flag=--rc ;; turn:complement | turn:reverse) flag="--$3-only" ;; esac
@@ -148,11 +160,12 @@ case_paths() { # family fasta source value
 }
 feature_prepare() {
     [[ "$ZFASTA" != "$ZFASTA_DEFAULT" ]] || (cd "$REPO" && zig build bench-library -Doptimize=ReleaseFast -Dcpu=x86_64_v3)
-    local src key dir
+    local src key dir more
     for src in $(tr ' ' '\n' <<<"${FAM_INPUTS[*]}" | sort -u); do
-        dir="$DATA/requests/$src" key="$(fileid "$(fasta_of "$src")") $(cksum <"$BENCH/lib/requests.py")"
+        more="$([[ " ${FAM_INPUTS[lists]}" != *" $src "* ]] || echo lists)"
+        dir="$DATA/requests/$src" key="$(fileid "$(fasta_of "$src")") $(cksum <"$BENCH/lib/requests.py") $more"
         if [[ "$(cat "$dir/requests.key" 2>/dev/null)" != "$key" ]]; then
-            python3 -I "$BENCH/lib/requests.py" "$(fasta_of "$src")" "$dir"
+            python3 -I "$BENCH/lib/requests.py" "$(fasta_of "$src")" "$dir" $more
             printf '%s\n' "$key" >"$dir/requests.key"
         fi
         fasta_of "$src"
@@ -172,8 +185,9 @@ fact() {
         return
     fi
     # fastahack prints bases with no header line. z-fasta must print what samtools prints, byte for byte.
+    # seqtk always writes in the order of the file, and SeqKit does where it picks records by a list.
     local how=""
-    case "$LANE" in seqtk) how=any-order ;; z-fasta*) how=exact ;; esac
+    case "$LANE:$FAMILY" in seqtk:* | seqkit:lists) how=any-order ;; z-fasta*) how=exact ;; esac
     { [[ "$LANE" != fastahack ]] || printf '>fastahack\n'; cat; } |
         python3 -I "$BENCH/lib/requests.py" --check "$sum" ${how:+"$how"} |
         sed "$([[ "$EXPECTED" != reject ]] || echo 's/^accept$/right anyway/')"
@@ -339,6 +353,7 @@ An index is built once and then used for every lookup, so what a lookup costs is
 - **With a \`.fai\`:** z-fasta reads it only as far as the name it needs, so its time depends on the file: $(rep range lookup z-fasta-fai time).
 - **Many regions:** 10,000 regions of the human transcripts take $(rep value requests human-transcripts:n=10000 z-fasta time) in one call; the fastest other tool is $(rep lead requests human-transcripts:n=10000). After the start, a region costs the same with either index.
 - **A whole chromosome:** chromosome 1, 249 million bases, takes $(rep value record human-genome z-fasta time) and $(rep value record human-genome z-fasta memory) of memory. samtools takes $(rep value record human-genome samtools time) and $(rep value record human-genome samtools memory).
+- **Long lists:** all 575,748 records of Swiss-Prot by name take $(rep value lists swissprot:list=all z-fasta time) in the order of the file and $(rep value lists swissprot:list=all-shuffled z-fasta time) shuffled. SeqKit takes $(rep value lists swissprot:list=all-shuffled seqkit time) for the shuffled list, because it writes in the order of the file.
 - **Memory:** $(rep range lookup z-fasta memory) for one region, on every file and with either index.
 - **Bad requests:** z-fasta refuses every request it cannot answer. Several tools print something and exit 0; the [matrix below](#right-answers) shows which.
 
@@ -400,6 +415,18 @@ $(rep times names)
 
 $(more names)
 
+SeqKit is asked with \`faidx -l\`, which keeps the order of the list.
+
+## Long lists of names
+
+Swiss-Prot has 575,748 records. Here 1,000 of them are asked for by name, then 100,000, then all, each time in the order of the file and shuffled:
+
+$(rep times lists)
+
+$(more lists)
+
+z-fasta, rust-bio, and samtools write the records in the order of the list, so a shuffled one sends them back and forth through the file. SeqKit, here with \`grep -f\`, and seqtk read the whole file and write in its order, whatever the list says. Where that order will do, a shuffled list costs them nothing. noodles is not timed: it searches its index from the start for every name, and 100,000 names take it more than a minute.
+
 ## Reverse complement
 
 1,000,000 bases from the middle of chromosome 1:
@@ -432,7 +459,7 @@ $(rep times package)
 
 ## Where z-fasta is not ahead
 
-$(rep behind lookup requests length record names rc)
+$(rep behind lookup requests length record names lists rc)
 
 MD
     readme_repro

@@ -167,6 +167,10 @@ line=ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT
 [[ "$(printf '>r\n%s%s\n' "$line" "$line" | req --check "$work/bin/lists/record.sum" exact)" == 'wrong: headers or line width' ]] || fail 'requests: another line width'
 [[ "$(printf '>r\n%s%s\n' "$line" "$line" | req --check "$work/bin/lists/record.sum")" == accept ]] || fail 'requests: line width counted without exact'
 [[ "$(sed 1d "$work/bin/lists/one.bed" | wc -l) $(cat "$work/bin/lists/one.regions")" == '0 r:36-85' ]] || fail 'requests: the middle region'
+printf '>c 1\n%s\n>a\n%s\n>b\n%s\n' "$line" "$line" "$line" >"$work/bin/x.fa"
+req "$work/bin/x.fa" "$work/bin/lists" lists
+[[ "$(paste -sd' ' "$work/bin/lists/list-all.regions") $(sort "$work/bin/lists/list-all-shuffled.regions" | paste -sd' ')" == 'c a b a b c' ]] || fail 'requests: a list of every record'
+[[ "$(printf '>c\n%s\n>a\n%s\n>b\n%s\n' "$line" "$line" "$line" | req --check "$work/bin/lists/list-all.sum" exact)" == accept ]] || fail 'requests: the answer to such a list'
 rm -- "$work"/bin/lists/*
 rmdir -- "$work/bin/lists"
 # Statistics worked out by hand: five records of 5, 4, 3, 2, and 1 bases, two

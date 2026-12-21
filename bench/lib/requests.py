@@ -1,6 +1,6 @@
 """Request lists for `get` and the bases each must return, from the FASTA alone.
 
-    requests.py FASTA OUT_DIR
+    requests.py FASTA OUT_DIR [lists]
     requests.py --sum BASES... > SUM
     requests.py --check SUM [any-order|exact] < OUTPUT
 
@@ -14,6 +14,10 @@ The first writes, with a fixed seed:
                     reverse-complemented; plain, complement, and reverse hold
                     the same region turned in the other ways, or not at all
   span-N.region     N bases from the same place, N being 100 to 1,000,000
+and with lists, for a file of many records:
+  list-N.txt        N whole records in the order of the file, N being 1,000,
+                    100,000, or all of them; list-N-shuffled holds the same
+                    names shuffled
 Each list has a .regions twin (NAME:START-END, or NAME) and a .sum holding three
 checksums of its answer: one sequence per line, in request order and sorted, and
 the text samtools prints, the region as the header and 60 bases to a line.
@@ -126,7 +130,7 @@ def check(path, any_order, exact):
     return "wrong: order" if got[3] == want[3] else "wrong: other bases"
 
 
-def main(path, out):
+def main(path, out, *more):
     fasta, out = Fasta(path), Path(out)
     out.mkdir(parents=True, exist_ok=True)
     draw = random.Random(20)
@@ -160,6 +164,14 @@ def main(path, out):
     for wanted in SPANS:
         if wanted <= fasta.lengths[longest]:
             write(out, f"span-{wanted}", fasta, [(longest, start, start + wanted - 1)])
+    if "lists" in more:
+        for wanted in (1000, 100000, count):
+            picked = sorted(draw.sample(range(count), min(wanted, count)))
+            for order in ("", "-shuffled"):
+                if order:
+                    draw.shuffle(picked)
+                stem = f"list-{'all' if wanted == count else wanted}{order}"
+                write(out, stem, fasta, [(record, 1, fasta.lengths[record]) for record in picked], whole=True)
 
 
 if __name__ == "__main__":
@@ -168,4 +180,4 @@ if __name__ == "__main__":
     elif sys.argv[1] == "--sum":
         print(*summary([bases.encode() for bases in sys.argv[2:]]))
     else:
-        main(*sys.argv[1:3])
+        main(*sys.argv[1:])
