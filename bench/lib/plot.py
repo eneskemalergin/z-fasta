@@ -16,7 +16,8 @@ README shows. SPEC names what it shows:
            file; SPEC is FAMILY/X/SOURCES, X being records or bytes
   vary     time against the parameter a family varies, one panel per source, or
            time and memory for one source; SPEC is FAMILY/PARAM/X LABEL/SOURCES
-  files    time per file as bars, with the peak memory beside each
+  files    per file, time as bars to the right and peak memory as bars to the left,
+           both as multiples of z-fasta's on one scale
   edges    what each tool did on each edge case
   defects  per kind of defect, the share of files in which each tool noticed it
            and named its line, from defects.tsv
@@ -343,35 +344,49 @@ class Figures:
         lanes = [n for n in self.order if any(n in self.rows[c] for c in cases)]
         cols = 2 if len(cases) > 2 else len(cases)
         rows = math.ceil(len(cases) / cols)
-        fig, axes = self.frame(theme, rows, cols, 5.6 * cols, (0.30 * len(lanes) + 0.9) * rows, grid="x")
+        fig, axes = self.frame(theme, rows, cols, 5.75 * cols, (0.30 * len(lanes) + 1.05) * rows, grid=None)
         for ax in axes.flat[len(cases):]:
             ax.set_visible(False)
+        # One scale of decades for every panel: memory goes left and time right, each from a 1x line of its own, with
+        # room for half of it between the two. The rest of the width holds the numbers.
+        half = math.log10(2) + 0.06
+        reach = {m: max(math.log10(v[m] / self.rows[c][SUBJECT][m]) for c in cases for v in self.rows[c].values()) for m in ("mib", "ms")}
+        room = 0.17 * (2 * half + sum(reach.values())) / (1 - 2 * 0.17)
+        bare = {}
         for ax, case in zip(axes.flat, cases):
             row, info = self.rows[case], self.cases[case]
             here = [n for n in lanes if n in row]
-            low, high = min(v["ms"] for v in row.values()) / 2.2, max(v["ms"] for v in row.values())
-            # The longest bar ends at 56% of the panel; the rest holds the numbers.
-            ax.set(xscale="log", xlim=(low, low * (high / low) ** (1 / 0.56)), ylim=(len(here) - 0.4, -0.6))
-            for y, lane in enumerate(here):
-                v, st = row[lane], self.style[lane]
-                partial = st["class"] == "partial"
-                fill = mix(st[theme], t["bg"], 0 if partial else 0.45 if self.variant(lane) else 1)
-                ax.barh(y, v["ms"] - low, left=low, height=0.62, zorder=2, linewidth=1.2, edgecolor=st[theme] if partial else fill, facecolor=fill)
-                text = ms_text(v["ms"]) + ("" if lane == SUBJECT else f"  {ratio_text(v['ms'] / row[SUBJECT]['ms'])}")
-                ax.annotate(text, (v["ms"], y), xytext=(6, 0), textcoords="offset points", va="center", fontsize=8.5, color=t["ink"],
-                            fontweight="bold" if lane == SUBJECT else "normal")
-                ax.annotate(mib_text(v["mib"]), (1, y), xycoords=("axes fraction", "data"), ha="right", va="center", fontsize=8.5, color=t["soft"])
-            ax.annotate("memory", (1, -0.62), xycoords=("axes fraction", "data"), ha="right", va="bottom", fontsize=8, color=t["faint"])
+            ax.set(xlim=(-half - reach["mib"] - room, half + reach["ms"] + room), ylim=(len(here) - 0.4, -0.6))
+            places = []
+            for metric, side, text, name in (("mib", -1, mib_text, "peak memory"), ("ms", 1, ms_text, "time")):
+                for k in range(math.floor(reach[metric]) + 1):
+                    ax.axvline(side * (half + k), color=self.style[SUBJECT][theme] if k == 0 else t["grid"], linewidth=1.3 if k == 0 else 0.8, zorder=3 if k == 0 else 1)
+                    places.append((side * (half + k), f"{10 ** k:,}x"))
+                for y, lane in enumerate(here):
+                    st, away = self.style[lane], math.log10(row[lane][metric] / row[SUBJECT][metric])
+                    if lane == SUBJECT:
+                        ax.plot(side * half, y, linestyle="none", zorder=4, **self.look(SUBJECT, theme, 7))
+                    elif away < -math.log10(2):
+                        bare.setdefault(name, st["label"])
+                    else:
+                        part = self.partial(lane)
+                        fill = mix(st[theme], t["bg"], 0 if part else 0.45 if self.variant(lane) else 1)
+                        ax.barh(y, side * away, left=side * half, height=0.62, zorder=2, linewidth=1.2, edgecolor=st[theme] if part else fill, facecolor=fill)
+                    ax.annotate(text(row[lane][metric]), (side * (half + max(away, 0)), y), xytext=(side * (8 if lane == SUBJECT else 5), 0),
+                                textcoords="offset points", ha="left" if side > 0 else "right", va="center_baseline", fontsize=8.5, color=t["ink"],
+                                fontweight="bold" if lane == SUBJECT else "normal")
+                ax.annotate(name, (side * half, -0.66), ha="left" if side > 0 else "right", va="bottom", fontsize=8.5, color=t["soft"], annotation_clip=False)
+            ax.set_xticks(*zip(*sorted(places)))
             ax.set_yticks(range(len(here)), [self.style[n]["label"] for n in here], fontsize=9, color=t["ink"])
-            ax.xaxis.set_major_locator(NullLocator())
-            ax.xaxis.set_minor_locator(NullLocator())
-            ax.spines["bottom"].set_visible(False)
+            for side in ("left", "bottom"):
+                ax.spines[side].set_visible(False)
             size = int(info["bytes"])
             ax.set_title(f"{info['label']}, {bytes_text(size) if size < 2**30 else f'{size / 2**30:.1f} GiB'}, {int(info['records']):,} records",
-                         loc="left", fontsize=10, color=t["ink"], fontweight="bold", pad=14)
-        partial = any(self.style[n]["class"] == "partial" for n in lanes)
-        self.finish(fig, stem, theme, title, "Bars: time, log scale, shorter is better, with its multiple of z-fasta's. On the right: peak memory."
-                    + (" Hollow bars: tools that do part of the job." if partial else ""))
+                         loc="left", fontsize=10, color=t["ink"], fontweight="bold", pad=18)
+        handles = [Patch(facecolor=t["soft"], edgecolor=t["soft"], label="filled: does the same job"), Patch(facecolor=t["bg"], edgecolor=t["soft"], label="hollow: does part of it")]
+        self.finish(fig, stem, theme, title, "Bars are multiples of z-fasta's, on one log scale, so a length means the same on both sides and in every panel. "
+                    "The number is the value itself." + "".join(f" The {name} of {label} is off this scale, so it has no bar." for name, label in bare.items()),
+                    handles if any(map(self.partial, lanes)) else ())
 
     # ---- edge cases ---------------------------------------------------------
 

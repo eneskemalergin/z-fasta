@@ -192,7 +192,7 @@ report() {
 # bench/README.md and bench/summary/, from every feature's report tables; it
 # checks and times nothing.
 SUMMARY_FEATURES="get index stats validate"
-sum_table() { python3 -I "$BENCH/lib/summary.py" "$BENCH" "$1" || echo "$1" >>"$PAGE_FAILED"; }
+sum_table() { python3 -I "$BENCH/lib/summary.py" "$BENCH" "$@" || echo "$1" >>"$PAGE_FAILED"; } # table [metric]
 summary_report() {
     STAGE=summary
     local f="$BENCH/summary/stamp" old feat
@@ -238,8 +238,8 @@ main_picture() { # path alt link [url-prefix url-suffix]
 HTML
 }
 part_figure() {
-    main_picture bench/summary/jobs "Ten jobs, with every tool that does them placed at its multiple of z-fasta's time and peak memory" bench/README.md
-    echo '<p align="center"><sub>Ten jobs on real files. Each mark is another tool, at its multiple of z-fasta'"'"'s time and peak memory, the median of several runs. <a href="bench/README.md">The benchmarks</a> have the numbers, the method, and every tool.</sub></p>'
+    main_picture bench/summary/jobs "Ten jobs, each with one bar for time and one for peak memory, from z-fasta to the closest other tool, which is named, and on to the costliest" bench/README.md
+    echo '<p align="center"><sub>Ten jobs on real files, as multiples of z-fasta'"'"'s time and peak memory. Orange runs to the closest other tool, gray on to the costliest. <a href="bench/README.md">The benchmarks</a> have the numbers, the method, and every tool.</sub></p>'
 }
 # The runs behind a number, over every page: "3", or "3 to 5".
 runs_text() { awk -F'\t' 'FNR > 1 { print $11 }' "$BENCH"/{get,index,stats,validate}/results/report/summary.tsv | sort -nu | sed -n '1p;$p' | uniq | paste -sd- | sed 's/-/ to /'; }
@@ -287,7 +287,7 @@ $(of validate times valid)
 
 ### Speed and memory together
 
-$(main_picture bench/summary/headline "Bars of time, with peak memory beside them, for three jobs: indexing a human genome, getting one region from the human transcripts, and full statistics of a human genome. z-fasta has the shortest bars in each, with either index format." bench/README.md)
+$(main_picture bench/summary/headline "Bars of time to the right and of peak memory to the left for three jobs: indexing a human genome, getting one region from the human transcripts, and full statistics of a human genome. z-fasta has the shortest bars in each, with either index format." bench/README.md)
 
 [All the benchmarks](bench/README.md) have the method, every tool on one plane of time and memory, what each does with broken input, and where z-fasta is not ahead.
 
@@ -337,16 +337,28 @@ z-fasta has four commands, and each has its own page here: what it was compared 
 
 The one to read first: absolute time and memory, on linear scales, for the tools that do all of the work.
 
-$(picture headline "Time as bars and peak memory as numbers for three jobs, for every tool that does all of the work" summary)
+$(picture headline "Bars of time to the right and of peak memory to the left for three jobs, for every tool that does all of the work" summary)
 
 ## Every job
 
-$(picture jobs "Every job against every other tool, as multiples of z-fasta's time and peak memory" summary)
+$(picture jobs "For every job, how far the closest other tool and the costliest one are from z-fasta, in time and in peak memory" summary)
 $(sum_table jobs)
 
 - The other tool is the fastest one that does the whole job; _(part)_ marks a job no other tool does whole.
 - Times and memory are medians of $(runs_text) runs on one CPU, with the file already in the page cache. The other tool's are multiples of z-fasta's.
 - z-fasta writes a \`.fai\` in the index jobs, since that is what the others write, and reads its own \`.zfi\` in the rest.
+
+$(details "Every tool at every job")
+
+Time as a multiple of z-fasta's:
+
+$(sum_table multiples time)
+
+Peak memory as a multiple of z-fasta's:
+
+$(sum_table multiples memory)
+
+$(details_end)
 
 ## Time and memory together
 
@@ -376,7 +388,7 @@ $(sum_table behind)
 - **One batch per case.** All tools of a case run in one [zebrac](https://github.com/eneskemalergin/zebrac) batch, in changing order, so they see the same machine load. Read the multiples; the times belong to one machine.
 - **One CPU each** and $BENCH_MEM of memory, after one read of the input, so files come from the page cache. Standard output is discarded unless the job is to write a file, so a long sequence costs its making, not its delivery.
 - **The tool alone.** zebrac starts each tool through zexec, a small static program that notes the time and peak memory of the tool. Measured from the runner, no process could look smaller than the runner, about 3.5 MiB, or faster than its start. The hardware counters are zebrac's. The kernel's peak can lag by up to 0.5 MiB.
-- **Medians.** A number is the median of a case's runs. A multiple over several files is their geometric mean. A bar in the figures of time against memory is the 95% confidence interval of a median over cases: it says how much a tool varies from job to job, not from run to run.
+- **Medians.** A number is the median of a case's runs. A multiple over several files is their geometric mean. On the planes of time against memory, the thin bars are the 95% confidence interval of a median over cases: they say how much a tool varies from job to job, not from run to run.
 - **As documented.** Each tool is called the way its own documentation shows for the job, with the options the job needs and its defaults for the rest. The one exception is SeqKit's \`stats\` and \`seq\`, which are told to use one thread, since every tool has one CPU. What makes a tool slow or large is left as it is, and nothing here works around it.
 - **Whole jobs and parts.** A tool that does part of a job is marked. It is named as the fastest only where no other tool does the whole job.
 - **Builds.** z-fasta is the released kind, for any CPU with AVX2. samtools, seqtk, fastahack, and the programs around noodles and rust-bio are compiled for this machine; SeqKit is its project's own release.

@@ -4,12 +4,13 @@
     summary.py BENCH_DIR TABLE
 
 Figures, light and dark: headline (three jobs in absolute numbers, on linear
-scales), jobs (every job against every other tool), isocost
+scales), jobs (every job, the closest other tool, and the costliest), isocost
 (time against memory for all of them), payback (from a bare FASTA to N
 lookups), and refused (what each tool does with input it must refuse).
-Tables: jobs, payback, refused, behind.
+Tables: jobs, multiples time, multiples memory, payback, refused, behind.
 """
 
+import math
 import sys
 from pathlib import Path
 
@@ -77,6 +78,16 @@ class Summary:
                         times(time), times(memory)])
         table(["Job", "z-fasta time", "z-fasta memory", "Fastest other tool", "Its time", "Its memory"], "lrrlrr", out)
 
+    def multiples(self, metric):
+        """Every tool at every job, which the figure leaves out."""
+        at, rows = 2 if metric == "time" else 3, list(self.jobs_rows())
+        tools = [n for n in sorted(self.style, key=lambda n: int(self.style[n]["order"])) if any(o[0] == n for _, _, others in rows for o in others)]
+        out = []
+        for name, _, others in rows:
+            cells = {o[0]: times(o[at]) + ("" if o[1] else " (part)") for o in others}
+            out.append([name, *(cells.get(n, "-") for n in tools)])
+        table(["Job", *(self.style[n]["label"] for n in tools)], "l" + "r" * len(tools), out)
+
     def payback_costs(self):
         """Per tool, the time to index the file (none for a scan) and of one lookup after it."""
         source, lanes = PAYBACK
@@ -139,7 +150,7 @@ class Summary:
             self.refused_figure(plot, draw, theme)
 
     def headline_figure(self, plot, draw, theme):
-        """Every tool that does all of the job, in absolute time and memory, on one linear scale per job."""
+        """Every tool that does all of the job: time to the right and memory to the left, each on a linear scale from 0."""
         t, panels = plot.THEMES[theme], []
         for feature, family, case, title in HEADLINE:
             report = self.reports[feature]
@@ -147,47 +158,65 @@ class Summary:
             info = report.cases[family, case]
             panels.append((f"{title}, {size(info['bytes'])}, {int(info['records']):,} records", report, sorted(row.items(), key=lambda kv: float(kv[1]["wall_ns"]))))
         counts = [len(row) for _, _, row in panels]
-        fig, axes = draw.frame(theme, len(panels), 1, 11.5, 0.27 * sum(counts) + 0.75 * len(panels), grid=None, gridspec_kw=dict(height_ratios=counts))
+        fig, axes = draw.frame(theme, len(panels), 1, 11.5, 0.27 * sum(counts) + 0.80 * len(panels), grid=None, gridspec_kw=dict(height_ratios=counts))
         for ax, (title, report, row) in zip(axes[:, 0], panels):
-            longest, own = float(row[-1][1]["wall_ns"]), float(dict(row)[SUBJECT]["wall_ns"])
-            ax.set(xlim=(0, longest * 1.42), ylim=(len(row) - 0.4, -0.6), xticks=[])
-            for y, (lane, v) in enumerate(row):
-                wall, mine = float(v["wall_ns"]), report.style[lane]["class"] == "subject"
-                ink = dict(va="center", fontsize=9.5, color=t["ink"], fontweight="bold" if mine else "normal")
-                ax.barh(y, wall, height=0.62, color=self.style[SUBJECT][theme] if mine else plot.mix(t["faint"], t["bg"], 0.65))
-                ax.annotate(seconds(wall), (wall, y), xytext=(6, 0), textcoords="offset points", **ink)
-                if lane != SUBJECT:
-                    ax.annotate(times(wall / own), (0.86, y), xycoords=("axes fraction", "data"), ha="right", va="center", fontsize=9.5, color=t["soft"])
-                ax.annotate(mib(float(v["rss_kib"])), (1, y), xycoords=("axes fraction", "data"), ha="right", **ink)
-            for x, text in ((0.86, "times z-fasta's"), (1, "peak memory")):
-                ax.annotate(text, (x, -0.62), xycoords=("axes fraction", "data"), ha="right", va="bottom", fontsize=8, color=t["faint"])
+            own = dict(row)[SUBJECT]
+            # The longest bar of a side fills 1 of the 1.5 it has; the rest holds the numbers.
+            ax.set(xlim=(-1.5, 1.5), ylim=(len(row) - 0.4, -0.6), xticks=[])
+            for column, side, text, name in (("rss_kib", -1, mib, "peak memory"), ("wall_ns", 1, seconds, "time")):
+                most = max(float(v[column]) for _, v in row)
+                for y, (lane, v) in enumerate(row):
+                    value, mine = float(v[column]), report.style[lane]["class"] == "subject"
+                    ax.barh(y, side * value / most, height=0.62, zorder=2, color=self.style[SUBJECT][theme] if mine else plot.mix(t["faint"], t["bg"], 0.65))
+                    words = [text(value)] + ([] if lane == SUBJECT else [times(value / float(own[column]))])
+                    ax.annotate("  ".join(words[::side]), (side * value / most, y), xytext=(6 * side, 0), textcoords="offset points", ha="left" if side > 0 else "right",
+                                va="center_baseline", fontsize=9.5, color=t["ink"], fontweight="bold" if mine else "normal")
+                ax.annotate(name, (0, -0.66), xytext=(6 * side, 0), textcoords="offset points", ha="left" if side > 0 else "right", va="bottom", fontsize=8.5,
+                            color=t["soft"], annotation_clip=False)
+            ax.axvline(0, color=t["faint"], linewidth=0.8, zorder=3)
             for side in ("left", "bottom"):
                 ax.spines[side].set_visible(False)
             ax.set_yticks(range(len(row)), [report.label(n) for n, _ in row], fontsize=9.5, color=t["ink"])
-            ax.set_title(title, loc="left", fontsize=10.5, color=t["ink"], fontweight="bold", pad=14)
-        draw.finish(fig, "headline", theme, "Three jobs, and every tool that does all of the work", "Median time on a linear scale, shorter is better, with the "
-                    "file in the page cache. Tools that do part of a job are in the figures below.")
+            ax.set_title(title, loc="left", fontsize=10.5, color=t["ink"], fontweight="bold", pad=18)
+        draw.finish(fig, "headline", theme, "Three jobs, and every tool that does all of the work", "Median time to the right and peak memory to the left, each on a "
+                    "linear scale from 0, with its multiple of z-fasta's. Shorter is better. The file is in the page cache.")
 
     def jobs_figure(self, plot, draw, theme):
+        """How far the closest other tool is, and the costliest one. A tool that does part of a job counts only where none does all of it."""
         t, rows = plot.THEMES[theme], list(self.jobs_rows())
-        fig, axes = draw.frame(theme, 1, 2, 11.5, 0.40 * len(rows) + 1.2, grid="x", sharey=True)
-        shown = set()
-        for ax, at, name in zip(axes[0], (2, 3), ("Time", "Peak memory")):
-            ax.set(xscale="log", ylim=(len(rows) - 0.4, -0.6))
-            for y, (_, _, others) in enumerate(rows):
-                values = [o[at] for o in others]
-                ax.plot([1, max(values)], [y, y], color=t["grid"], linewidth=5, solid_capstyle="round", zorder=1)
-                ax.plot(1, y, linestyle="none", zorder=3, **draw.look(SUBJECT, theme, 8))
-                for other in others:
-                    shown.add(other[0])
-                    ax.plot(other[at], y, linestyle="none", zorder=4, **draw.look(other[0], theme, 7, partial=not other[1]))
-            ax.axvline(1, color=self.style[SUBJECT][theme], linewidth=1.2, dashes=(5, 3), zorder=2)
+        own, gray = self.style[SUBJECT][theme], plot.mix(t["faint"], t["bg"], 0.42)
+        pale, panels = plot.mix(own, t["bg"], 0.45), []
+        for at in (2, 3):
+            bars = []
+            for _, _, others in rows:
+                rivals = [o for o in others if o[1]] or others
+                best = min(rivals, key=lambda o: o[at])
+                bars.append((best[at], max(o[at] for o in rivals), best[1], f"{plot.ratio_text(best[at])}  {self.style[best[0]]['label']}{'' if best[1] else ' (part)'}"))
+            panels.append(bars)
+        fig, axes = draw.frame(theme, 1, 2, 11.5, 0.38 * len(rows) + 1.0, grid="x", sharey=True)
+        # The same scale in both halves, wide enough for every name behind its bar.
+        wide = max(math.log10(max(far, 1)) / (1 - 0.017 * len(words) - 0.03) for bars in panels for _, far, _, words in bars)
+        low = min(1, *(near for bars in panels for near, *_ in bars))
+        for ax, bars, name, column, text in zip(axes[0], panels, ("Time", "Peak memory"), ("wall_ns", "rss_kib"), (seconds, mib)):
+            ax.set(xscale="log", ylim=(len(rows) - 0.4, -0.6), xlim=(low if low == 1 else low / 1.2, 10 ** wide))
+            for y, ((_, mine, _), (near, far, whole, words)) in enumerate(zip(rows, bars)):
+                ax.barh(y, far - 1, left=1, height=0.62, color=gray, zorder=2)
+                ax.barh(y, near - 1, left=1, height=0.62, color=(own if whole else pale) if near >= 1 else t["soft"], zorder=3)
+                ax.annotate(words, (max(far, 1), y), xytext=(6, 0), textcoords="offset points", va="center_baseline", fontsize=9, color=t["ink"])
+                ax.annotate(text(float(mine[column])), (0, y), xycoords=("axes fraction", "data"), xytext=(-7, 0), textcoords="offset points", ha="right",
+                            va="center_baseline", fontsize=9, color=t["soft"], annotation_clip=False)
+            ax.axvline(1, color=own, linewidth=1.3, zorder=4)
             ax.set_title(name, loc="left", fontsize=10, color=t["ink"], fontweight="bold", pad=8)
             ax.set_xlabel("times z-fasta's", fontsize=9, color=t["soft"])
+            ax.spines["left"].set_visible(False)
             plot.ticks(ax.xaxis, lambda v: f"{v:,g}x")
         axes[0, 0].set_yticks(range(len(rows)), [r[0] for r in rows], fontsize=9.5, color=t["ink"])
-        draw.finish(fig, "jobs", theme, "Every job, every tool", "Each mark is one tool, at its multiple of z-fasta's time or memory on the same file, "
-                    "log scale; z-fasta is the dashed line at 1x.", draw.legend({SUBJECT, *shown}, theme), key=True)
+        axes[0, 0].tick_params(axis="y", pad=56)
+        handles = [plot.Patch(color=own, label="to the closest tool, which is named"), plot.Patch(color=gray, label="on to the costliest one")]
+        if not all(whole for bars in panels for _, _, whole, _ in bars):
+            handles.insert(1, plot.Patch(color=pale, label="the closest does part of the job"))
+        draw.finish(fig, "jobs", theme, "Every job, and how far away the next tool is", "Multiples of z-fasta's time and peak memory on the same file, log scale. "
+                    "z-fasta is the line at 1x, and its own cost stands to the left of each bar.", handles)
 
     def isocost_figure(self, plot, draw, theme):
         t = plot.THEMES[theme]
@@ -200,7 +229,7 @@ class Summary:
         draw.plane(ax, points, theme)
         ax.set_ylabel("peak memory, times z-fasta's", fontsize=9, color=t["soft"])
         draw.finish(fig, "isocost", theme, "What each tool costs, in time and memory together", "Up and to the right is worse; log scales. Small marks: one job "
-                    "each, as in the figure above. Large marks: a tool's median over its jobs, with bars for the median's 95% confidence interval when it "
+                    "each. Large marks: a tool's median over its jobs, with bars for the median's 95% confidence interval when it "
                     "has more than five. Thin curves: equal cost, the mean of the two multiples. Shaded: faster and smaller than z-fasta.", draw.legend({SUBJECT, *points}, theme),
                     key=True)
 
