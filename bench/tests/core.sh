@@ -8,7 +8,7 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 bench="$(dirname -- "$here")"
 work="$(mktemp -d /var/tmp/bench-core-check.XXXXXX)"
 cleanup() {
-    rm -f -- "$work"/feat/results/batches/*/* "$work"/data/*/*/* "$work"/feat/results/edges.tsv "$work"/feat/run.sh "$work"/bin/* "$work"/list "$work"/err "$work"/out "$work"/lib
+    rm -f -- "$work"/feat/results/batches/*/* "$work"/data/*/*/* "$work"/feat/results/{edges.tsv,about} "$work"/feat/run.sh "$work"/bin/* "$work"/list "$work"/err "$work"/out "$work"/lib
     rmdir -- "$work"/feat/results/batches/* "$work"/data/*/* "$work"/data/* "$work/data" "$work/cache" "$work/feat/results/batches" "$work/feat/results" "$work/feat" "$work/bin" "$work" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -98,7 +98,7 @@ input small'
     batch_meta count IN - 11 z-fasta samtools >"${stem}1/meta"
     : >"${stem}1/summary.tsv"
     if find_batch "$stem" "$(batch_meta count IN - 11 z-fasta)" >/dev/null; then fail 'a batch that does not say what timed it was reused'; fi
-    : >"${stem}1/about"
+    echo 'zebrac 0' >"${stem}1/about"
     stands() { find_batch "$stem" "$(batch_meta "$@")" >/dev/null; }
     stands count IN - 11 z-fasta || fail 'a batch with one lane more was not reused'
     stands count IN - 3 z-fasta || fail 'a full batch did not stand for a quick look'
@@ -108,6 +108,25 @@ input small'
     limits=("${BENCH_LIMITS[@]}") BENCH_LIMITS=()
     if REPORTING=1 stands count IN - 11 z-fasta; then fail 'a report took a batch with other limits'; fi
     BENCH_LIMITS=("${limits[@]}")
+
+    # A page names the version alone for a release, tagged or being made, and with
+    # the commit when the source has moved on since the tag. It names the version it
+    # is written for, not the one its batches were timed under.
+    stub() { echo 'z-fasta 0.2.0'; }
+    git() { case " $* " in *' rev-parse '*) "$tagged" ;; *' diff '*) "$same" ;; *' log '*) echo abc1234 ;; esac; }
+    ZFASTA=stub ZFASTA_DEFAULT=stub
+    named() { tagged="$1" same="$2" zfasta_label; }
+    [[ "$(named false false); $(named true true); $(named true false)" == '0.2.0; 0.2.0; 0.2.0, at abc1234' ]] || fail "labels: $(named false false); $(named true true); $(named true false)"
+    (
+        tagged=false REPORT_DIR="$RESULTS"
+        cases() { printf 'count\tc\tIN\t1\t1\tsmall\treal\t-\n'; }
+        plan_batch() { BATCH_LANES=(z-fasta) META="$(batch_meta count IN - 11 z-fasta)"; }
+        stem_of() { echo "$stem"; }
+        build_label() { echo build; }
+        collect >/dev/null
+        [[ "$(<"$REPORT_DIR/about")" == $'0.2.0\tzebrac 0\tbuild' ]] || fail "a report names $(<"$REPORT_DIR/about")"
+    ) || exit 1
+
     LANE_ID["count|z-fasta"]=other
     if stands count IN - 11 z-fasta; then fail 'a batch of another build was reused'; fi
 

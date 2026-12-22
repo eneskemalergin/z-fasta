@@ -70,8 +70,7 @@ edges_tsv() {
         row=$((row + 1))
     done < <(for expected in accept reject policy; do edge_list | awk -F'\t' -v e="$expected" '$2 == e'; done)
 }
-# What the shown batches were measured with, as noted when they ran: 1 the
-# z-fasta, 2 the runner, 3 the build.
+# What a report was measured with: 1 the z-fasta, 2 the runner, 3 the build.
 measured() { cut -f"$1" "$REPORT_DIR/about" | sort -u | paste -sd';' - | sed 's/;/; /g'; } # field
 commas() { sed ':a; s/\B[0-9]\{3\}\>/,&/; ta' <<<"$1"; } # number
 cpu_model() { awk -F': ' '/model name/ { print $2; exit }' /proc/cpuinfo; }
