@@ -91,8 +91,8 @@ input small'
     read_ids
     [[ "${LANE_ID[count|samtools]}" != "$first" ]] || fail 'changing the program kept the lane identity'
 
-    # A stored batch stands for a planned one when its inputs, values, CPU, and
-    # zexec match, it has at least as many runs, and every lane is in it.
+    # A stored batch stands for a planned one when its inputs, values, CPU, limits,
+    # and zexec match, it has at least as many runs, and every lane is in it.
     ZEXEC=/usr/bin/true stem="$work/feat/results/batches/c-"
     mkdir -p -- "${stem}1"
     batch_meta count IN - 11 z-fasta samtools >"${stem}1/meta"
@@ -105,6 +105,9 @@ input small'
     if stands count IN - 21 z-fasta; then fail 'a batch with fewer runs was reused'; fi
     if stands count OTHER - 11 z-fasta; then fail 'a batch of another input was reused'; fi
     if stands count IN n=1 11 z-fasta; then fail 'a batch of another value was reused'; fi
+    limits=("${BENCH_LIMITS[@]}") BENCH_LIMITS=()
+    if REPORTING=1 stands count IN - 11 z-fasta; then fail 'a report took a batch with other limits'; fi
+    BENCH_LIMITS=("${limits[@]}")
     LANE_ID["count|z-fasta"]=other
     if stands count IN - 11 z-fasta; then fail 'a batch of another build was reused'; fi
 

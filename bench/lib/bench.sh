@@ -26,6 +26,9 @@ ZFASTA_DEFAULT="$REPO/zig-out/bin/z-fasta"
 ZFASTA="${ZFASTA:-$ZFASTA_DEFAULT}"
 BENCH_CPU="${BENCH_CPU:-3}"
 BENCH_MEM="${BENCH_MEM:-4G}"
+# A timed tool goes before the other programs on its CPU. Behind one of them, a
+# run of half a millisecond takes three.
+BENCH_LIMITS=(-p CPUQuota=100% -p CPUWeight=10000 -p "MemoryMax=$BENCH_MEM")
 BENCH_JOBS="${BENCH_JOBS:-4}"
 
 # Every tool: name, path, its pin in tools/versions.sh, light and dark color,
@@ -403,10 +406,11 @@ subject_right() {
 
 # --- timing ---------------------------------------------------------------------------
 # A batch is one case timed for all its right lanes at once. Its identity: input
-# files, parameters, runs, CPU, zexec, and one "lane NAME ID" line per lane.
+# files, parameters, runs, CPU, limits, zexec, and one "lane NAME ID" line per
+# lane.
 batch_meta() { # family input-id params runs lanes...
     local fam="$1" name
-    printf 'inputs %s\nparams %s\nruns %s\ncpu %s\nzexec %s\n' "$2" "$3" "$4" "$BENCH_CPU" "$(binid "$ZEXEC")"
+    printf 'inputs %s\nparams %s\nruns %s\ncpu %s\nlimits %s\nzexec %s\n' "$2" "$3" "$4" "$BENCH_CPU" "${BENCH_LIMITS[*]}" "$(binid "$ZEXEC")"
     for name in "${@:5}"; do printf 'lane %s %s\n' "$name" "${LANE_ID[$fam|$name]}"; done
 }
 # The newest stored batch that holds every line of META, or nothing. More lanes
@@ -450,7 +454,7 @@ time_batch() { # dir family paths params runs name=lane[=build]...
     # Read once, so every run finds the files in the page cache.
     cat -- $paths >/dev/null
     read -r load _ </proc/loadavg
-    systemd-run --user --scope -q -p CPUQuota=100% -p "MemoryMax=$BENCH_MEM" taskset -c "$BENCH_CPU" \
+    systemd-run --user --scope -q "${BENCH_LIMITS[@]}" taskset -c "$BENCH_CPU" \
         "$ZEBRAC" -q -w "$WARMUPS" -i "$runs" -a "$runs" -d 1 --json="$dir/zebrac.json" "${cmds[@]}" 2>"$dir/zebrac.err" || die "zebrac failed: $(head -c 400 "$dir/zebrac.err")"
     rmdir -- "$out" || die "a tool left files in $out"
     for name in "${names[@]}"; do
