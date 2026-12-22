@@ -409,6 +409,16 @@ test "[cli] - [get]: rejects strand handling outside BED input" {
     try expectCliFailure(allocator, &.{ ZFASTA_BIN, "get", fasta, "--names", "ids.txt", "--honor-strand" }, 1, expected);
 }
 
+test "[cli] - [get]: takes 1,024 regions on the command line and refuses one more" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const argv = [_][]const u8{ ZFASTA_BIN, "get", "tests/data/simple.fasta" } ++ [_][]const u8{"seq1:1-4"} ** 1025;
+
+    try expectCliSuccess(allocator, argv[0 .. argv.len - 1], ">seq1:1-4\nACGT\n" ** 1024);
+    try support.expectCliFailureCode(allocator, &argv, .@"resource.capacity_limit_exceeded");
+}
+
 test "[cli] - [get names]: accepts the index name-length boundary in both formats" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
