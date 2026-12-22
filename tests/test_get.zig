@@ -416,7 +416,7 @@ test "[cli] - [get]: takes 1,024 regions on the command line and refuses one mor
     const argv = [_][]const u8{ ZFASTA_BIN, "get", "tests/data/simple.fasta" } ++ [_][]const u8{"seq1:1-4"} ** 1025;
 
     try expectCliSuccess(allocator, argv[0 .. argv.len - 1], ">seq1:1-4\nACGT\n" ** 1024);
-    try support.expectCliFailureCode(allocator, &argv, .@"resource.capacity_limit_exceeded");
+    try expectCliFailure(allocator, &argv, 1, "error [resource.capacity_limit_exceeded] get: Requested storage exceeds supported capacity. capacity_role=positional_requests limit=1024 required=1025\nhint: For more, use a list: --names FILE or --bed FILE.\n");
 }
 
 test "[cli] - [get names]: accepts the index name-length boundary in both formats" {

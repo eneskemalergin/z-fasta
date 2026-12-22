@@ -52,7 +52,7 @@ Four changes need action:
   - So a `--max-name-memory` of 10 MiB is enough for a file with any number of records. Of a pipe, `validate` still keeps every name, and with `--index` every row of a `.fai` that is not in the order of the FASTA.
   - `get` needs about half as much for long lists of names, also when the list comes from a pipe.
 - **Messages**:
-  - A missing, outdated, or damaged index, a wrong file name, a compressed file, a FASTQ, an unknown name, and a wrong value of an option have a hint with the next step.
+  - A missing, outdated, or damaged index, a wrong file name, a compressed file, a FASTQ, an unknown name, more than 1,024 regions on the command line, and a wrong value of an option have a hint with the next step.
   - Three mistakes have a code of their own. A region with commas is `request.commas_in_region` instead of `request.sequence_not_found`, a BED row with spaces is `request.bed.not_tab_separated` instead of `request.bed.field_missing`, and a FASTA that is dated in the future and has only a `.fai` is `index.source_mtime_in_future` instead of `index.older_than_source`.
   - A long path keeps its end, so the message shows the name of the file. The revision of the codes in the JSON output is `0.5.0-1`.
 - **Check of an index** (`validate --index`): the table of names, the letters, and the runs of N of a `.zfi` are compared too (`pair.section_mismatch`). `pair.side_table_mismatch` counts runs of equal lines instead of lines, in `indexed_entries`, `observed_entries`, and `entry`.

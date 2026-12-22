@@ -896,6 +896,7 @@ fn textHint(writer: *std.Io.Writer, failure: *const diagnostics.Failure, primary
             .schema => "Use uniprot or refseq.",
             else => actionText(.correct_arguments),
         }),
+        .@"resource.capacity_limit_exceeded" => |facts| return writer.writeAll(if (facts.capacity_role == .positional_requests) "For more, use a list: --names FILE or --bed FILE." else actionText(.check_capacity)),
         .@"repair.output_is_input" => return writer.writeAll("Give the copy another name."),
         .@"repair.blocked" => |facts| switch (facts.blocker) {
             .comment_line => "Take the comment lines out of the records first: awk '/^>/ { r = 1 } !r || !/^;/' ",
