@@ -148,7 +148,7 @@ FASTA does not say which kind of sequence a file holds, so z-fasta counts. A sam
 
 | Command             | What it looks at                   | Gaps `-` and stops `*` |
 | ------------------- | ---------------------------------- | ---------------------- |
-| `stats`             | every indexed symbol               | left out               |
+| `stats`             | every symbol of the file           | left out               |
 | `get`, complementing | the record's first 256 symbols    | left out               |
 | `validate`          | the first 100,000 symbols          | counted                |
 

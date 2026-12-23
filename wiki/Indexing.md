@@ -119,7 +119,7 @@ A line that is missing altogether leaves no trace, here or for [`validate`](Vali
 
 ## Safe to run again
 
-A `.zfi` is written to a temporary file in the same folder and renamed into place only when it is complete, so a run that fails or is interrupted leaves the old index as it was. A replaced index keeps its permissions. If the FASTA changes size or modification time during the run, `index` stops with `input.changed` and publishes nothing.
+A `.zfi` is written to a temporary file in the same folder and renamed into place only when it is complete, so a run that fails or is interrupted leaves the old index as it was. If it is killed, the unfinished file can stay behind beside the FASTA. Its name is 16 letters and digits, and it is safe to delete. A replaced index keeps its permissions. If the FASTA changes size or modification time during the run, `index` stops with `input.changed` and publishes nothing.
 
 `--emit-fai` has the same care: the rows go to a temporary file first and reach standard output only after the whole FASTA has been read.
 

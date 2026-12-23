@@ -72,7 +72,7 @@ Four changes need action:
 - **Header marks inside a sequence** (`validate --type any`): a `>` is found on every line. Before, it could go unnoticed after the first line of a record.
 - **Overflow checks on ARM** (Zig package): a program that builds the package in ReleaseSafe for ARM could stop with an integer overflow on a correct file. Release binaries have no such checks and were not affected.
 - **Outdated `.fai`** (`stats`): an old or damaged `.fai` beside the FASTA no longer stops the command, which does not use it any more.
-- **Temporary files** (`index`): they go to `/var/tmp` before `/tmp`, which many Linux systems keep in memory, and an interrupted run leaves none behind.
+- **Temporary files** (`index`): they go to `/var/tmp` before `/tmp`, which many Linux systems keep in memory, and an interrupted run leaves none there.
 
 ## [0.4.3] - 2026-12-09
 

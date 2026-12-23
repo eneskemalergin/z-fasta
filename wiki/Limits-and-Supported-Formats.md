@@ -50,7 +50,7 @@ Sequence passes through buffers of a fixed size, so the length of a chromosome d
 | Command                        | 1 million records, 14 MB | 4 million records, 59 MB |
 | ------------------------------ | -----------------------: | -----------------------: |
 | `get`, one record              |                  0.8 MiB |                  0.8 MiB |
-| `get`, long piped list, `.fai` |                   48 MiB |                  159 MiB |
+| `get`, long piped list, `.fai` |                   40 MiB |                  150 MiB |
 | `index --emit-fai`             |                  0.9 MiB |                  0.9 MiB |
 | `stats`, `stats --assembly`    |                  0.8 MiB |                  0.8 MiB |
 | `validate`                     |                  8.4 MiB |                  8.9 MiB |

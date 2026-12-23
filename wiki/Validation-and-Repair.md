@@ -95,7 +95,7 @@ An error means that a command, or another tool, will refuse the file or read it 
 | `format.leading_bom`              | a byte-order mark at the start of the file           |
 | `format.missing_terminal_newline` | no newline at the end of the file                    |
 
-[FASTA records](FASTA-Records) gives the rules behind these. With `--index`, `validate` also compares the file with its index and can report six more codes ([Indexing](Indexing#check-an-index-against-its-fasta)).
+[FASTA records](FASTA-Records) gives the rules behind these. With `--index`, `validate` also compares the file with its index and can report eight more codes ([Indexing](Indexing#check-an-index-against-its-fasta)).
 
 ## Alphabets
 
