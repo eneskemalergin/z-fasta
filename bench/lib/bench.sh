@@ -25,7 +25,9 @@ ZEBRAC="$REPO/tools/bin/zebrac"
 ZFASTA_DEFAULT="$REPO/zig-out/bin/z-fasta"
 ZFASTA="${ZFASTA:-$ZFASTA_DEFAULT}"
 BENCH_CPU="${BENCH_CPU:-3}"
-BENCH_MEM="${BENCH_MEM:-4G}"
+# The kernel slows a writer down when its group has much that is not on the disk
+# yet, and how much is a share of this limit: with 4G, less than an index of 35 MB.
+BENCH_MEM="${BENCH_MEM:-8G}"
 # A timed tool goes before the other programs on its CPU. Behind one of them, a
 # run of half a millisecond takes three.
 BENCH_LIMITS=(-p CPUQuota=100% -p CPUWeight=10000 -p "MemoryMax=$BENCH_MEM")
