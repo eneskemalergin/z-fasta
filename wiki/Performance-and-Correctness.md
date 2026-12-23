@@ -20,16 +20,16 @@ Each job on one CPU, the median of several runs, with the file already in the pa
 
 | Job                           | z-fasta time | z-fasta memory | Fastest other tool | Its time | Its memory |
 | ----------------------------- | -----------: | -------------: | ------------------ | -------: | ---------: |
-| Index a genome (.fai)         |       302 ms |        0.8 MiB | SeqKit             |    3.45x |      23.0x |
-| Index transcripts (.fai)      |       127 ms |        0.8 MiB | noodles            |    2.60x |      56.7x |
-| One region of a genome        |       0.5 ms |        0.6 MiB | noodles            |    2.43x |      3.76x |
-| One region of transcripts     |       0.4 ms |        0.6 MiB | noodles            |     188x |      81.2x |
-| 10,000 regions of transcripts |      24.8 ms |        2.3 MiB | rust-bio           |    14.3x |      41.1x |
-| 1,000 proteins by name        |       3.6 ms |        0.8 MiB | samtools           |     114x |      88.7x |
-| A whole chromosome            |      25.8 ms |        0.8 MiB | samtools           |    10.3x |       290x |
-| Statistics of a genome        |       451 ms |        0.8 MiB | rust-bio           |    13.2x |       289x |
-| Statistics of proteins        |       174 ms |        3.1 MiB | rust-bio           |    4.88x |      14.7x |
-| Validate a genome             |       362 ms |        0.8 MiB | SeqKit (part)      |    19.2x |     1,158x |
+| Index a genome (.fai)         |       261 ms |        1.0 MiB | SeqKit             |    3.79x |      18.2x |
+| Index transcripts (.fai)      |      93.5 ms |        1.3 MiB | noodles            |    3.18x |      37.1x |
+| One region of a genome        |       0.4 ms |        0.8 MiB | rust-bio           |    2.20x |      2.79x |
+| One region of transcripts     |       0.5 ms |        0.8 MiB | noodles            |     160x |      61.3x |
+| 10,000 regions of transcripts |      16.8 ms |        2.3 MiB | rust-bio           |    18.7x |      42.3x |
+| 1,000 proteins by name        |       2.7 ms |        1.0 MiB | samtools           |     140x |      72.3x |
+| A whole chromosome            |      18.0 ms |        1.0 MiB | rust-bio           |    11.7x |       236x |
+| Statistics of a genome        |       304 ms |        1.1 MiB | rust-bio           |    18.7x |       225x |
+| Statistics of proteins        |      78.9 ms |        1.1 MiB | noodles            |    8.51x |      43.0x |
+| Validate a genome             |       276 ms |        0.8 MiB | SeqKit (part)      |    22.1x |     1,234x |
 
 <p align="center">
   <a href="https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/README.md">
@@ -53,15 +53,15 @@ Every call pays for starting up and finding the index before the first base arri
 
 | Tool         | Human genome: first region | each more | Human transcripts: first region | each more | Human proteome: first region | each more |
 | ------------ | -------------------------: | --------: | ------------------------------: | --------: | ---------------------------: | --------: |
-| z-fasta .zfi |                     0.5 ms |   1.31 us |                          0.5 ms |   2.44 us |                       0.6 ms |   1.71 us |
-| z-fasta .fai |                     0.5 ms |   1.30 us |                          8.0 ms |   2.44 us |                       0.8 ms |   1.74 us |
-| noodles      |                     1.0 ms |   2.43 us |                         80.3 ms | 486.64 us |                       7.6 ms |  47.63 us |
-| rust-bio     |                     0.9 ms |   2.03 us |                          309 ms |   4.54 us |                      14.7 ms |   2.16 us |
-| samtools     |                     1.1 ms |   6.35 us |                          301 ms |   9.30 us |                      16.1 ms |   6.87 us |
-| seqtk        |                     1.36 s |     ~0 us |                          221 ms |   4.60 us |                      10.6 ms |   1.71 us |
-| bedtools     |                     2.2 ms |   8.36 us |                          648 ms |  17.22 us |                      37.1 ms |  10.15 us |
-| SeqKit       |                    16.6 ms |   3.73 us |                          429 ms |  24.82 us |                      47.4 ms |   3.71 us |
-| pyfaidx      |                    61.5 ms |  54.14 us |                          1.21 s |  85.81 us |                       190 ms |  57.48 us |
+| z-fasta .zfi |                     0.5 ms |   1.27 us |                          0.5 ms |   1.63 us |                       0.5 ms |   1.27 us |
+| z-fasta .fai |                     0.5 ms |   1.22 us |                          5.5 ms |   1.74 us |                       0.6 ms |   1.37 us |
+| noodles      |                     0.9 ms |   2.57 us |                         71.8 ms | 363.35 us |                       4.8 ms |  39.14 us |
+| rust-bio     |                     0.8 ms |   1.80 us |                          292 ms |   2.16 us |                       9.0 ms |   1.93 us |
+| samtools     |                     1.0 ms |   4.93 us |                          269 ms |   7.46 us |                       9.9 ms |   6.25 us |
+| seqtk        |                     1.16 s |   6.22 us |                          188 ms |   3.45 us |                       7.1 ms |   1.09 us |
+| bedtools     |                     2.1 ms |   8.28 us |                          608 ms |   6.20 us |                      23.7 ms |   9.28 us |
+| SeqKit       |                    15.0 ms |   3.59 us |                          405 ms |  10.29 us |                      30.3 ms |   3.70 us |
+| pyfaidx      |                    58.0 ms |  49.46 us |                          1.18 s |  52.12 us |                       123 ms |  51.40 us |
 <!-- end of regions -->
 
 So ask for regions together. A thousand calls for one region each cost a thousand starts; one call with a table costs one:

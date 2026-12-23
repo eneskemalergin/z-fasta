@@ -121,3 +121,18 @@ These sizes describe the Linux x86_64 tool bundle used for the 0.4.1 reports. Co
 
 - `z-fasta` is the Zig `ReleaseFast` build, stripped; `noodles` and `rustbio` are the local wrappers; `samtools` is built with HTSlib 1.25; `seqkit` is the upstream Linux amd64 release binary; `zebrac` is a static stripped binary.
 - `faidx` (pyfaidx 0.9.2.3) has no binary size: `tools/bin/faidx` is a 17-byte symlink into `tools/venv`, and the actual command is a Python entry point with its environment and installed package outside that link.
+
+## v0.4.3 measurements
+
+[The pages of that release](https://github.com/eneskemalergin/z-fasta/tree/v0.4.3/bench) have every number, for every tool. They call the program 0.4.2, but it was built from the code of 0.4.3. Time and memory are of the tool alone from here on, while the sections above include the runner, so the two do not compare.
+
+| File              | `index --emit-fai` |  `index` | `get`, `.zfi` | `get`, `.fai` | `stats`, `.zfi` | `stats`, `.fai` | `validate` |
+| ----------------- | -----------------: | -------: | ------------: | ------------: | --------------: | --------------: | ---------: |
+| Human genome      |             302 ms |   296 ms |        0.5 ms |        0.5 ms |          451 ms |          423 ms |     362 ms |
+| Human transcripts |             127 ms |   178 ms |        0.4 ms |        5.3 ms |          103 ms |          116 ms |     140 ms |
+| Human proteome    |             6.2 ms |   6.7 ms |        0.5 ms |        0.7 ms |          9.2 ms |         10.1 ms |     9.5 ms |
+| Swiss-Prot        |             137 ms |   136 ms |        0.5 ms |        5.2 ms |          174 ms |          207 ms |     211 ms |
+
+- `get` fetches one region of 50 bases.
+- **Peak memory** on these files: 0.8 MiB for `index --emit-fai`, up to 3.8 for `index`, 0.6 for `get`, up to 3.1 for `stats`, and up to 10.6 for `validate`.
+- The binary has 927,880 bytes.

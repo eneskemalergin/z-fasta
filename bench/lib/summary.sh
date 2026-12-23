@@ -286,7 +286,7 @@ $(of validate times valid)
 
 ### Speed and memory together
 
-$(main_picture bench/summary/headline "Bars of time to the right and of peak memory to the left for three jobs: indexing a human genome, getting one region from the human transcripts, and full statistics of a human genome. z-fasta has the shortest bars in each, with either index format." bench/README.md)
+$(main_picture bench/summary/headline "Bars of time to the right and of peak memory to the left for three jobs: indexing a human genome, getting one region from the human transcripts, and full statistics of a human genome. z-fasta has the shortest bars in each." bench/README.md)
 
 [All the benchmarks](bench/README.md) have the method, every tool on one plane of time and memory, what each does with broken input, and where z-fasta is not ahead.
 
@@ -413,7 +413,7 @@ Linux x86-64, stripped. noodles and rust-bio are the programs around the librari
 
 ## Earlier versions
 
-[The history](HISTORY.md) keeps what was measured for 0.3.5, 0.4.0, and 0.4.1, with the heap, the stack, and what each part of the binary weighs.
+[The history](HISTORY.md) keeps what was measured for 0.3.5, 0.4.0, 0.4.1, and 0.4.3, with the heap, the stack, and what each part of the binary weighs.
 
 ## Reproduce
 
