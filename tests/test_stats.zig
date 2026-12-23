@@ -531,7 +531,7 @@ test "[cli] - [stats]: a file without an index and standard input get the report
     }
 }
 
-test "[cli] - [stats]: several pipes are read by their paths" {
+test "[cli] - [stats]: several pipes are read by their paths, also when a writer comes late" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -546,7 +546,7 @@ test "[cli] - [stats]: several pipes are read by their paths" {
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, try allocator.dupeZ(u8, path.*), linux.S.IFIFO | 0o600, 0)));
         made += 1;
     }
-    const script = "cat \"$1\" > \"$3\" & cat \"$2\" > \"$4\" & exec \"$5\" stats --table \"$3\" \"$4\"";
+    const script = "cat \"$1\" > \"$3\" & (sleep 0.2; cat \"$2\" > \"$4\") & exec \"$5\" stats --table \"$3\" \"$4\"";
     const piped = try captureStats(allocator, &.{ "/bin/sh", "-c", script, "sh", sources[0], sources[1], pipes[0], pipes[1], ZFASTA_BIN });
     var expected = try captureStats(allocator, &.{ ZFASTA_BIN, "stats", "--table", sources[0], sources[1] });
     for (sources, pipes) |source, path| expected = try std.mem.replaceOwned(u8, allocator, expected, source, path);

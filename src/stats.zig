@@ -12,7 +12,6 @@ const std = @import("std");
 
 const index_format = @import("index_format.zig");
 const fasta = @import("fasta.zig");
-const platform = @import("platform.zig");
 const reporting = @import("reporting.zig");
 const diagnostics = @import("diagnostics");
 
@@ -860,7 +859,7 @@ fn computeWithoutIndex(allocator: std.mem.Allocator, io: std.Io, fasta_path: []c
     diag.index_source = .fasta;
     const from_stdin = isStdin(fasta_path);
     diag.failure.sources.set(.fasta, if (from_stdin) .{ .label = .{ .borrowed = "stdin" }, .kind = .stream } else .{ .label = .{ .borrowed = fasta_path }, .kind = .path });
-    const file = if (from_stdin) std.Io.File.stdin() else platform.openWithoutWaiting(io, fasta_path) catch |err| return diag.fail(diagnostics.openFailure(err), .open, .fasta, null, err);
+    const file = if (from_stdin) std.Io.File.stdin() else std.Io.Dir.cwd().openFile(io, fasta_path, .{}) catch |err| return diag.fail(diagnostics.openFailure(err), .open, .fasta, null, err);
     defer if (!from_stdin) file.close(io);
     const stat = file.stat(io) catch |err| return diag.fail(.{ .@"io.stat_failed" = {} }, .stat, .fasta, null, err);
     if (stat.kind == .directory) return diag.fail(.{ .@"io.invalid_path" = .{ .reason = .directory } }, .stat, .fasta, null, null);
