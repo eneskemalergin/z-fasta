@@ -6,6 +6,8 @@ All notable changes to z-fasta are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
 `stats` works without an index, on pipes, and on several files, and it measures assemblies. The index has a new and smaller format, and `index`, `stats`, and `validate` need little memory however many records a file has. `get` returns the same sequences as in 0.4.3.
 
 Four changes need action:
@@ -523,6 +525,7 @@ This is the first release of z-fasta. It has one command, `index`, which writes 
 - **Help and version** (`--help`, `--version`): `z-fasta --help` explains the command and its options.
 - **Building from source**: z-fasta needs Zig 0.14.0 and nothing else.
 
+[0.5.0]: https://github.com/eneskemalergin/z-fasta/releases/tag/v0.5.0
 [0.4.3]: https://github.com/eneskemalergin/z-fasta/releases/tag/v0.4.3
 [0.4.2]: https://github.com/eneskemalergin/z-fasta/releases/tag/v0.4.2
 [0.4.1]: https://github.com/eneskemalergin/z-fasta/releases/tag/v0.4.1
