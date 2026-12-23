@@ -28,7 +28,7 @@ flowchart LR
     class X idx
 ```
 
-<p align="center"><sub><b>Figure 1.</b> The four commands. <code>validate</code> needs only the FASTA. <code>get</code> and <code>stats</code> read the FASTA too, and need the index in the middle to find their way in it.</sub></p>
+<p align="center"><sub><b>Figure 1.</b> The four commands. <code>validate</code> needs only the FASTA. <code>get</code> needs the index in the middle to find its way in the FASTA. <code>stats</code> finds the lengths and letters already counted there, and without an index it counts them itself.</sub></p>
 
 ```bash
 z-fasta validate genome.fa
@@ -38,7 +38,7 @@ z-fasta stats genome.fa
 ```
 
 > [!NOTE]
-> This Wiki documents z-fasta v0.4.3. `z-fasta --version` prints yours.
+> This Wiki documents z-fasta v0.5.0. `z-fasta --version` prints yours.
 
 ## Where to start
 
@@ -47,7 +47,7 @@ New here? [Install z-fasta](Installation), then follow [Getting started](Getting
 **Use it**
 
 - [Validation and repair](Validation-and-Repair): what is wrong with a file, and a copy with a clean layout.
-- [Indexing](Indexing): the index `get` and `stats` need, and one for other tools.
+- [Indexing](Indexing): the index `get` needs and `stats` answers from, and one for other tools.
 - [Extracting sequences](Extracting-Sequences): records, regions, lists of names, and the other strand.
 - [BED and strand workflows](BED-and-Strand-Workflows): intervals from a table.
 - [Statistics](Statistics): N50, GC, and the rest of the report.

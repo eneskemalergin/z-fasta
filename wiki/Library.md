@@ -63,8 +63,8 @@ try testing.expect(try reader.record(2, &failure) == null);
 ```
 
 - `open` takes `.{ .index = .automatic }` by default, which prefers `ref.fa.zfi` and then `ref.fa.fai`, as `get` does. `.{ .index = .{ .fai = path } }` or `.{ .index = .{ .zfi = path } }` opens exactly that file and never falls back.
-- `open` maps a `.zfi` and checks its header, source identity, and layout; it reads no records, and its only per-record cost is one check bit, zeroed at `open`; `record`, `lookup`, and `fetchInto` check each record, side table, table entry, and name the first time they read it, and fail with its index diagnostic. A `.fai` is mapped and its names read into a name map at `open`; each line is parsed and checked the first time it is used. Run `z-fasta validate --index` to check a whole index.
-- `record(ordinal, &failure)` and `lookup(name, &failure)` read no sequence and return null past the last record or for an unknown name. The returned `name` borrows the reader until `deinit`. `lookup` returns the first record with that name; later duplicates are reachable by ordinal.
+- `open` maps a `.zfi` and checks its header, source identity, and layout, which costs the same for any number of records; `record`, `lookup`, and `fetchInto` check each record, side table, and part of the name table that they read, and fail with its index diagnostic. A `.zfi` holds no names, so `record` and `lookup` read the record's header in the FASTA; a record of up to 4 KiB is read whole, and a `fetchInto` that follows takes its bases from there. A `.fai` is mapped, and `open` reads it once to make a table of its names, 13 bytes for each; a line is parsed and checked the first time it is used. Run `z-fasta validate --index` to check a whole index.
+- `record(ordinal, &failure)` and `lookup(name, &failure)` read no sequence and return null past the last record or for an unknown name. The returned `name` lasts until the next call on the reader; copy it to keep it. `lookup` returns the first record with that name; later duplicates are reachable by ordinal.
 - `fetchInto` checks the ordinal, the interval, and that `dst` holds `end - start` bytes before it writes anything; a read failure after that can leave a prefix. It returns the slice of `dst` it filled.
 - `open` checks the FASTA's size and time once; `fetchInto` does not check them again. Keep the FASTA unchanged while a reader is open, or open a new reader after it changes.
 - A reader keeps the files open until `deinit`. It is not safe to share between threads, and its `io` must outlive it. A gzip input fails with `input.unsupported_format`, here and in `RecordReader`.
@@ -84,7 +84,7 @@ try testing.expectEqualStrings(line1 ++ line2 ++ line3, first.sequence);
 
 - `storage` holds one record: its header line and its bases. A record that does not fit fails with `resource.line_buffer_exceeded`, which reports how many bytes it needed at least; nothing is allocated.
 - A record borrows `storage` until the next call. After a failure, every later call returns the same error.
-- Records follow `index`'s rules: the identifier ends at the first space, tab, CR, or LF; whitespace and line ends are dropped from the sequence; a record without bases is skipped; duplicates are all returned. Lines before the first header may hold only spaces, tabs, and CR; anything else, a BOM included, fails with `fasta.content_before_header`.
+- Records follow `index`'s rules: the identifier ends at the first space, tab, CR, or LF; whitespace and line ends are dropped from the sequence; a record without bases is skipped; duplicates are all returned. Lines before the first header may be blank or start with `;`; anything else, a BOM included, fails with `fasta.content_before_header`.
 - A read failure is recorded as `io.read_failed` with the cause `ReadFailed`, since a `std.Io.Reader` does not carry the concrete error; read it from your source reader (for a file, its `err` field).
 
 ## Validate and repair with `validation`
@@ -110,8 +110,8 @@ try testing.expectEqualStrings(">a desc\nACGT\nACG\n>a\nAC?\n", output.written()
 - The rules, counts, and repair are the CLI's; see [Validation and repair](Validation-and-Repair). `validation.Rules` selects the alphabet, header schema and limit, and the duplicate check's memory budget; `.{}` is the CLI's default.
 - `buffer` is the read window; the CLI uses `validation.READ_BUFFER_BYTES` (256 KiB). Results do not depend on its size.
 - `Report` is a fixed-size value of about 18 KiB, so allocate it rather than placing it on a small stack. `report.finding(code)` gives a code's occurrences, records, and first occurrence; `report.status(strict, repaired)` gives the CLI's exit status.
-- Pass a `validation.NameSource` (the `io`, the open file, and its size) when the input is a file: the duplicate check then keeps a fingerprint and an offset per identifier and re-reads names from the file. With `null`, it copies the identifiers.
-- `repair` writes the copy to any writer, wrapped at the given width, in the same pass. On any error, including `repair.blocked`, discard what the writer received.
+- Pass a `validation.NameSource` (the `io`, the open file, and its size) when the input is a file: past the first 65,536 identifiers the duplicate check then keeps only a hash of 8 bytes for each, and reads the file again from its start when a hash comes up twice. The hashes stay in memory; with `environ` set, more than 8 MiB of them go to a temporary file. With `null`, it copies the identifiers.
+- `repair` writes the copy to any writer, wrapped at the given width, in the same pass. `report.copy` then says what the copy changed. On any error, including `repair.blocked`, it is null; discard what the writer received.
 - The index comparison (`validate --index`) is CLI-only for now.
 
 ## Related pages

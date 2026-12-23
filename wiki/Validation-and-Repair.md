@@ -72,6 +72,7 @@ An error means that a command, or another tool, will refuse the file or read it 
 | ------------------------------ | ------------------------------------------------------- |
 | `fasta.no_records`             | the file holds no header                                |
 | `fasta.content_before_header`  | text before the first `>`                               |
+| `fasta.comment_line`           | a line in a record that starts with `;`                 |
 | `fasta.empty_identifier`       | nothing between `>` and the first space                 |
 | `fasta.duplicate_identifier`   | a name already used by an earlier record                |
 | `fasta.identifier_too_long`    | a name over 65,535 bytes, which no index can hold       |
@@ -81,9 +82,11 @@ An error means that a command, or another tool, will refuse the file or read it 
 
 | Warnings                          | What it means                                        |
 | --------------------------------- | ---------------------------------------------------- |
+| `fasta.leading_comment`           | a `;` comment line above the first header            |
 | `fasta.empty_record`              | a header with no symbols after it                    |
 | `fasta.long_header`               | more than 1,024 bytes after the `>`                  |
 | `fasta.sequence_header_marker`    | a `>` in the middle of a sequence line               |
+| `fasta.sequence_comment_marker`   | a `;` in the middle of a sequence line               |
 | `header.convention_mismatch`      | a header that does not fit `--schema`                |
 | `format.inconsistent_wrapping`    | sequence lines of different widths in one record     |
 | `format.sequence_whitespace`      | spaces or tabs in a sequence line                    |
@@ -92,7 +95,7 @@ An error means that a command, or another tool, will refuse the file or read it 
 | `format.leading_bom`              | a byte-order mark at the start of the file           |
 | `format.missing_terminal_newline` | no newline at the end of the file                    |
 
-[FASTA records](FASTA-Records) gives the rules behind these. With `--index`, `validate` also compares the file with its index and can report six more codes ([Indexing](Indexing#check-an-index-against-its-fasta)).
+[FASTA records](FASTA-Records) gives the rules behind these. With `--index`, `validate` also compares the file with its index and can report eight more codes ([Indexing](Indexing#check-an-index-against-its-fasta)).
 
 ## Alphabets
 
@@ -108,7 +111,7 @@ complete: examined 9 bytes, 2 lines, 1 record, 4 symbols; dna alphabet
 - `--type dna` accepts the IUPAC codes without `U`, and `--type rna` the same codes with `U` in place of `T`. The automatic nucleotide alphabet accepts both letters.
 - `--type protein` accepts the 26 letters, `*` for a stop, and `-` for a gap.
 - `--type any` accepts every symbol and still checks everything else.
-- `--custom-alphabet` takes the exact bytes to accept, and here case matters. An aligned DNA file is the usual reason. A gap is not a nucleotide code, so a few of them are reported as errors, and many of them make the file pass for protein:
+- `--custom-alphabet` takes the exact bytes to accept, and here case matters. With `;` among them, it is a symbol in every record. An aligned DNA file is the usual reason. A gap is not a nucleotide code, so a few of them are reported as errors, and many of them make the file pass for protein:
 
 ```console
 $ printf '>a\nACG--T\n>b\nACGTTT\n' | z-fasta validate --custom-alphabet ACGTN- -
@@ -162,15 +165,32 @@ error [sequence.invalid_symbol] 1 byte in 1 record; first at line 2 column 20, r
 complete: examined 70 bytes, 5 lines, 3 records, 26 symbols; nucleotide alphabet chosen from 26 symbols
 ```
 
-The report describes the input. The exit status leaves out the layout warnings, since the copy no longer has them; here it is 1 because of the two errors, which the copy still holds. Check the copy before you use it. Headers are copied byte for byte, and sequence lines are wrapped at 60 symbols, or at the number `--width` gives.
+The report describes the input. The exit status leaves out the layout warnings, since the copy no longer has them; here it is 1 because of the two errors, which the copy still holds. Check the copy before you use it. Headers and the [comments](FASTA-Records#comments) above the first one are copied byte for byte, and sequence lines are wrapped at 60 symbols, or at the number `--width` gives.
+
+The last line of the report says what the copy changed, and that can be more than the warnings name. CRLF line endings, blank lines before the first header, and even lines of another width are nothing to warn about, but the copy does not keep them:
+
+```console
+$ tail -1 report.txt
+copy wrapped at 60: 1 record rewrapped, 1 blank line removed, 1 line stripped of whitespace, final newline added
+$ printf '\r\n>chr1\r\nACGTAC\r\nGTAC\r\n' > windows.fa
+$ z-fasta validate --fix -o unix.fa windows.fa
+OK windows.fa: no findings
+complete: examined 23 bytes, 4 lines, 1 record, 10 symbols; nucleotide alphabet chosen from 10 symbols
+copy wrapped at 60: 1 record rewrapped, 3 lines changed from CRLF to LF, 1 blank line removed
+$ z-fasta validate --fix -o same.fa unix.fa | tail -1
+copy wrapped at 60: no changes
+```
+
+`no changes` means that the copy holds the same bytes as the input.
 
 The copy goes to the file named by `-o`, which cannot be the input, whether by another path or through a symbolic link. It appears only when it is complete; until then, a file already there stays as it was.
 
 **Some files are refused**, with `repair.blocked`, because a copy could not keep what they hold:
 
 - text before the first header, which belongs to no record
+- a `;` comment line in a record, whose text is no sequence and has no place in the copy
 - a control byte in a header or a sequence line
-- a `>` in the middle of a sequence line, which new wrapping could turn into a header
+- a `>` or a `;` in the middle of a sequence line, which new wrapping could turn into a header or a comment
 - no records at all
 
 ```console
@@ -180,7 +200,7 @@ INVALID stray.fa: 1 error in 1 code, 0 warnings in 0 codes; 0 of 1 record with e
 error [fasta.content_before_header] 1 line; first at line 1 column 1: Content appears before the first FASTA header. content_bytes=10
 complete: examined 19 bytes, 3 lines, 1 record, 4 symbols; nucleotide alphabet chosen from 4 symbols
 error [repair.blocked] validate: "stray.fa":1 column=1 offset=0: Rewrite is blocked by the reported data condition. reason_code=fasta.content_before_header content_bytes=10 repair_policy=preserve_symbols
-hint: Resolve the reported rewrite blocker before publishing output.
+hint: Correct the file at the place named above first.
 $ ls copy.fa
 ls: cannot access 'copy.fa': No such file or directory
 ```
@@ -207,15 +227,20 @@ $ z-fasta validate --json messy.fa | jq -c '.validation.codes[] | [.code, .sever
 
 - `outcome` is `clean`, `warnings`, `invalid`, or `incomplete`.
 - `completion` is `complete`, or says that the scan stopped early. It is `interrupted` after a read error or when memory runs out: the report then covers what was read, and the failure is on standard error too.
+- `copy` holds what `--fix` changed, one field for each kind of change, and is `null` when no copy was written.
 - Counts and positions are strings, so that no JSON reader rounds a large one.
 
 [Error diagnostics](Error-Diagnostics) describes the object around `validation`, which every command shares.
 
 ## Memory
 
-One part of the check grows with the file: finding repeated names means remembering every name. On a file, `validate` keeps about 18 bytes for each one and reads the name itself back when it has to. Reading from a pipe, it cannot go back, so it keeps the names too. Everything else passes through buffers of a fixed size.
+One part of the check has to remember something about every record: the search for repeated names. On a file, `validate` compares the first 65,536 names as they come. Of a larger file it keeps only a hash of each name, 8 bytes, so a million names take 8 MiB. The hashes of further names go to a temporary file, and the peak stays near 9 MiB however many records there are. Where no [temporary file](Indexing#safe-to-run-again) can be made, or the disk is full, they stay in memory.
 
-`--max-name-memory BYTES` caps that part. When the cap is reached, the search for repeated names stops, every other check still finishes, and the report says it is incomplete. A file needs a cap of at least 1 MiB, since most of that is set aside before the first name; a smaller one, like this, stops the search at once:
+A hash that comes up twice is only a suspicion. `validate` then reads the file a second time and compares the names behind it letter by letter, so the report is exact, and a file with more than 65,536 records and a repeated name takes up to twice as long as one without.
+
+A pipe cannot be read twice. From there `validate` keeps the names themselves, and its memory grows with their number. With `--index`, checking the table of names of a `.zfi` adds a third of a byte for each record.
+
+`--max-name-memory BYTES` caps that part. When the cap is reached, the search for repeated names stops, and with it the check of a `.zfi`'s table of names, which has to know the repeats. Every other check still finishes, and the report says it is incomplete. A file needs a cap of at least 1 MiB, and with 10 MiB or more it is reached only when hundreds of thousands of names are repeated. A cap as small as this one stops the search at once:
 
 ```console
 $ z-fasta validate --max-name-memory 100 messy.fa > report.txt

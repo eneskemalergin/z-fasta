@@ -73,7 +73,7 @@ def size(count):
 
 
 def times(ratio):
-    return f"{ratio:,.0f}x" if ratio >= 100 else f"{ratio:.1f}x" if ratio >= 10 else f"{ratio:.2f}x"
+    return f"{ratio:,.0f}x" if ratio >= 100 else f"{ratio:.1f}x" if ratio >= 10 else f"{ratio:.2f}x" if ratio >= 0.095 else f"{ratio:.1g}x"
 
 
 def table(head, align, rows):
@@ -171,8 +171,8 @@ class Report:
     def formats(self, family):
         out = []
         for key, row in self.family(family):
-            if SUBJECT in row and "z-fasta-fai" in row:
-                zfi, fai, case = row[SUBJECT], row["z-fasta-fai"], self.cases[key]
+            zfi, fai, case = row.get(SUBJECT), row.get("z-fasta-fai"), self.cases[key]
+            if zfi and fai:
                 out.append([case["label"], f"{int(case['records']):,}", seconds(float(zfi["wall_ns"])), seconds(float(fai["wall_ns"])),
                             mib(float(zfi["rss_kib"])), mib(float(fai["rss_kib"]))])
         table(["File", "Records", "`.zfi` time", "`.fai` time", "`.zfi` memory", "`.fai` memory"], "lrrrrr", out)

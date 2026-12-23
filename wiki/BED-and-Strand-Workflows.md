@@ -95,12 +95,12 @@ TGTAATC
 
 Columns are separated by tabs. The first three are a name, a start, and an end greater than the start; columns 4 and 5 are ignored. Empty lines, lines that start with `#`, and `track` and `browser` lines are skipped.
 
-Spaces instead of tabs are the usual mistake, because they look the same. The error gives the row, and calls the start missing, since the whole line was read as the name:
+Spaces instead of tabs are the usual mistake, because they look the same. The error gives the row and the place of the first space:
 
 ```console
 $ printf 'chr1 13 20\n' | z-fasta get example.fa --bed -
-error [request.bed.field_missing] get: "stdin":1 column=11 offset=10 request=1: A required BED field is missing or empty. field=start column_number=2
-hint: Correct the reported request or select the intended index.
+error [request.bed.not_tab_separated] get: "stdin":1 column=5 offset=4 request=1: BED row has spaces where it needs tabs.
+hint: Separate the fields of each row with one tab.
 ```
 
 An end past the record is cut to the record's length, and a start past it is an error, the same as [on the command line](Coordinates-and-Sequence-Names#open-and-overlong-ends).
@@ -117,7 +117,7 @@ $ awk '$6 == "-"' genes.bed | z-fasta get example.fa --bed - --strand-aware
 CCTTAAG
 ```
 
-Rows are answered in batches of 4,096. A bad row late in the table stops the run when output from earlier batches is already written, possibly cut in the middle of a record, so check the exit status before you use it ([Recipes](Recipes#publish-only-a-complete-result)):
+A table in a file is read to its end before anything is written, so a bad row anywhere leaves the output empty. Rows from a pipe are checked and answered in parts of up to 7,168, and a bad row late in the pipe comes after the output of the parts before it ([When a request fails](Extracting-Sequences#when-a-request-fails)):
 
 <!-- file: late.bed -->
 ```text
@@ -128,7 +128,7 @@ chr9	0	4
 ```console
 $ z-fasta get example.fa --bed late.bed > out.fa
 error [request.sequence_not_found] get: "late.bed":2 request=2: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier="chr9"
-hint: Correct the reported request or select the intended index.
+hint: Names are compared exactly, up to the first space. See some with: grep -m 3 '^>' example.fa
 $ echo $?
 1
 ```

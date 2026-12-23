@@ -62,7 +62,7 @@ The names come from the index, so this needs a FASTA with even lines, and each n
 
 ## Publish only a complete result
 
-A long `--names` or `--bed` run can fail after it has written part of its output. Write beside the final name, and move it there on success:
+A run can fail after it has written part of its output, when the disk fills up, for example, or when a long list from a pipe has a wrong line far down. Write beside the final name, and move it there on success:
 
 ```bash
 if z-fasta get genome.fa --bed regions.bed > regions.fa.tmp; then
@@ -90,7 +90,7 @@ The job fails on any finding and prints a short list. Keep `report.json` as an a
 zcat GCF_000001405.40_GRCh38.p14_genomic.fna.gz | z-fasta validate --type dna --schema refseq -
 ```
 
-`validate` reads the decompressed stream, so nothing needs to be unpacked first. The other commands need the file itself.
+`validate` reads the decompressed stream, so nothing needs to be unpacked first. `stats` can do the same. `index` and `get` need the file itself.
 
 ## Replace a reference in place
 

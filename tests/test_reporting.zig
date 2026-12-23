@@ -99,7 +99,7 @@ test "[unit] - [reporting]: machine facts preserve wide values and publication s
     defer parsed.deinit();
     const envelope = parsed.value;
     try testing.expect(envelope.object.get("schema_version") == null);
-    try testing.expectEqualStrings("0.4.1-1", object(envelope, "catalog_revision").string);
+    try testing.expectEqualStrings("0.5.0-1", object(envelope, "catalog_revision").string);
     try testing.expectEqualStrings("0.3.5", object(object(envelope, "producer"), "version").string);
     try testing.expect(!object(envelope, "accepted").bool);
     try testing.expect(object(object(envelope, "operation"), "work_complete").bool);
@@ -146,6 +146,137 @@ test "[unit] - [reporting]: text escapes names and supplies observed size facts"
     var writer = std.Io.Writer.fixed(&buffer);
     try reporting.writeText(&writer, &failure);
     try testing.expectEqualStrings("error [index.source_size_mismatch] get: \"a\\x0a\\xff\\\"\\\\\" offset=8: Index source size differs from the FASTA size. stored_bytes=35 actual_bytes=36\nhint: Rebuild the index after confirming the intended FASTA input.\n", writer.buffered());
+}
+
+test "[edge] - [reporting]: a long path keeps its end, in whole characters" {
+    const directory = "/a/folder/with/a/long/name/caf\u{e9}/";
+    const Case = struct { path: []const u8, text: []const u8, json: []const u8 };
+    const cases = [_]Case{
+        .{ .path = "x" ** 44, .text = "\"" ++ "x" ** 44 ++ ".zfi\"", .json = "x" ** 44 ++ ".zfi" },
+        .{ .path = "y" ++ "x" ** 44, .text = "...\"" ++ "x" ** 44 ++ ".zfi\" (49 bytes)", .json = "x" ** 44 ++ ".zfi" },
+        .{ .path = directory ++ "z" ** 38 ++ ".fa", .text = "...\"\\xc3\\xa9/" ++ "z" ** 38 ++ ".fa.zfi\" (78 bytes)", .json = "\u{e9}/" ++ "z" ** 38 ++ ".fa.zfi" },
+        .{ .path = directory ++ "z" ** 39 ++ ".fa", .text = "...\"/" ++ "z" ** 39 ++ ".fa.zfi\" (79 bytes)", .json = "/" ++ "z" ** 39 ++ ".fa.zfi" },
+        .{ .path = "\x01" ** 40, .text = "...\"" ++ "\\x01" ** 23 ++ ".zfi\" (44 bytes)", .json = "\x01" ** 40 ++ ".zfi" },
+    };
+    for (cases) |case| {
+        var failure: diagnostics.Failure = undefined;
+        failure.reset(.get);
+        failure.sources.set(.zfi, .{ .kind = .path, .label = .{ .borrowed = case.path }, .suffix = .zfi });
+        failure.deferFailure(.{ .details = .{ .@"index.no_records" = .{ .format = .zfi } }, .stage = .parse, .at = .{ .source = .zfi } });
+        var buffer: [reporting.JSON_BYTES_LIMIT]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try reporting.writeText(&writer, &failure);
+        const start = "error [index.no_records] get: ";
+        try testing.expectEqualStrings(case.text, writer.buffered()[start.len..][0..case.text.len]);
+        writer.end = 0;
+        try reporting.writeJson(&writer, &failure, .{});
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, writer.buffered(), .{});
+        defer parsed.deinit();
+        const label = object(object(parsed.value, "sources").array.items[1], "label");
+        try testing.expectEqualStrings(case.json, object(label, "value").string);
+        try testing.expectEqual(case.path.len + 4 != case.json.len, object(label, "truncated").bool);
+    }
+    var failure: diagnostics.Failure = undefined;
+    failure.reset(.index);
+    diagnostics.registerTemporaryPath(&failure, .name_spool, "/first" ++ "/t" ** 60 ++ "/last", "spool.tmp");
+    try testing.expectEqualStrings("t" ++ "/t" ** 24 ++ "/last/spool.tmp", failure.sourceLabel(.name_spool).?);
+}
+
+test "[unit] - [reporting]: a hint shows the command with the path as the shell needs it" {
+    const Case = struct { path: []const u8, kind: diagnostics.SourceKind = .path, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .path = "dir/genome-1.fa", .shown = "dir/genome-1.fa" },
+        .{ .path = "my genome.fa", .shown = "'my genome.fa'" },
+        .{ .path = "it's;rm.fa", .shown = "'it'\\''s;rm.fa'" },
+        .{ .path = "$HOME/`x`.fa", .shown = "'$HOME/`x`.fa'" },
+        .{ .path = "caf\u{e9}.fa", .shown = "FASTA" },
+        .{ .path = "a\nb.fa", .shown = "FASTA" },
+        .{ .path = "x" ** 512, .shown = "x" ** 512 },
+        .{ .path = "x" ** 513, .shown = "FASTA" },
+        .{ .path = "'" ** 512, .shown = "'" ++ "'\\''" ** 512 ++ "'" },
+        .{ .path = "", .shown = "FASTA" },
+        .{ .path = "stdin", .kind = .stream, .shown = "FASTA" },
+    };
+    for (cases) |case| {
+        inline for (.{
+            .{ diagnostics.Details{ .@"index.not_found" = .{ .zfi_source = .zfi, .fai_source = .fai } }, "Make one with: z-fasta index " },
+            .{ diagnostics.Details{ .@"index.source_mtime_in_future" = .{ .source_mtime_ns = 2, .clock_ns = 1 } }, "Use a .zfi, which works with any date: z-fasta index " },
+            .{ diagnostics.Details{ .@"repair.blocked" = .{ .blocker = .{ .comment_line = {} }, .repair_policy = .preserve_symbols } }, "Take the comment lines out of the records first: awk '/^>/ { r = 1 } !r || !/^;/' " },
+            .{ diagnostics.Details{ .@"index.unsupported_version" = .{ .found_version = 2, .supported_version = 3 } }, "Another version of z-fasta wrote it. Make it again with: z-fasta index " },
+            .{ diagnostics.Details{ .@"index.source_size_mismatch" = .{ .stored_bytes = 1, .actual_bytes = 2 } }, "If this is the right FASTA, make its index again with: z-fasta index " },
+        }) |hint| {
+            var failure: diagnostics.Failure = undefined;
+            failure.reset(.get);
+            failure.sources.set(.fasta, .{ .kind = case.kind, .label = .{ .borrowed = case.path } });
+            failure.sources.set(.zfi, .{ .kind = .path, .label = .{ .borrowed = case.path }, .suffix = .zfi });
+            failure.sources.set(.fai, .{ .kind = .path, .label = .{ .borrowed = case.path }, .suffix = .fai });
+            failure.deferFailure(.{ .details = hint[0], .stage = .open });
+            var buffer: [reporting.TEXT_BYTES_LIMIT]u8 = undefined;
+            const line = try hintOf(&failure, &buffer);
+            try testing.expect(std.mem.startsWith(u8, line, hint[1]));
+            try testing.expectEqualStrings(case.shown, line[hint[1].len..]);
+        }
+    }
+}
+
+test "[unit] - [reporting]: a common mistake has a hint of its own" {
+    const Case = struct { details: diagnostics.Details, hint: []const u8, path: []const u8 = "a.fa" };
+    const cases = [_]Case{
+        .{ .details = .{ .@"io.file_not_found" = {} }, .hint = "Check the name and the folder." },
+        .{ .details = .{ .@"io.invalid_path" = .{ .reason = .directory } }, .hint = "Name a file, not a folder." },
+        .{ .details = .{ .@"io.invalid_path" = .{ .reason = .not_regular_file } }, .hint = "Name a file on disk. Only validate and stats read a pipe." },
+        .{ .details = .{ .@"io.invalid_path" = .{ .reason = .too_long } }, .hint = "Look at the file and the cause named above." },
+        .{ .details = .{ .@"input.unsupported_format" = .{ .detected = .gzip } }, .hint = "Decompress it first: gunzip -k a.fa.gz", .path = "a.fa.gz" },
+        .{ .details = .{ .@"input.unsupported_format" = .{ .detected = .gzip } }, .hint = "Decompress it first, for example with gunzip." },
+        .{ .details = .{ .@"index.initial_header_required" = .{ .byte = '@' } }, .hint = "A FASTA starts with '>'. This file starts with '@', as FASTQ does." },
+        .{ .details = .{ .@"index.initial_header_required" = .{ .byte = 0xEF } }, .hint = "Make a copy without the byte-order mark: z-fasta validate --fix -o clean.fa a.fa" },
+        .{ .details = .{ .@"index.initial_header_required" = .{ .byte = 'L' } }, .hint = "A FASTA starts with '>', and this file does not." },
+        .{ .details = .{ .@"index.no_indexable_records" = {} }, .hint = "No header has sequence after it. If the lines end in CR alone, change that first: tr '\\r' '\\n' < a.fa" },
+        .{ .details = .{ .@"index.sequence_line_too_long" = .{ .field = .line_bases, .observed = .{ .exact = 1 << 32 }, .limit = (1 << 32) - 1, .width_role = .index_geometry, .format = .zfi } }, .hint = "Wrap the lines first: z-fasta validate --fix -o wrapped.fa a.fa" },
+        .{ .details = .{ .@"fasta.no_records" = {} }, .hint = "The file has no line that starts with '>'." },
+        .{ .details = .{ .@"request.end_before_start" = .{ .start = 5, .end = 2 } }, .hint = "Give the smaller number first." },
+        .{ .details = .{ .@"usage.unknown_command" = .{} }, .hint = "The commands are index, get, stats, and validate." },
+        .{ .details = .{ .@"usage.missing_argument" = .{ .argument = .request_source } }, .hint = "Say what to get: names or regions, --names FILE, or --bed FILE." },
+        .{ .details = .{ .@"usage.missing_argument" = .{ .argument = .fasta_path } }, .hint = "Correct the command arguments; use --help for accepted options." },
+        .{ .details = .{ .@"usage.option_requires" = .{ .option = .fix, .required = .output } }, .hint = "Name the copy, as in --fix -o clean.fa." },
+        .{ .details = .{ .@"usage.invalid_option_value" = .{ .option = .sequence_type, .expected = .sequence_type } }, .hint = "Use auto, dna, rna, protein, or any." },
+        .{ .details = .{ .@"repair.output_is_input" = .{ .input = .fasta, .output = .output, .comparison = .lexical_path } }, .hint = "Give the copy another name." },
+        .{ .details = .{ .@"repair.blocked" = .{ .blocker = .{ .sequence_header_marker = {} }, .repair_policy = .preserve_symbols } }, .hint = "If a header is joined to the line before it, give it a line of its own: awk '!/^>/ { gsub(/>/, \"\\n>\") } 1' a.fa" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{@tagName(case.details)});
+        var failure: diagnostics.Failure = undefined;
+        failure.reset(.index);
+        failure.sources.set(.fasta, .{ .kind = .path, .label = .{ .borrowed = case.path } });
+        failure.deferFailure(.{ .details = case.details, .stage = .open });
+        var buffer: [reporting.TEXT_BYTES_LIMIT]u8 = undefined;
+        try testing.expectEqualStrings(case.hint, try hintOf(&failure, &buffer));
+    }
+}
+
+test "[unit] - [reporting]: a hint names no command for an index that z-fasta index would not write" {
+    for ([_]diagnostics.SourceId{ .zfi, .fai }) |named| {
+        for ([_]diagnostics.Details{
+            .{ .@"index.unsupported_version" = .{ .found_version = 2, .supported_version = 3 } },
+            .{ .@"index.source_size_mismatch" = .{ .stored_bytes = 1, .actual_bytes = 2 } },
+        }) |details| {
+            var failure: diagnostics.Failure = undefined;
+            failure.reset(.validate);
+            failure.sources.set(.fasta, .{ .kind = .path, .label = .{ .borrowed = "a.fa" } });
+            failure.sources.set(.zfi, .{ .kind = .path, .label = .{ .borrowed = "a.fa" }, .suffix = if (named == .zfi) .none else .zfi });
+            failure.sources.set(.fai, .{ .kind = .path, .label = .{ .borrowed = "a.fa" }, .suffix = if (named == .fai) .none else .fai });
+            failure.deferFailure(.{ .details = details, .stage = .open });
+            var buffer: [reporting.TEXT_BYTES_LIMIT]u8 = undefined;
+            try testing.expectEqualStrings("Rebuild the index after confirming the intended FASTA input.", try hintOf(&failure, &buffer));
+        }
+    }
+}
+
+fn hintOf(failure: *const diagnostics.Failure, buffer: []u8) ![]const u8 {
+    var writer = std.Io.Writer.fixed(buffer);
+    try reporting.writeText(&writer, failure);
+    const text = writer.buffered();
+    return text[std.mem.find(u8, text, "\nhint: ").? + "\nhint: ".len .. text.len - 1];
 }
 
 test "[unit] - [reporting]: requested metrics stay strings and acceptance is supplied by the caller" {
@@ -202,7 +333,7 @@ test "[property] - [reporting]: every code fits both budgets with full sources a
         defer parsed.deinit();
         const primary = object(object(parsed.value, "failure"), "primary");
         try testing.expectEqualStrings(member.name, object(primary, "code").string);
-        try testing.expectEqual(@as(usize, 16), object(parsed.value, "sources").array.items.len);
+        try testing.expectEqual(std.enums.values(diagnostics.SourceId).len, object(parsed.value, "sources").array.items.len);
         try testing.expect(object(object(parsed.value, "failure"), "secondary_truncated").bool);
         var text_writer = std.Io.Writer.fixed(&text_buffer);
         reporting.writeText(&text_writer, &failure) catch |err| {

@@ -20,11 +20,12 @@ const HELP_STDOUT =
     \\  validate Check FASTA structure, alphabets, headers, and fix safe format issues
     \\
     \\General options:
-    \\  -h, --help     Show this help message
+    \\  -h, --help     Show this help, or that of one command: z-fasta get --help
     \\  -V, --version  Print version
     \\  --error-format=text|json  Select stderr diagnostics (default: text)
     \\
-    \\Index options:
+    \\Index usage:
+    \\  z-fasta index [options] <file.fasta>
     \\  --emit-fai   Output FAI to stdout when every record has fixed line geometry;
     \\               otherwise fails and directs you to default .zfi indexing
     \\  Every record with bases is indexed, duplicate names included; get resolves
@@ -35,7 +36,7 @@ const HELP_STDOUT =
     \\  z-fasta get <file.fasta> [options] --names file.txt|-
     \\  z-fasta get <file.fasta> [options] --bed file.bed|- [--strand-aware]
     \\  Choose exactly one request source: positional regions, --names, or --bed.
-    \\  Region formats: NAME, NAME:START-END, NAME:START-
+    \\  Region formats: NAME, NAME:START-END, NAME:START, NAME:START-, NAME:-END
     \\  --strand-aware  With --bed, respect column 6; '-' emits reverse-complement output
     \\                  (alias: --honor-strand)
     \\  --rc            Reverse-complement extracted sequence output
@@ -44,6 +45,15 @@ const HELP_STDOUT =
     \\  --annotate-rc   Annotate the final output orientation when it is transformed
     \\  --summary       Print region count, total bases, and elapsed time to stderr
     \\  Positional regions: max 1024 per invocation. Names and BED input stream.
+    \\
+    \\Stats usage:
+    \\  z-fasta stats [options] <file.fasta|->...
+    \\  --table          One tab-separated row for each file, under a header line
+    \\  --json           One JSON object for each file, on a line of its own
+    \\  --genome-size N  Add NG50, LG50, NG90, LG90, and auNG for a genome of N bases
+    \\  --assembly       Add gaps, runs of 10 or more N, and the contigs between them
+    \\  Reads the index beside a file, .zfi first, or the whole FASTA when there is none.
+    \\  A file that fails is reported, and the others are still answered.
     \\
     \\Validate usage:
     \\  z-fasta validate [options] <file.fasta|->
@@ -69,11 +79,31 @@ const HELP_STDOUT =
     \\  z-fasta get genome.fa --names ids.txt    Extract whole sequences from a file
     \\  z-fasta get genome.fa --bed regions.bed --strand-aware --summary
     \\  z-fasta stats genome.fa                  Show stats with composition
+    \\  zcat genome.fa.gz | z-fasta stats -      Show them for a compressed file
+    \\  z-fasta stats --table *.fa               Compare several files
     \\  z-fasta validate genome.fa               Check FASTA validity
     \\  z-fasta validate --json genome.fa
     \\
 ;
 const VERSION_STDOUT = "z-fasta " ++ @import("test_options").version ++ "\n";
+
+fn helpSection(title: []const u8) []const u8 {
+    const start = std.mem.find(u8, HELP_STDOUT, title).?;
+    return HELP_STDOUT[start .. std.mem.findPos(u8, HELP_STDOUT, start, "\n\n").? + 1];
+}
+
+fn helpOf(allocator: std.mem.Allocator, command: []const u8, title: []const u8) ![]u8 {
+    var help: std.ArrayList(u8) = .empty;
+    errdefer help.deinit(allocator);
+    try help.print(allocator, "{s}\nExamples:\n", .{helpSection(title)});
+    var examples = std.mem.splitScalar(u8, HELP_STDOUT[std.mem.find(u8, HELP_STDOUT, "Examples:\n").?..], '\n');
+    while (examples.next()) |line| {
+        const at = std.mem.find(u8, line, "z-fasta ") orelse continue;
+        if (std.mem.startsWith(u8, line[at + "z-fasta ".len ..], command)) try help.print(allocator, "{s}\n", .{line});
+    }
+    try help.appendSlice(allocator, "\nOptions of every command:\n  -h, --help                Show this help\n  --error-format=text|json  Select stderr diagnostics (default: text)\n");
+    return help.toOwnedSlice(allocator);
+}
 
 fn retainTemporaryLabel(failure: *diagnostics.Failure) void {
     var local_path = [_]u8{ 't', 'e', 'm', 'p', '/', 'a', 0xff };
@@ -501,8 +531,10 @@ test "[cli] - [dispatch]: writes help and rejects missing or unknown commands" {
     }
     try std.testing.expectEqual(@as(usize, 0), help.stderr.len);
     try std.testing.expectEqualStrings(HELP_STDOUT, help.stdout);
-    for ([_][]const u8{ "index", "get", "stats", "validate" }) |command| {
-        try support.expectCliSuccess(allocator, &.{ zfasta_bin, command, "--help" }, HELP_STDOUT);
+    for ([_][]const u8{ "index", "get", "stats", "validate" }, [_][]const u8{ "Index usage:\n", "Get usage:\n", "Stats usage:\n", "Validate usage:\n" }) |command, title| {
+        const expected = try helpOf(allocator, command, title);
+        defer allocator.free(expected);
+        for ([_][]const u8{ "--help", "-h" }) |option| try support.expectCliSuccess(allocator, &.{ zfasta_bin, command, option }, expected);
     }
 
     const cases = [_][]const []const u8{
@@ -511,9 +543,9 @@ test "[cli] - [dispatch]: writes help and rejects missing or unknown commands" {
         &.{ zfasta_bin, "not-a-command" },
     };
     const errors = [_][]const u8{
-        "error [usage.command_required] cli: A command is required.\nhint: Correct the command arguments; use --help for accepted options.\n",
+        "error [usage.command_required] cli: A command is required.\nhint: The commands are index, get, stats, and validate.\n",
         "error [usage.missing_argument] index: A required argument is missing. argument=fasta_path\nhint: Correct the command arguments; use --help for accepted options.\n",
-        "error [usage.unknown_command] cli: Unknown command. command=\"not-a-command\"\nhint: Correct the command arguments; use --help for accepted options.\n",
+        "error [usage.unknown_command] cli: Unknown command. command=\"not-a-command\"\nhint: The commands are index, get, stats, and validate.\n",
     };
     for (cases, errors) |argv, expected| {
         const result = try std.process.run(allocator, io, .{
@@ -546,6 +578,7 @@ test "[cli] - [dispatch]: respects placement, values, repetition and help priori
         .{ .argv = &.{ binary, "get", "--error-format=json", "--error-format=text" }, .code = .@"usage.missing_argument", .json = false },
         .{ .argv = &.{ binary, "validate", "--custom-alphabet", "--error-format=json", "--schema", "bad" }, .code = .@"usage.invalid_option_value", .json = false },
         .{ .argv = &.{ binary, "get", "tests/data/simple.fasta", "--names", "--error-format=json" }, .code = .@"io.file_not_found", .json = false },
+        .{ .argv = &.{ binary, "stats", "--genome-size", "--error-format=json", "tests/data/simple.fasta" }, .code = .@"usage.invalid_option_value", .json = false },
         .{ .argv = &.{ binary, "stats", "--error-format=json", "--error-format=bad" }, .code = .@"usage.invalid_option_value", .json = false },
         .{ .argv = &.{ binary, "stats", "--error-format=json", "--error-formatting" }, .code = .@"usage.unknown_option" },
     };
@@ -569,7 +602,9 @@ test "[cli] - [dispatch]: respects placement, values, repetition and help priori
     defer std.testing.allocator.free(help.stdout);
     defer std.testing.allocator.free(help.stderr);
     try std.testing.expectEqual(@as(u8, 0), help.term.exited);
-    try std.testing.expectEqualStrings(HELP_STDOUT, help.stdout);
+    const expected_help = try helpOf(std.testing.allocator, "get", "Get usage:\n");
+    defer std.testing.allocator.free(expected_help);
+    try std.testing.expectEqualStrings(expected_help, help.stdout);
     try std.testing.expectEqualStrings("", help.stderr);
     for ([_][]const u8{ "--error-format=text", "--error-format=json" }) |format| {
         for ([_][]const u8{ "--help", "-h", "--version", "-V" }) |option| {

@@ -16,7 +16,7 @@ TACA
 ```console
 $ z-fasta get example.fa chr1
 error [index.not_found] get: "example.fa.fai": No index was found for the FASTA input. zfi_source=zfi fai_source=fai
-hint: Rebuild the index after confirming the intended FASTA input.
+hint: Make one with: z-fasta index example.fa
 ```
 
 [Indexes](#indexes) | [Requests](#requests) | [Input files](#input-files) | [Output](#output) | [Validation](#validation) | [Reporting a problem](#reporting-a-problem)
@@ -25,17 +25,17 @@ hint: Rebuild the index after confirming the intended FASTA input.
 
 ### No index was found
 
-`index.not_found`, as above. Make one with `z-fasta index example.fa`. `get` and `stats` never make one themselves, and look only beside the FASTA, for its full name plus `.zfi` or `.fai`.
+`index.not_found`, as above. The hint is the command that makes one. `get` never makes one itself, and looks only beside the FASTA, for its full name plus `.zfi` or `.fai`.
 
 ### The index no longer fits
 
-`index.source_size_mismatch` and `index.source_mtime_mismatch` come from a `.zfi`, and `index.older_than_source` from a `.fai`. The FASTA changed after it was indexed. Run `z-fasta index` again.
+`index.source_size_mismatch` and `index.source_mtime_mismatch` come from a `.zfi`, and `index.older_than_source` from a `.fai`. The FASTA changed after it was indexed. `pair.header_mismatch` means the same: its size and time still match, but a record's header is not where the index has it. Run `z-fasta index` again.
 
-If a new `.fai` still counts as too old, the FASTA is dated in the future. Set its date to now with `touch example.fa` and make the `.fai` again, or use a `.zfi`, which does not mind.
+`index.source_mtime_in_future` means that the FASTA itself is dated in the future, so that even a new `.fai` counts as too old. Set its date to now with `touch example.fa` and make the `.fai` again, or use a `.zfi`, which does not mind.
 
 ### The index is damaged
 
-Any other `index.` code while reading, such as `index.truncated` or `index.invalid_magic`. `index.unsupported_version` means that another version of z-fasta wrote it. Either way, index the FASTA again. A `.zfi` that is present is always the one used, so a good `.fai` beside a damaged `.zfi` does not help until the `.zfi` is replaced or removed ([Index formats](Index-Formats#which-index-is-used)).
+Any other `index.` code while reading, such as `index.checksum_mismatch` or `index.truncated`. `index.unsupported_version` means that another version of z-fasta wrote it. Either way, index the FASTA again. A `.zfi` that is present is always the one used, so a good `.fai` beside a damaged `.zfi` does not help until the `.zfi` is replaced or removed ([Index formats](Index-Formats#which-index-is-used)).
 
 `index` replaces its file only when the new one is complete, so an interrupted run is not the cause. A copy that was cut short, or a failing disk, is more likely.
 
@@ -51,7 +51,7 @@ Any other `index.` code while reading, such as `index.truncated` or `index.inval
 
 - Upper and lower case differ: `Chr1` is not `chr1`.
 - Only the part before the first space or tab is the name. With `>chr1 chromosome one`, ask for `chr1`.
-- A region that could not be read as one becomes part of the name. If the message shows `chr1:1,000-2,000`, remove the commas.
+- A region that could not be read as one becomes part of the name, as in `chr1:+5-9`.
 - A line in a names file may end in a space, which counts.
 - A record without any bases is not in the index.
 
@@ -62,12 +62,14 @@ Any other `index.` code while reading, such as `index.truncated` or `index.inval
 - `request.start_before_one`: positions count from 1. A start of 0 usually means BED numbers.
 - `request.start_after_sequence`: the record is shorter than the start.
 - `request.end_before_start`: the two numbers are swapped.
+- `request.commas_in_region`: the numbers must be plain digits, so `chr1:1,000-2,000` is `chr1:1000-2000`.
 
 ### A BED row is refused
 
 The message gives the row and the column.
 
-- `request.bed.field_missing` with `field=start` nearly always means spaces where BED needs tabs.
+- `request.bed.not_tab_separated`: the row has spaces where BED needs tabs.
+- `request.bed.field_missing`: the row ends before its third column, or a column is empty.
 - `request.bed.invalid_interval`: the end must be greater than the start.
 - `request.bed.invalid_coordinate` and `request.bed.coordinate_out_of_range`: a position is not a plain number, or is too large.
 - `request.bed.invalid_strand`: under `--strand-aware`, column 6 must be `+`, `-`, `.`, or empty.
@@ -88,7 +90,12 @@ The message gives the row and the column.
 
 ### The file does not start with a header
 
-`index.initial_header_required` prints the first byte that is not blank. `0xef` is the start of a byte-order mark, which some editors add. `z-fasta validate --fix -o clean.fa input.fa` writes a copy without it.
+`index.initial_header_required` prints the first byte that is neither blank nor in a `;` comment. `0xef` is the start of a byte-order mark, which some editors add. `z-fasta validate --fix -o clean.fa input.fa` writes a copy without it.
+
+### The file is damaged
+
+- `fasta.sequence_header_marker` from `index`: a `>` inside a sequence line, usually because two files were joined without a line break between them. [Damaged files](Indexing#damaged-files) shows the way out.
+- `fasta.sequence_control_byte` or `fasta.header_control_byte` from `index`: the file has zero bytes in it, which an interrupted download or copy leaves behind. Get the file again.
 
 ### The file has nothing to index
 
@@ -96,7 +103,7 @@ The message gives the row and the column.
 
 ### The path is not a file
 
-`io.invalid_path`: the path is a folder, or a pipe where z-fasta needs a file. `index`, `get`, and `stats` jump around in the FASTA, which a pipe cannot do. Plain `validate` reads a pipe.
+`io.invalid_path`: the path is a folder, or a pipe where z-fasta needs a file. `index` and `get` jump around in the FASTA, which a pipe cannot do. `validate` and `stats` can read one.
 
 ### The file changed while it was read
 
@@ -128,7 +135,7 @@ The report covers part of the file, so it is not a pass, even with no findings. 
 
 ### `--fix` refuses the file
 
-`repair.blocked` names what a copy could not keep: text before the first header, a control byte, or a `>` inside a sequence line. It also refuses a file without records. A `>` inside a line often comes from two files joined without a newline between them. Correct it in the source, since only you can know what was meant ([Validation and repair](Validation-and-Repair#repair)).
+`repair.blocked` names what a copy could not keep: text before the first header, a `;` comment line in a record, a control byte, or a `>` or `;` inside a sequence line. It also refuses a file without records. Such comment lines can go if you do not need them: `awk '/^>/ { r = 1 } !r || !/^;/' input.fa > clean.fa`. A `>` inside a line often comes from two files joined without a newline between them. Correct it in the source, since only you can know what was meant ([Validation and repair](Validation-and-Repair#repair)).
 
 ### `--fix` refuses the output
 

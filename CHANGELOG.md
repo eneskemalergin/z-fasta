@@ -6,6 +6,76 @@ All notable changes to z-fasta are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
+`stats` works without an index, on pipes, and on several files, and it measures assemblies. The index has a new and smaller format, and `index`, `stats`, and `validate` need little memory however many records a file has. `get` returns the same sequences as in 0.4.3.
+
+Four changes need action:
+
+- **Index every FASTA again.** The `.zfi` has a new version. An older file stops the commands with `index.unsupported_version`, and a new one stops 0.4.3 and programs that are built with its package. A `.fai` stays valid.
+- **Repair these files again, from the original.** Versions 0.4.0 to 0.4.3 could write a wrong copy of them, and so could older ones with `--fix-format-only`.
+  - A file with comment lines in its records, which start with `;`. Their text went into the sequence.
+  - A file with a `;` inside a sequence line. It could start a line of the copy and turn it into a comment.
+  - A file with a `>` inside a sequence line that was repaired with `--type any`. The mark could start a new record in the copy.
+- **Run `stats` again on files with repeated names that had only a `.fai` from samtools.** The report left out every record that repeats a name, because such a `.fai` does not list it.
+- **Update scripts that read the report of `stats`.** `indexed_records` is called `records`, and gaps and stops are counted as `gap` and `stop`. Before, a gap was `invalid`, and so was a stop in a nucleotide file.
+
+### Added
+
+- **Statistics without an index** (`stats`): a FASTA without a `.zfi` is read once, and `-` reads standard input. So `zcat genome.fa.gz | z-fasta stats -` works, and `z-fasta get ref.fa --names ids.txt | z-fasta stats -` describes chosen records ([#15](https://github.com/eneskemalergin/z-fasta/issues/15)). Before, the command stopped with `index.not_found`.
+- **Several files** (`stats`): one command reports on any number of files, and pipes can take the place of files. `--table` prints one tab-separated row for each, and `--json` one object on a line of its own ([#16](https://github.com/eneskemalergin/z-fasta/issues/16)).
+- **Genome size** (`stats --genome-size N`): NG50, LG50, NG90, LG90, and auNG measure an assembly against the size of its genome. A mark that the assembly does not reach is `n/a` ([#20](https://github.com/eneskemalergin/z-fasta/issues/20)).
+- **Gaps and contigs** (`stats --assembly`): runs of 10 or more N count as gaps. The report gives their number, the number, N50, L50, N90, L90, and auN of the contigs between them, and how many records and contigs reach 1, 5, 10, 25, and 50 kb ([#17](https://github.com/eneskemalergin/z-fasta/issues/17)).
+- **More forms of a region** (`get`):
+  - `chr1:1000` is everything from base 1000 on, and `chr1:-2000` is the first 2,000 bases. A record whose whole name has such a form is found first, so Ensembl names work as before.
+  - `chr1:3-6` finds the record of that name when there is no `chr1`, so the output of `get` can be asked for its own records.
+- **Comments in a FASTA** (`index`, `stats`, `validate`):
+  - Above the first header, lines that start with `;` are skipped, as blank lines are, so `index`, `stats`, and the package read files that begin with metadata. `validate` gives the warning `fasta.leading_comment`, because samtools and SeqKit refuse such a file, and `--fix` keeps the lines.
+  - In a record, `validate` calls such a line the error `fasta.comment_line` and does not count its letters as sequence. A `;` inside a sequence line gets the warning `fasta.sequence_comment_marker`. `--fix` refuses both.
+- **Unknown symbols** (`index`): the command warns when a file holds symbols that are neither nucleotide nor protein codes. They often come from a header that lost its `>`.
+- **Help for one command** (`z-fasta get --help`): each command prints its own help. `z-fasta --help` still prints everything.
+
+### Changed
+
+- **Index files** (`index`, `get`, `stats`):
+  - A `.zfi` is much smaller for files with many records or uneven lines.
+  - It holds how often each letter occurs, how many are lower case, and where the runs of N are, so `stats` answers without reading the sequence.
+  - Every part has a check, and a damaged file stops the command with `index.checksum_mismatch`. Before, one changed byte could give wrong bases.
+  - It leaves the names in the FASTA, and `get` compares each name with its header line there. An index of another file with the same size and time stops with `pair.header_mismatch`. Before, it could give the bases of another record.
+  - A FASTA can have up to 16 TiB, with sequences of up to 1 TiB. Before, the limit was 256 TiB.
+- **Files that are refused** (`index`): a `>` inside a sequence line and NUL bytes stop the command. Before, two files that were joined without a line break got an index, and `get` returned the second header as bases.
+- **Speed**:
+  - `stats` takes milliseconds with a `.zfi`, for a genome too. Without one, it reads the FASTA in less time than it took with a `.fai`.
+  - `index` and `validate` are faster on files with many records, and `validate` also on files with uneven lines.
+  - `get` is faster with thousands of regions in a file with many records, with long lists of names and a `.fai`, and with `--rc` on nucleotides.
+  - `index` is slower on files with few and long sequences, because it counts their letters. A protein alignment takes the longest. `get` is a little slower with thousands of regions in a genome.
+- **Memory**:
+  - `index`, `stats`, and `validate` need no more for a file with millions of records. Past about a million, `validate` keeps what it needs to find repeated names in a temporary file, in the folder that `TMPDIR` names or in `/var/tmp`. When there is a repeated name, it reads a large file twice.
+  - So a `--max-name-memory` of 10 MiB is enough for a file with any number of records. Of a pipe, `validate` still keeps every name, and with `--index` every row of a `.fai` that is not in the order of the FASTA.
+  - `get` needs about half as much for long lists of names, also when the list comes from a pipe.
+- **Messages**:
+  - A missing, outdated, or damaged index, a wrong file name, a compressed file, a FASTQ, an unknown name, more than 1,024 regions on the command line, and a wrong value of an option have a hint with the next step.
+  - Three mistakes have a code of their own. A region with commas is `request.commas_in_region` instead of `request.sequence_not_found`, a BED row with spaces is `request.bed.not_tab_separated` instead of `request.bed.field_missing`, and a FASTA that is dated in the future and has only a `.fai` is `index.source_mtime_in_future` instead of `index.older_than_source`.
+  - A long path keeps its end, so the message shows the name of the file. The revision of the codes in the JSON output is `0.5.0-1`.
+- **Check of an index** (`validate --index`): the table of names, the letters, and the runs of N of a `.zfi` are compared too (`pair.section_mismatch`). `pair.side_table_mismatch` counts runs of equal lines instead of lines, in `indexed_entries`, `observed_entries`, and `entry`.
+- **Zig package** (`IndexedReader`, `validation`):
+  - `RecordInfo.name` is valid until the next call on the reader. Before, it was valid until `deinit`.
+  - Lookups are faster in files with many records and a little slower in a genome. Opening a `.fai` and fetching all records in the order of the file are faster, and asking only for all names takes longer.
+  - `validation.NameSource` has the field `environ`, which allows the check to use a temporary file. Without it, everything stays in memory.
+
+### Removed
+
+- **Error codes** (`index.arithmetic_overflow`, `index.name_blob_out_of_bounds`, `index.name_footer_missing`, `index.name_out_of_bounds`, `index.name_table_invalid`): the parts of a `.zfi` that they describe are gone. `index.side_table_invalid` and `index.checksum_mismatch` take the place of the ten codes that start with `index.side_`, and `index.record_count_limit_exceeded` has no `limit_role` any more.
+
+### Fixed
+
+- **Lists with a wrong line** (`get --names`, `get --bed`): a list in a file is checked to its end before anything is written, so an unknown name, a region past the end of its record, or a damaged row leaves the output empty. Before, a list of more than 65,536 names or 4,096 rows could write a part first, and `z-fasta get ref.fa --bed list.bed | z-fasta stats -` reported on that part. A long list from a pipe is still checked in parts.
+- **Changes of a repaired copy** (`validate --fix`): the last line of the report, and `copy` in the JSON, say what the copy changed. Before, the report said `no findings` for a file with CRLF line endings or with blank lines before the first header, although the copy differed.
+- **Header marks inside a sequence** (`validate --type any`): a `>` is found on every line. Before, it could go unnoticed after the first line of a record.
+- **Overflow checks on ARM** (Zig package): a program that builds the package in ReleaseSafe for ARM could stop with an integer overflow on a correct file. Release binaries have no such checks and were not affected.
+- **Outdated `.fai`** (`stats`): an old or damaged `.fai` beside the FASTA no longer stops the command, which does not use it any more.
+- **Temporary files** (`index`): they go to `/var/tmp` before `/tmp`, which many Linux systems keep in memory, and an interrupted run leaves none there.
+
 ## [0.4.3] - 2026-12-09
 
 `index` needs less memory for files with many records, and `validate` is faster on short sequence lines. The wiki is rewritten, and the benchmarks are built anew. Index files stay valid, and the output of every command is the same as in 0.4.2, except for one prefix of UniProt names.
@@ -455,6 +525,7 @@ This is the first release of z-fasta. It has one command, `index`, which writes 
 - **Help and version** (`--help`, `--version`): `z-fasta --help` explains the command and its options.
 - **Building from source**: z-fasta needs Zig 0.14.0 and nothing else.
 
+[0.5.0]: https://github.com/eneskemalergin/z-fasta/releases/tag/v0.5.0
 [0.4.3]: https://github.com/eneskemalergin/z-fasta/releases/tag/v0.4.3
 [0.4.2]: https://github.com/eneskemalergin/z-fasta/releases/tag/v0.4.2
 [0.4.1]: https://github.com/eneskemalergin/z-fasta/releases/tag/v0.4.1

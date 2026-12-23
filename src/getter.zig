@@ -1,13 +1,13 @@
 //! Extracts sequence for `z-fasta get` and for `IndexedReader.fetchInto`.
-//! Requests are one-based inclusive; an end past the record is clamped, and a suffix that does
-//! not parse as a range stays part of the name. Lookups are first-wins. A caller passes only
-//! `Options` combinations the CLI accepts.
-//! Byte spans come from the uniform line formula or a side-table search; reads are positional,
-//! and requests within 4 KiB on disk share one read. `fetchSymbols` needs an input buffer that
-//! does not alias `dst`; `extractRegion` leaves the writer's flush to its caller.
-//! Complement transforms sample each record's first 256 bases, gaps and stops left out.
-//! Output is wrapped at 60 and flushed every 64 KiB, so a later failure can leave a prefix that
-//! ends inside a record.
+//! Requests are one-based inclusive; an end past the record is clamped, and a suffix that does not
+//! parse as a range stays part of the name, as `:START` and `:-END` do when a record has that name.
+//! Lookups are first-wins. A caller passes only `Options` combinations the CLI accepts.
+//! A list in a file is checked to its end before the first write, a list from a pipe in batches.
+//! Byte spans come from the uniform line formula or a side-table search, and requests within 4 KiB
+//! on disk share one read. A record found by its name's hash is used, or blamed for an error, only
+//! once its header line has proved the name. `fetchSymbols` needs an input buffer that does not
+//! alias `dst`; `extractRegion` leaves the flush to its caller. Complements sample each record's
+//! first 256 bases, gaps and stops left out. Output is wrapped at 60 and flushed every 64 KiB.
 
 const std = @import("std");
 const fasta = @import("fasta.zig");
@@ -97,11 +97,12 @@ pub const ResolvedRegion = struct {
     num_bases: u64,
     line_bases: u32,
     line_bytes: u32,
-    side_table: []const index_format.SideTableLine,
+    side_table: []const LineRun,
     record_index: usize,
     record_len: u64,
     orientation: Orientation,
     annotate_transform: bool,
+    claim: ?*NameClaim = null,
 };
 
 pub fn resolveRegion(idx: *const LoadedIndex, region_str: []const u8, failure: *diagnostics.Failure) diagnostics.Error!ResolvedRegion {
@@ -143,11 +144,9 @@ pub fn fetchSymbols(idx: *const LoadedIndex, ordinal: usize, start: u64, end: u6
         return symbols;
     }
 
-    const side_table = idx.sideTableLines(rec);
-    if (!rec.isUniformWidth() and side_table.len == 0) return diag.consistency(.missing_side_table);
-    if (side_table.len == 0 and (rec.line_bases == 0 or rec.line_bytes < rec.line_bases)) return diag.consistency(.traversal_position);
+    if (rec.isUniformWidth() and (rec.line_bases == 0 or rec.line_bytes < rec.line_bases)) return diag.consistency(.traversal_position);
     const resolved = ResolvedRegion{
-        .name = try idx.checkedName(ordinal, failure),
+        .name = "",
         .start = start + 1,
         .display_end = end,
         .is_full = false,
@@ -155,14 +154,15 @@ pub fn fetchSymbols(idx: *const LoadedIndex, ordinal: usize, start: u64, end: u6
         .num_bases = count,
         .line_bases = rec.line_bases,
         .line_bytes = rec.line_bytes,
-        .side_table = side_table,
+        .side_table = rec.side_table,
         .record_index = ordinal,
         .record_len = rec.seq_len,
         .orientation = .{},
         .annotate_transform = false,
     };
-    const source = fastaSource(idx);
+    var source = fastaSource(idx);
     const span = try regionSpan(resolved, source, diag);
+    if (idx.fastaBytesAt(span.start)) |bytes| source.at_hand = .{ .start = span.start, .bytes = bytes };
     var output = RegionOutput{ .bytes = symbols, .diag = diag, .wrap = false };
     var unused: std.Io.Writer = .failing;
     try copyRegion(resolved, span, source, input_buffer, &.{}, &output, &unused, diag);
@@ -199,6 +199,8 @@ pub fn runGet(backing_allocator: std.mem.Allocator, io: std.Io, fasta_path: []co
 }
 
 const LoadedIndex = index_format.LoadedIndex;
+const LineRun = index_format.LineRun;
+const NameClaim = index_format.NameClaim;
 
 const Diagnostics = struct {
     failure: *diagnostics.Failure,
@@ -232,6 +234,7 @@ const Diagnostics = struct {
 
     fn missing(self: *@This(), name: []const u8) diagnostics.Error {
         @branchHint(.cold);
+        if (self.at.source == .request_snapshot and isRegionWithCommas(name)) return self.fail(.{ .@"request.commas_in_region" = .{ .region = self.failure.retain(name, 32) } }, .resolve, .request_snapshot, null, null);
         return self.fail(.{ .@"request.sequence_not_found" = .{
             .lookup_scope = self.lookup_scope,
             .index_source = self.index_source,
@@ -280,6 +283,14 @@ const Diagnostics = struct {
         } }, if (counter == .source_bytes or counter == .physical_lines) .read else .resolve, self.at.source orelse .fasta, null, null);
     }
 
+    fn requestLineTooLong(self: *@This()) diagnostics.Error {
+        @branchHint(.cold);
+        return self.fail(.{ .@"resource.line_buffer_exceeded" = .{
+            .buffer_bytes = REQUEST_LINE_READER_BUFFER_BYTES,
+            .observed_bytes = .{ .at_least = REQUEST_LINE_READER_BUFFER_BYTES },
+        } }, .read, self.at.source orelse .names, null, null);
+    }
+
     fn mismatch(self: *@This(), resolved: ResolvedRegion, span_value: DiskSpan, observed: u64) diagnostics.Error {
         @branchHint(.cold);
         return self.fail(.{ .@"pair.region_length_mismatch" = .{
@@ -295,8 +306,11 @@ const MAX_REQUEST_NAME_BYTES = std.math.maxInt(u16);
 const REQUEST_LINE_READER_BUFFER_BYTES = MAX_REQUEST_NAME_BYTES + 4096;
 const ACTIVE_NAME_BYTES = 4 * 1024 * 1024;
 const MAX_ACTIVE_NAME_BYTES = ACTIVE_NAME_BYTES + MAX_REQUEST_NAME_BYTES;
+const PIPED_SHARE_OF_FAI = 16;
 const NAMES_REQUEST_BATCH_SIZE = 65536;
-const BED_REQUEST_BATCH_SIZE = 4096;
+const BED_REQUEST_BATCH_SIZE = 7168;
+const BED_NAME_BYTES = 640 * 1024;
+const REGION_WINDOW = 1024;
 const TYPE_SAMPLE_BASES: u64 = 256;
 
 const ParsedRequest = struct {
@@ -391,20 +405,63 @@ fn parseRangeSuffix(suffix: []const u8) ?ParsedRange {
     return .{ .start = start, .end = end };
 }
 
+fn parseOpenRegion(input: []const u8) ?Region {
+    const colon = std.mem.findScalarLast(u8, input, ':') orelse return null;
+    const suffix = input[colon + 1 ..];
+    const has_end = suffix.len != 0 and suffix[0] == '-';
+    const bound = switch (bed_parser.parseCoordinate(suffix[@intFromBool(has_end)..])) {
+        .value => |value| value,
+        .invalid, .out_of_range => return null,
+    };
+    return .{ .name = input[0..colon], .start = if (has_end) 1 else bound, .end = if (has_end) bound else null, .is_full = false };
+}
+
+fn isRegionWithCommas(input: []const u8) bool {
+    const colon = std.mem.findScalarLast(u8, input, ':') orelse return false;
+    var plain: [64]u8 = undefined;
+    var length: usize = 0;
+    for (input[colon..]) |byte| {
+        if (byte == ',') continue;
+        if (length == plain.len) return false;
+        plain[length] = byte;
+        length += 1;
+    }
+    if (length == input.len - colon) return false;
+    return !parseRegion(plain[0..length]).is_full or parseOpenRegion(plain[0..length]) != null;
+}
+
+fn readRegion(idx: *const LoadedIndex, input: []const u8, failure: *diagnostics.Failure) diagnostics.Error!Region {
+    const literal = parseRegion(input);
+    const open = parseOpenRegion(input) orelse return literal;
+    if (try idx.findName(input, failure) != null or try idx.findName(open.name, failure) == null) return literal;
+    return open;
+}
+
 fn resolveRegionText(idx: *const LoadedIndex, region_str: []const u8, diag: *Diagnostics) diagnostics.Error!ResolvedRegion {
-    const region = parseRegion(region_str);
+    var requests = [_]ParsedRequest{.{ .region = try readRegion(idx, region_str, diag.failure), .orientation = .{} }};
+    _ = try takeAsNames(idx, &requests, &.{region_str}, diag.failure);
+    const region = requests[0].region;
     const rec_idx = try idx.findName(region.name, diag.failure) orelse return diag.missing(region.name);
-    return resolveParsedRequest(idx, .{ .region = region, .orientation = .{} }, rec_idx, false, diag);
+    return resolveParsedRequest(requests[0], rec_idx, try idx.checkedRecord(rec_idx, diag.failure), false, diag);
+}
+
+fn takeAsNames(idx: *const LoadedIndex, requests: []ParsedRequest, inputs: []const []const u8, failure: *diagnostics.Failure) diagnostics.Error!bool {
+    var changed = false;
+    for (requests, inputs) |*request, input| {
+        if (request.region.is_full or try idx.findName(request.region.name, failure) != null or try idx.findName(input, failure) == null) continue;
+        request.region = .{ .name = input, .start = 1, .end = null, .is_full = true };
+        changed = true;
+    }
+    return changed;
 }
 
 fn resolveParsedRequest(
-    idx: *const LoadedIndex,
     request: ParsedRequest,
     rec_idx: usize,
+    rec: index_format.IndexRecord,
     annotate_transform: bool,
     diag: *Diagnostics,
 ) diagnostics.Error!ResolvedRegion {
-    const rec = try idx.checkedRecord(rec_idx, diag.failure);
     const region = request.region;
 
     var start = region.start;
@@ -432,9 +489,7 @@ fn resolveParsedRequest(
 
     const num_bases = end - start + 1;
 
-    const side_table = idx.sideTableLines(rec);
-    if (!rec.isUniformWidth() and side_table.len == 0) return diag.consistency(.missing_side_table);
-    if (side_table.len == 0 and (rec.line_bases == 0 or rec.line_bytes < rec.line_bases)) return diag.consistency(.traversal_position);
+    if (rec.isUniformWidth() and (rec.line_bases == 0 or rec.line_bytes < rec.line_bases)) return diag.consistency(.traversal_position);
 
     return ResolvedRegion{
         .name = region.name,
@@ -445,7 +500,7 @@ fn resolveParsedRequest(
         .num_bases = num_bases,
         .line_bases = rec.line_bases,
         .line_bytes = rec.line_bytes,
-        .side_table = side_table,
+        .side_table = rec.side_table,
         .record_index = rec_idx,
         .record_len = rec.seq_len,
         .orientation = request.orientation,
@@ -508,7 +563,6 @@ const SampleCounts = struct {
 const TypedRecord = struct { record: usize, kind: fasta.SequenceType, sample: diagnostics.Sample };
 
 fn checkComplement(region: ResolvedRegion, typed: *?TypedRecord, buffered: ?struct { bytes: []const u8, start: u64 }, source: FastaSource, diag: *Diagnostics) diagnostics.Error!void {
-    if (!region.orientation.complement) return;
     const known = if (typed.*) |record| record.record == region.record_index else false;
     if (!known) {
         var sample = region;
@@ -531,6 +585,17 @@ const FastaSource = struct {
     io: std.Io,
     file: std.Io.File,
     size: u64,
+    at_hand: struct { start: u64 = 0, bytes: []const u8 = &.{} } = .{},
+
+    fn read(self: FastaSource, buffer: []u8, offset: u64, diag: *Diagnostics) diagnostics.Error![]const u8 {
+        if (offset >= self.at_hand.start) {
+            const skipped = offset - self.at_hand.start;
+            if (skipped <= self.at_hand.bytes.len and buffer.len <= self.at_hand.bytes.len - skipped) return self.at_hand.bytes[@intCast(skipped)..][0..buffer.len];
+        }
+        const got = std.Io.File.readPositionalAll(self.file, self.io, buffer, offset) catch |err| return diag.read(offset, buffer.len, null, err);
+        if (got != buffer.len) return diag.read(offset, buffer.len, got, null);
+        return buffer;
+    }
 };
 
 fn fastaSource(idx: *const LoadedIndex) FastaSource {
@@ -563,18 +628,27 @@ fn spansNear(first_start: u64, first_end: u64, second_start: u64, second_end: u6
     return first_start <= second_end + COALESCE_GAP_BYTES and second_start <= first_end + COALESCE_GAP_BYTES;
 }
 
-fn sideTableLineForBase(lines: []const index_format.SideTableLine, base_index: u64) usize {
+const Line = struct { base_start: u64, offset: u64, bases: u64, bytes: u64 };
+
+fn lineOfBase(runs: []const LineRun, base_index: u64) Line {
     var lo: usize = 0;
-    var hi = lines.len;
+    var hi = runs.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (lines[mid].base_start <= base_index) {
+        if (runs[mid].base_start <= base_index) {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
-    return if (lo == 0) 0 else lo - 1;
+    const run = runs[lo -| 1];
+    const lines_before = (base_index - run.base_start) / run.line_bases;
+    return .{
+        .base_start = run.base_start + lines_before * run.line_bases,
+        .offset = run.byte_offset + lines_before * run.line_bytes,
+        .bases = run.line_bases,
+        .bytes = run.line_bytes,
+    };
 }
 
 fn uniformByteOffset(resolved: ResolvedRegion, base_index: u64, diag: *Diagnostics) diagnostics.Error!u64 {
@@ -606,18 +680,13 @@ fn diskSpanForRegion(resolved: ResolvedRegion, diag: *Diagnostics) diagnostics.E
         };
     }
 
-    const first_line_idx = sideTableLineForBase(resolved.side_table, first_base);
-    const last_line_idx = sideTableLineForBase(resolved.side_table, last_base);
-    const first_line = resolved.side_table[first_line_idx];
-    const last_line = resolved.side_table[last_line_idx];
-    const last_line_end = std.math.add(u64, last_line.byte_offset, last_line.line_bytes) catch {
-        return diag.consistency(.side_table_state);
-    };
+    const first_line = lineOfBase(resolved.side_table, first_base);
+    const last_line = lineOfBase(resolved.side_table, last_base);
     return .{
-        .start = first_line.byte_offset,
-        .end = last_line_end,
+        .start = first_line.offset,
+        .end = last_line.offset + last_line.bytes,
         .leading_bases = first_base - first_line.base_start,
-        .trailing_bases = last_line.base_start + last_line.line_bases - 1 - last_base,
+        .trailing_bases = last_line.base_start + last_line.bases - 1 - last_base,
     };
 }
 
@@ -947,23 +1016,21 @@ fn copyRegion(
         var offset = span.start;
         while (offset < span.end and output.bases_written < resolved.num_bases) {
             const wanted: usize = @intCast(@min(@as(u64, input_buffer.len), span.end - offset));
-            const got = std.Io.File.readPositionalAll(source.file, source.io, input_buffer[0..wanted], offset) catch |err| return diag.read(offset, wanted, null, err);
-            if (got != wanted) return diag.read(offset, wanted, got, null);
+            const bytes = try source.read(input_buffer[0..wanted], offset, diag);
             if (resolved.side_table.len == 0) {
-                try consumeUniformForwardChunk(resolved, offset, input_buffer[0..got], &base_index, output, writer, diag);
+                try consumeUniformForwardChunk(resolved, offset, bytes, &base_index, output, writer, diag);
             } else {
-                try consumeForwardBytes(resolved, input_buffer[0..got], &skip, output, writer);
+                try consumeForwardBytes(resolved, bytes, &skip, output, writer);
             }
-            offset += got;
+            offset += wanted;
         }
     } else {
         var end = span.end;
         while (end > span.start and output.bases_written < resolved.num_bases) {
             const wanted: usize = @intCast(@min(@as(u64, @min(input_buffer.len, scratch.len)), end - span.start));
             const offset = end - wanted;
-            const got = std.Io.File.readPositionalAll(source.file, source.io, input_buffer[0..wanted], offset) catch |err| return diag.read(offset, wanted, null, err);
-            if (got != wanted) return diag.read(offset, wanted, got, null);
-            try consumeReversed(resolved, input_buffer[0..got], end, scratch, &base_index, &skip, output, writer, diag);
+            const bytes = try source.read(input_buffer[0..wanted], offset, diag);
+            try consumeReversed(resolved, bytes, end, scratch, &base_index, &skip, output, writer, diag);
             end = offset;
         }
     }
@@ -971,77 +1038,202 @@ fn copyRegion(
     if (output.bases_written != resolved.num_bases) return diag.mismatch(resolved, span, output.bases_written);
 }
 
-fn emitResolvedBatch(
-    resolved: []const ResolvedRegion,
-    source: FastaSource,
-    writer: anytype,
-    diag: *Diagnostics,
-    request_entries: anytype,
-    request_base: usize,
-    total_base: u64,
-    buffers: *GetBuffers,
-) diagnostics.Error!u64 {
-    var total_bases = total_base;
-    const request_source = diag.at.source;
-    const shared = &buffers.input;
-    var typed: ?TypedRecord = null;
-    var i: usize = 0;
+fn RequestBatch(comptime Entry: type) type {
+    return struct {
+        idx: *const LoadedIndex,
+        entries: []const Entry,
+        active_names: []const u8,
+        annotate_transform: bool,
+        request_source: ?diagnostics.SourceId,
+        request_base: usize,
+        owners: []u32,
+        claims: []NameClaim,
+        regions: []ResolvedRegion = &.{},
+        resolved: usize = 0,
+        diag: *Diagnostics,
+        only_nucleotides: ?bool = null,
 
-    while (i < resolved.len) {
-        diag.at = requestReference(request_source, request_entries[i].lineNumber(), request_base + i + 1);
-        const first_span = try diskSpanForRegion(resolved[i], diag);
-        var shared_start = first_span.start;
-        var shared_end = first_span.end;
-        const shared_record = resolved[i].record_index;
-        var shared_first_base = resolved[i].start - 1;
-        var shared_last_base = shared_first_base + resolved[i].num_bases - 1;
-        var group_end = i + 1;
+        const Self = @This();
 
-        while (group_end < resolved.len) : (group_end += 1) {
-            diag.at = requestReference(request_source, request_entries[group_end].lineNumber(), request_base + group_end + 1);
-            const next = try diskSpanForRegion(resolved[group_end], diag);
-            const next_first_base = resolved[group_end].start - 1;
-            const next_last_base = next_first_base + resolved[group_end].num_bases - 1;
-            const merged_start = @min(shared_start, next.start);
-            const merged_end = @max(shared_end, next.end);
-            const separated_after = next_first_base > shared_last_base and next_first_base - shared_last_base > 1;
-            const separated_before = shared_first_base > next_last_base and shared_first_base - next_last_base > 1;
-            const logical_neighbor = resolved[group_end].record_index == shared_record and
-                !separated_after and !separated_before;
-            const disk_neighbor = spansNear(shared_start, shared_end, next.start, next.end);
-            if ((!logical_neighbor and !disk_neighbor) or merged_end - merged_start > shared.len) break;
-            shared_start = merged_start;
-            shared_end = merged_end;
-            shared_first_base = @min(shared_first_base, next_first_base);
-            shared_last_base = @max(shared_last_base, next_last_base);
+        fn referTo(self: *Self, i: usize) void {
+            self.diag.at = requestReference(self.request_source, self.entries[i].lineNumber(), self.request_base + i + 1);
         }
 
-        diag.at = requestReference(request_source, request_entries[i].lineNumber(), request_base + i + 1);
-        if (shared_end - shared_start <= shared.len) {
-            if (shared_end > source.size) return diag.span(shared_end, source.size);
-            const wanted: usize = @intCast(shared_end - shared_start);
-            const got = std.Io.File.readPositionalAll(source.file, source.io, shared[0..wanted], shared_start) catch |err| return diag.read(shared_start, wanted, null, err);
-            if (got != wanted) return diag.read(shared_start, wanted, got, null);
-            for (resolved[i..group_end], i..) |region, ordinal| {
-                diag.at = requestReference(request_source, request_entries[ordinal].lineNumber(), request_base + ordinal + 1);
-                const next_total = try diag.add(.total_symbols, total_bases, region.num_bases);
-                try checkComplement(region, &typed, .{ .bytes = shared[0..got], .start = shared_start }, source, diag);
-                const span = try diskSpanForRegion(region, diag);
-                try emitRegionFromSpan(region, span, shared_start, shared[0..got], buffers, writer, diag);
-                total_bases = next_total;
+        pub fn nameAt(self: *const Self, i: usize) []const u8 {
+            return self.entries[i].parsed(self.active_names).region.name;
+        }
+
+        fn shareClaims(self: *Self, allocator: std.mem.Allocator, buffer: []u8) void {
+            for (self.owners, self.claims, 0..) |*owner, *claim, i| {
+                owner.* = if (i != 0 and std.mem.eql(u8, self.nameAt(i), self.nameAt(i - 1))) self.owners[i - 1] else @intCast(i);
+                claim.* = .{};
             }
-            i = group_end;
-            continue;
+            if (self.entries.len >= CLAIM_MIN_REQUESTS) self.idx.claimNames(allocator, self, self.owners, self.claims, buffer) catch {};
         }
 
-        const next_total = try diag.add(.total_symbols, total_bases, resolved[i].num_bases);
-        try checkComplement(resolved[i], &typed, null, source, diag);
-        try emitRegion(resolved[i], source, buffers, writer, diag);
-        total_bases = next_total;
-        i += 1;
-    }
+        fn checkAll(self: *Self) diagnostics.Error!void {
+            const preview_len = self.diag.failure.preview_len;
+            var i: usize = 0;
+            while (i < self.entries.len) {
+                if (self.check(i)) |_| {
+                    i += 1;
+                    continue;
+                } else |_| self.diag.failure.withdraw(preview_len);
+                if (self.withdrawClaim(i)) {
+                    i = self.owners[i];
+                    continue;
+                }
+                for (0..i + 1) |j| {
+                    _ = self.withdrawClaim(j);
+                    try self.check(j);
+                }
+            }
+            if (self.fitsWindow()) self.resolved = self.entries.len;
+        }
 
-    return total_bases - total_base;
+        fn fitsWindow(self: *const Self) bool {
+            return self.entries.len == self.regions.len;
+        }
+
+        fn check(self: *Self, i: usize) diagnostics.Error!void {
+            if (self.fitsWindow()) {
+                _ = try self.resolve(i);
+                return;
+            }
+            const claim = try self.known(i);
+            const record = try self.idx.claimedRecord(claim.*, self.diag.failure);
+            const region = self.entries[i].parsed(self.active_names).region;
+            if (region.start == 0 or region.start > record.seq_len or region.start > region.end orelse record.seq_len) _ = try self.resolve(i);
+        }
+
+        fn known(self: *Self, i: usize) diagnostics.Error!*NameClaim {
+            const claim = &self.claims[self.owners[i]];
+            if (claim.state == .by_hash or claim.state == .proven) return claim;
+            self.referTo(i);
+            if (claim.state == .unknown) {
+                const found = try self.idx.findName(self.nameAt(i), self.diag.failure);
+                claim.* = if (found) |ordinal| .{ .state = .proven, .ordinal = @intCast(ordinal) } else .{ .state = .missing };
+            }
+            return if (claim.state == .missing) self.diag.missing(self.nameAt(i)) else claim;
+        }
+
+        fn withdrawClaim(self: *Self, i: usize) bool {
+            const claim = &self.claims[self.owners[i]];
+            if (claim.state != .by_hash) return false;
+            claim.* = .{};
+            return true;
+        }
+
+        fn resolve(self: *Self, i: usize) diagnostics.Error!*ResolvedRegion {
+            const claim = try self.known(i);
+            self.referTo(i);
+            const record = try self.idx.claimedRecord(claim.*, self.diag.failure);
+            const region = &self.regions[i % self.regions.len];
+            region.* = try resolveParsedRequest(self.entries[i].parsed(self.active_names), claim.ordinal, record, self.annotate_transform, self.diag);
+            region.claim = claim;
+            return region;
+        }
+
+        fn ahead(self: *Self, i: usize) diagnostics.Error!*ResolvedRegion {
+            if (i < self.resolved) return &self.regions[i % self.regions.len];
+            self.resolved = i + 1;
+            const preview_len = self.diag.failure.preview_len;
+            return self.resolve(i) catch |err| {
+                if (!self.withdrawClaim(i)) return err;
+                self.diag.failure.withdraw(preview_len);
+                return self.resolve(i);
+            };
+        }
+
+        fn prove(self: *Self, i: usize, nearby: []const u8, nearby_start: u64) diagnostics.Error!*ResolvedRegion {
+            const region = &self.regions[i % self.regions.len];
+            const claim = region.claim.?;
+            if (claim.state == .by_hash) try self.idx.settleClaim(claim, region.name, nearby, nearby_start, self.diag.failure);
+            return if (claim.state == .proven and claim.ordinal == region.record_index) region else self.resolve(i);
+        }
+
+        fn mustCheckComplement(self: *Self, region: ResolvedRegion) diagnostics.Error!bool {
+            if (!region.orientation.complement) return false;
+            if (self.only_nucleotides == null) {
+                var letters: fasta.Letters = undefined;
+                self.only_nucleotides = try self.idx.readLetters(&letters, self.diag.failure) and letters.onlyNucleotides();
+            }
+            return !self.only_nucleotides.?;
+        }
+
+        fn emitAll(self: *Self, source: FastaSource, writer: anytype, total_base: u64, buffers: *GetBuffers) diagnostics.Error!u64 {
+            const diag = self.diag;
+            const count = self.entries.len;
+            const shared = &buffers.input;
+            var total_bases = total_base;
+            var typed: ?TypedRecord = null;
+            var i: usize = 0;
+
+            while (i < count) {
+                const first = try self.ahead(i);
+                self.referTo(i);
+                const first_span = try diskSpanForRegion(first.*, diag);
+                var shared_start = startWithHeader(first.*, first_span.start);
+                var shared_end = first_span.end;
+                var shared_first_base = first.start - 1;
+                var shared_last_base = shared_first_base + first.num_bases - 1;
+                var group_end = i + 1;
+
+                while (group_end < count and group_end - i < self.regions.len) : (group_end += 1) {
+                    const region = try self.ahead(group_end);
+                    self.referTo(group_end);
+                    const next = try diskSpanForRegion(region.*, diag);
+                    const next_first_base = region.start - 1;
+                    const next_last_base = next_first_base + region.num_bases - 1;
+                    const merged_start = @min(shared_start, startWithHeader(region.*, next.start));
+                    const merged_end = @max(shared_end, next.end);
+                    const separated_after = next_first_base > shared_last_base and next_first_base - shared_last_base > 1;
+                    const separated_before = shared_first_base > next_last_base and shared_first_base - next_last_base > 1;
+                    const logical_neighbor = region.record_index == first.record_index and
+                        !separated_after and !separated_before;
+                    const disk_neighbor = spansNear(shared_start, shared_end, next.start, next.end);
+                    if ((!logical_neighbor and !disk_neighbor) or merged_end - merged_start > shared.len) break;
+                    shared_start = merged_start;
+                    shared_end = merged_end;
+                    shared_first_base = @min(shared_first_base, next_first_base);
+                    shared_last_base = @max(shared_last_base, next_last_base);
+                }
+
+                self.referTo(i);
+                if (shared_end - shared_start <= shared.len) {
+                    if (shared_end > source.size) return diag.span(shared_end, source.size);
+                    const bytes = try source.read(shared[0..@intCast(shared_end - shared_start)], shared_start, diag);
+                    while (i < group_end) : (i += 1) {
+                        self.referTo(i);
+                        const region = (try self.prove(i, bytes, shared_start)).*;
+                        const span = try diskSpanForRegion(region, diag);
+                        if (span.start < shared_start or span.end > shared_end) break;
+                        const next_total = try diag.add(.total_symbols, total_bases, region.num_bases);
+                        if (try self.mustCheckComplement(region)) try checkComplement(region, &typed, .{ .bytes = bytes, .start = shared_start }, source, diag);
+                        try emitRegionFromSpan(region, span, shared_start, bytes, buffers, writer, diag);
+                        total_bases = next_total;
+                    }
+                    continue;
+                }
+
+                const region = (try self.prove(i, &.{}, 0)).*;
+                const next_total = try diag.add(.total_symbols, total_bases, region.num_bases);
+                if (try self.mustCheckComplement(region)) try checkComplement(region, &typed, null, source, diag);
+                try emitRegion(region, source, buffers, writer, diag);
+                total_bases = next_total;
+                i += 1;
+            }
+
+            return total_bases - total_base;
+        }
+    };
+}
+
+fn startWithHeader(region: ResolvedRegion, span_start: u64) u64 {
+    const claim = region.claim.?;
+    if (claim.state != .by_hash) return span_start;
+    const header_offset = claim.facts().?.header_offset;
+    return if (header_offset < span_start and span_start - header_offset <= COALESCE_GAP_BYTES) header_offset else span_start;
 }
 
 fn headerAnnotation(orientation: Orientation, annotate_transform: bool) []const u8 {
@@ -1092,7 +1284,7 @@ fn appendOwnedRequest(allocator: std.mem.Allocator, workspace: *RequestWorkspace
 
 fn appendBedLineRequest(allocator: std.mem.Allocator, workspace: *RequestWorkspace, line: []const u8, line_number: usize, honor_strand: bool, global_orientation: Orientation, diag: *Diagnostics) diagnostics.Error!void {
     diag.at.location.line = line_number;
-    const parsed = try bed_parser.parseBedLine(line, honor_strand, diag.at, diag.failure);
+    const parsed = try bed_parser.parseBedLine(line, honor_strand, &diag.at, diag.failure);
     switch (parsed) {
         .skip => {},
         .region => |region| {
@@ -1126,7 +1318,10 @@ fn requestReference(source: ?diagnostics.SourceId, line: ?u64, ordinal: u64) dia
     return .{ .source = source, .location = .{ .line = line }, .request = ordinal };
 }
 
-const PREFETCH_MIN_REQUESTS = 32;
+const CLAIM_MIN_REQUESTS = 32;
+
+const BatchWork = enum { check, emit, check_and_emit };
+const ListState = enum { checked_in_batches, unchecked, checked };
 
 fn processParsedRequests(
     allocator: std.mem.Allocator,
@@ -1140,33 +1335,31 @@ fn processParsedRequests(
     request_base: usize,
     total_base: u64,
     buffers: *GetBuffers,
+    work: BatchWork,
 ) diagnostics.Error!BatchStats {
     if (request_entries.len == 0) return .{};
     _ = try diag.add(.requests, request_base, request_entries.len);
-    const resolved = allocator.alloc(ResolvedRegion, request_entries.len) catch return diag.oom(.resolved_requests);
-    defer allocator.free(resolved);
-    if (idx.on_demand != null and request_entries.len >= PREFETCH_MIN_REQUESTS) prefetch: {
-        const names = allocator.alloc([]const u8, request_entries.len) catch break :prefetch;
-        defer allocator.free(names);
-        for (request_entries, names) |entry, *name| name.* = entry.parsed(active_names).region.name;
-        idx.prefetchNames(names, &buffers.input);
-    }
-    defer idx.clearPrefetch();
-    var last_name: ?[]const u8 = null;
-    var last_rec_idx: usize = 0;
-    const request_source = diag.at.source;
-    for (request_entries, 0..) |entry, i| {
-        diag.at = requestReference(request_source, entry.lineNumber(), request_base + i + 1);
-        const request = entry.parsed(active_names);
-        const rec_idx = if (last_name) |name|
-            if (std.mem.eql(u8, name, request.region.name)) last_rec_idx else try idx.findNameAt(i, request.region.name, diag.failure) orelse return diag.missing(request.region.name)
-        else
-            try idx.findNameAt(i, request.region.name, diag.failure) orelse return diag.missing(request.region.name);
-        last_name = request.region.name;
-        last_rec_idx = rec_idx;
-        resolved[i] = try resolveParsedRequest(idx, request, rec_idx, annotate_transform, diag);
-    }
-    return .{ .region_count = request_entries.len, .total_bases = try emitResolvedBatch(resolved, source, writer, diag, request_entries, request_base, total_base, buffers) };
+    const owners = allocator.alloc(u32, request_entries.len) catch return diag.oom(.resolved_requests);
+    defer allocator.free(owners);
+    const claims = allocator.alloc(NameClaim, request_entries.len) catch return diag.oom(.resolved_requests);
+    defer allocator.free(claims);
+    var batch = RequestBatch(std.meta.Elem(@TypeOf(request_entries))){
+        .idx = idx,
+        .entries = request_entries,
+        .active_names = active_names,
+        .annotate_transform = annotate_transform,
+        .request_source = diag.at.source,
+        .request_base = request_base,
+        .owners = owners,
+        .claims = claims,
+        .diag = diag,
+    };
+    batch.shareClaims(allocator, &buffers.input);
+    batch.regions = allocator.alloc(ResolvedRegion, @min(request_entries.len, REGION_WINDOW)) catch return diag.oom(.resolved_requests);
+    defer allocator.free(batch.regions);
+    if (work != .emit) try batch.checkAll();
+    if (work == .check) return .{ .region_count = request_entries.len };
+    return .{ .region_count = request_entries.len, .total_bases = try batch.emitAll(source, writer, total_base, buffers) };
 }
 
 const StreamRequestSource = union(enum) {
@@ -1177,55 +1370,99 @@ const StreamRequestSource = union(enum) {
     },
 };
 
-const RequestedNames = struct {
+fn readAhead(reader: *std.Io.Reader, source: StreamRequestSource, sink: anytype) error{OutOfMemory}!bool {
+    var failure: diagnostics.Failure = undefined;
+    failure.reset(.get);
+    while (true) {
+        const available = reader.buffered();
+        const line = if (std.mem.findScalar(u8, available, '\n')) |end| buffered: {
+            reader.toss(end + 1);
+            break :buffered available[0..end];
+        } else (reader.takeDelimiter('\n') catch return false) orelse return true;
+        const name, const start = switch (source) {
+            .names => .{ bed_parser.requestText(line) orelse continue, 1 },
+            .bed => |bed| switch (bed_parser.parseBedLine(line, bed.honor_strand, &.{}, &failure) catch return false) {
+                .skip => continue,
+                .region => |region| .{ region.chrom, region.start_1based },
+            },
+        };
+        if (name.len > MAX_REQUEST_NAME_BYTES or !try sink.add(name, start)) return false;
+    }
+}
+
+const NamedRequests = struct {
     allocator: std.mem.Allocator,
-    copies: std.heap.ArenaAllocator,
-    names: std.ArrayList([]const u8) = .empty,
-    set: std.StringHashMapUnmanaged(void) = .empty,
+    names: index_format.NameSet = .{},
+    furthest: std.ArrayList(u64) = .empty,
+    latest: ?usize = null,
+    has_starts: bool,
 
-    fn init(allocator: std.mem.Allocator) RequestedNames {
-        return .{ .allocator = allocator, .copies = std.heap.ArenaAllocator.init(allocator) };
-    }
-
-    fn deinit(self: *RequestedNames) void {
-        self.set.deinit(self.allocator);
+    fn deinit(self: *NamedRequests) void {
         self.names.deinit(self.allocator);
-        self.copies.deinit();
+        self.furthest.deinit(self.allocator);
     }
 
-    fn collect(self: *RequestedNames, reader: *std.Io.Reader, source: StreamRequestSource, stable_input: bool) !bool {
-        const allocator = self.allocator;
-        if (stable_input) {
-            const lines = 1 + std.mem.count(u8, reader.buffered(), "\n");
-            try self.set.ensureTotalCapacity(allocator, @intCast(lines));
-            try self.names.ensureTotalCapacityPrecise(allocator, lines);
+    fn add(self: *NamedRequests, name: []const u8, start: u64) error{OutOfMemory}!bool {
+        const is_latest = if (self.latest) |ordinal| std.mem.eql(u8, self.names.nameAt(ordinal), name) else false;
+        const ordinal = if (is_latest) self.latest.? else try self.names.add(self.allocator, name);
+        self.latest = ordinal;
+        if (!self.has_starts) return true;
+        if (ordinal == self.furthest.items.len) try self.furthest.append(self.allocator, start);
+        self.furthest.items[ordinal] = @max(self.furthest.items[ordinal], start);
+        return true;
+    }
+
+    fn fit(self: *const NamedRequests, idx: *const LoadedIndex) bool {
+        if (idx.requested == null) return false;
+        for (idx.records.owned, 0..) |record, i| {
+            if (record.seq_len < if (self.has_starts) self.furthest.items[i] else 1) return false;
         }
-        var previous_name: ?[]const u8 = null;
-        while (true) {
-            const available = reader.buffered();
-            const line = if (std.mem.findScalar(u8, available, '\n')) |end| buffered: {
-                reader.toss(end + 1);
-                break :buffered available[0..end];
-            } else (reader.takeDelimiter('\n') catch return false) orelse return true;
-            const name = switch (source) {
-                .names => bed_parser.requestText(line) orelse continue,
-                .bed => bed_parser.requestChrom(line) orelse continue,
-            };
-            if (name.len > MAX_REQUEST_NAME_BYTES) return false;
-            if (previous_name) |previous| {
-                if (std.mem.eql(u8, previous, name)) continue;
-            }
-            if (self.set.getKey(name)) |existing| {
-                previous_name = existing;
-                continue;
-            }
-            const owned = if (stable_input) name else try self.copies.allocator().dupe(u8, name);
-            try self.set.put(allocator, owned, {});
-            try self.names.append(allocator, owned);
-            previous_name = owned;
-        }
+        return true;
     }
 };
+
+const HashedRequests = struct {
+    idx: *const LoadedIndex,
+    hashes: []u64,
+    starts: []u64,
+    keys: []u64,
+    scratch: []u64,
+    buffer: []u8,
+    count: usize = 0,
+
+    fn add(self: *HashedRequests, name: []const u8, start: u64) error{OutOfMemory}!bool {
+        const name_hash = index_format.NameTable.hash(name);
+        if (self.count != 0 and self.hashes[self.count - 1] == name_hash) {
+            self.starts[self.count - 1] = @max(self.starts[self.count - 1], start);
+            return true;
+        }
+        if (self.count == self.hashes.len and !self.fit()) return false;
+        self.hashes[self.count] = name_hash;
+        self.starts[self.count] = start;
+        self.count += 1;
+        return true;
+    }
+
+    fn fit(self: *HashedRequests) bool {
+        const n = self.count;
+        self.count = 0;
+        return self.idx.reaches(self.hashes[0..n], self.starts[0..n], self.keys[0..n], self.scratch[0..n], self.buffer);
+    }
+};
+
+fn restFits(allocator: std.mem.Allocator, idx: *const LoadedIndex, file: std.Io.File, offset: u64, source: StreamRequestSource, limit: usize, buffers: *GetBuffers) error{OutOfMemory}!bool {
+    var reader = file.reader(idx.io, &buffers.output);
+    reader.seekTo(offset) catch return false;
+    var requests = HashedRequests{
+        .idx = idx,
+        .hashes = try allocator.alloc(u64, limit),
+        .starts = try allocator.alloc(u64, limit),
+        .keys = try allocator.alloc(u64, limit),
+        .scratch = try allocator.alloc(u64, limit),
+        .buffer = &buffers.input,
+    };
+    return try readAhead(&reader.interface, source, &requests) and requests.fit();
+}
 
 const SeekableRequest = struct {
     file: std.Io.File,
@@ -1271,7 +1508,9 @@ fn processRequestReader(
     diag: *Diagnostics,
     replay: ?SeekableRequest,
     buffers: *GetBuffers,
+    state: ListState,
 ) diagnostics.Error!BatchStats {
+    var list = state;
     var total = BatchStats{};
     var line_number: usize = 0;
     var line_offset: u64 = 0;
@@ -1279,9 +1518,9 @@ fn processRequestReader(
     var workspace = RequestWorkspace.init(allocator);
     defer workspace.deinit(allocator);
     const request_source = diag.at.source;
-    const request_limit: usize = switch (source) {
-        .names => NAMES_REQUEST_BATCH_SIZE,
-        .bed => BED_REQUEST_BATCH_SIZE,
+    const request_limit: usize, const name_limit: usize = switch (source) {
+        .names => .{ NAMES_REQUEST_BATCH_SIZE, ACTIVE_NAME_BYTES },
+        .bed => .{ BED_REQUEST_BATCH_SIZE, BED_NAME_BYTES },
     };
     workspace.requests.ensureTotalCapacityPrecise(allocator, request_limit) catch return diag.oom(.requests);
     if (name_reservation > 0) workspace.names.ensureTotalCapacityPrecise(allocator, name_reservation) catch return diag.oom(.request_names);
@@ -1289,9 +1528,13 @@ fn processRequestReader(
         const requests_fit = total.region_count <= std.math.maxInt(usize) - request_limit;
         diag.at = .{ .source = request_source, .location = .{ .offset = line_offset, .line = try diag.add(.physical_lines, line_number, 1) } };
         if (replay) |opened| try checkRequestSource(idx.io, opened, diag);
-        while (workspace.requests.items.len < request_limit and workspace.names.items.len < ACTIVE_NAME_BYTES) {
+        diag.at.location.column = 1;
+        while (workspace.requests.items.len < request_limit and workspace.names.items.len < name_limit) {
             const next_line = try diag.add(.physical_lines, line_number, 1);
-            diag.at = .{ .source = request_source, .location = .{ .offset = line_offset, .line = next_line, .column = 1 }, .request = if (requests_fit) total.region_count + workspace.requests.items.len + 1 else try diag.add(.requests, total.region_count, workspace.requests.items.len + 1) };
+            diag.at.location.offset = line_offset;
+            diag.at.location.line = next_line;
+            const request: u64 = if (requests_fit) total.region_count + workspace.requests.items.len + 1 else try diag.add(.requests, total.region_count, workspace.requests.items.len + 1);
+            diag.at.request = request;
             const bytes = reader.takeDelimiterInclusive('\n') catch |err| switch (err) {
                 error.EndOfStream => remaining: {
                     const buffered = reader.buffered();
@@ -1308,11 +1551,9 @@ fn processRequestReader(
                     diag.at.location.column = null;
                     return diag.fail(.{ .@"io.read_failed" = .{} }, .read, request_source orelse .names, offset, cause);
                 },
-                error.StreamTooLong => return diag.fail(.{ .@"resource.line_buffer_exceeded" = .{
-                    .buffer_bytes = reader.buffer.len,
-                    .observed_bytes = .{ .at_least = reader.buffer.len },
-                } }, .read, request_source orelse .names, null, null),
+                error.StreamTooLong => return diag.requestLineTooLong(),
             };
+            if (bytes.len > REQUEST_LINE_READER_BUFFER_BYTES) return diag.requestLineTooLong();
             const line = if (bytes.len > 0 and bytes[bytes.len - 1] == '\n') bytes[0 .. bytes.len - 1] else bytes;
             line_number = @intCast(next_line);
             switch (source) {
@@ -1321,12 +1562,30 @@ fn processRequestReader(
             }
             line_offset = try diag.add(.source_bytes, line_offset, bytes.len);
         }
-        if (workspace.requests.items.len == 0) break;
-        const batch = try processParsedRequests(workspace.scratch.allocator(), idx, workspace.requests.items, workspace.names.items, annotate_transform, writer, fasta_source, diag, total.region_count, total.total_bases, buffers);
+        const is_first = total.region_count == 0;
+        if (list == .unchecked and is_first) {
+            if (reached_end or (replay != null and restFits(workspace.scratch.allocator(), idx, replay.?.file, line_offset, source, request_limit + request_limit / 2, buffers) catch false)) list = .checked;
+            _ = workspace.scratch.reset(.free_all);
+        }
+        const work: BatchWork = switch (list) {
+            .checked_in_batches => .check_and_emit,
+            .unchecked => .check,
+            .checked => if (is_first) .check_and_emit else .emit,
+        };
+        const batch = try processParsedRequests(workspace.scratch.allocator(), idx, workspace.requests.items, workspace.names.items, annotate_transform, writer, fasta_source, diag, total.region_count, total.total_bases, buffers, work);
         total.region_count = if (requests_fit) total.region_count + batch.region_count else @intCast(try diag.add(.requests, total.region_count, batch.region_count));
         total.total_bases += batch.total_bases;
+        if (reached_end and list != .unchecked) break;
         workspace.clearRetainingCapacity();
-        if (reached_end) break;
+        if (!reached_end) continue;
+        list = .checked;
+        reached_end = false;
+        total = .{};
+        line_number = 0;
+        line_offset = 0;
+        if (diag.request_reader) |file_reader| {
+            file_reader.seekTo(0) catch |err| return diag.fail(.{ .@"io.read_failed" = .{} }, .read, request_source orelse .names, 0, err);
+        } else reader.seek = 0;
     }
     return total;
 }
@@ -1345,11 +1604,16 @@ fn processRequestPath(
     fasta_source: FastaSource,
     diag: *Diagnostics,
     buffers: *GetBuffers,
+    state: ListState,
 ) diagnostics.Error!BatchStats {
+    if (opened_file == null) if (prepared_reader) |reader| {
+        diag.request_reader = prepared_file_reader;
+        return processRequestReader(allocator, idx, reader, source, 0, annotate_transform, writer, fasta_source, diag, null, buffers, if (prepared_file_reader == null) state else .checked_in_batches);
+    };
     if (std.mem.eql(u8, path, "-")) {
         var reader = std.Io.File.stdin().reader(io, &buffers.request);
         diag.request_reader = &reader;
-        return processRequestReader(allocator, idx, &reader.interface, source, 0, annotate_transform, writer, fasta_source, diag, null, buffers);
+        return processRequestReader(allocator, idx, &reader.interface, source, 0, annotate_transform, writer, fasta_source, diag, null, buffers, .checked_in_batches);
     }
     const file = if (opened_file) |opened| opened.file else std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| return diag.fail(diagnostics.openFailure(err), .open, diag.at.source orelse .names, null, err);
     defer if (opened_file == null) file.close(io);
@@ -1363,7 +1627,7 @@ fn processRequestPath(
     };
     var reader = file.reader(io, &buffers.request);
     diag.request_reader = if (prepared_reader != null) prepared_file_reader else &reader;
-    return processRequestReader(allocator, idx, prepared_reader orelse &reader.interface, source, name_reservation, annotate_transform, writer, fasta_source, diag, if (prepared_reader != null and prepared_file_reader == null) null else opened_file, buffers);
+    return processRequestReader(allocator, idx, prepared_reader orelse &reader.interface, source, name_reservation, annotate_transform, writer, fasta_source, diag, if (prepared_reader != null and prepared_file_reader == null) null else opened_file, buffers, if (opened_file != null) state else .checked_in_batches);
 }
 
 fn runPositionalGet(backing_allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, options: Options, regions: []const []const u8, diag: *Diagnostics, buffers: *GetBuffers) diagnostics.Error!BatchStats {
@@ -1372,52 +1636,75 @@ fn runPositionalGet(backing_allocator: std.mem.Allocator, io: std.Io, fasta_path
     const allocator = input_arena.allocator();
     var requests = std.ArrayList(ParsedRequest).empty;
     try appendCliRequests(allocator, &requests, regions, options.orientation, diag);
-    const names = allocator.alloc([]const u8, requests.items.len) catch return diag.oom(.request_names);
-    for (requests.items, names) |request, *name| name.* = request.region.name;
-    var idx = try index_format.loadIndex(backing_allocator, io, fasta_path, .automatic, .{ .requested = names }, diag.failure);
+    var names = std.ArrayList([]const u8).initCapacity(allocator, 2 * regions.len) catch return diag.oom(.request_names);
+    for (requests.items, regions) |request, input| {
+        names.appendAssumeCapacity(request.region.name);
+        if (parseOpenRegion(input)) |open| names.appendAssumeCapacity(open.name);
+    }
+    var idx = try index_format.loadIndex(backing_allocator, io, fasta_path, .automatic, .{ .requested = names.items }, diag.failure);
     defer idx.deinit();
+    for (requests.items, regions) |*request, input| request.region = try readRegion(&idx, input, diag.failure);
     diag.index_source = if (idx.source == .zfi) .zfi else .fai;
-    return emitGet(allocator, io, &idx, options, requests.items, null, null, null, diag, buffers);
+    const unblamed = diag.failure.*;
+    return emitGet(allocator, io, &idx, options, requests.items, null, null, null, diag, buffers, .checked_in_batches) catch |err| {
+        if ((diag.failure.primary() orelse return err).code() != .@"request.sequence_not_found") return err;
+        const blamed = diag.failure.*;
+        diag.failure.* = unblamed;
+        names.clearRetainingCapacity();
+        for (requests.items, regions) |request, input| names.appendSliceAssumeCapacity(&.{ request.region.name, input });
+        var again = try index_format.loadIndex(backing_allocator, io, fasta_path, .automatic, .{ .requested = names.items }, diag.failure);
+        defer again.deinit();
+        if (try takeAsNames(&again, requests.items, regions, diag.failure)) return emitGet(allocator, io, &again, options, requests.items, null, null, null, diag, buffers, .checked_in_batches);
+        diag.failure.* = blamed;
+        return err;
+    };
 }
 
 fn runFileGet(backing_allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, request_path: []const u8, source: StreamRequestSource, options: Options, diag: *Diagnostics, buffers: *GetBuffers) diagnostics.Error!BatchStats {
     const request_file = openSeekableRequest(io, request_path);
     defer if (request_file) |opened| opened.file.close(io);
     const request_buffer = &buffers.request;
+    const has_zfi = index_format.sidecarBytes(io, fasta_path, ".zfi") != null;
+    const fai_bytes = if (request_file == null and !has_zfi) index_format.sidecarBytes(io, fasta_path, ".fai") else null;
+    const pipe_buffer: []u8 = if (fai_bytes) |bytes| backing_allocator.alloc(u8, @intCast(@max(request_buffer.len, bytes / PIPED_SHARE_OF_FAI))) catch &.{} else &.{};
+    defer backing_allocator.free(pipe_buffer);
+    const is_stdin = std.mem.eql(u8, request_path, "-");
+    const pipe: ?std.Io.File = if (pipe_buffer.len == 0) null else if (is_stdin) .stdin() else std.Io.Dir.cwd().openFile(io, request_path, .{}) catch null;
+    defer if (pipe) |file| if (!is_stdin) file.close(io);
+    var request_reader: ?std.Io.File.Reader = if (request_file) |opened| opened.file.reader(io, request_buffer) else if (pipe) |file| file.reader(io, pipe_buffer) else null;
     const buffered_requests = if (request_file) |opened| buffered: {
         if (opened.size == 0 or opened.size > request_buffer.len) break :buffered null;
         const size: usize = @intCast(opened.size);
         const got = std.Io.File.readPositionalAll(opened.file, io, request_buffer[0..size], 0) catch break :buffered null;
         if (got != size) break :buffered null;
         break :buffered request_buffer[0..size];
-    } else null;
+    } else if (request_reader) |*reader| readToEnd(&reader.interface) else null;
     var small_reader = std.Io.Reader.fixed(buffered_requests orelse &.{});
-    var request_reader: ?std.Io.File.Reader = if (request_file != null and buffered_requests == null) request_file.?.file.reader(io, request_buffer) else null;
-    var requested = RequestedNames.init(backing_allocator);
-    defer requested.deinit();
+    var gathered = NamedRequests{ .allocator = backing_allocator, .has_starts = source == .bed };
+    defer gathered.deinit();
     var idx = load: {
-        const load_mode: index_format.LoadMode = if (request_file != null and !zfiPresent(io, fasta_path)) matched: {
+        const load_mode: index_format.LoadMode = if (!has_zfi and (request_file != null or buffered_requests != null)) matched: {
             const reader = if (buffered_requests != null) &small_reader else &request_reader.?.interface;
-            const complete = requested.collect(reader, source, buffered_requests != null) catch return diag.oom(.request_collection);
+            const complete = readAhead(reader, source, &gathered) catch return diag.oom(.request_collection);
             if (!complete) break :matched .lookup_full_map;
             if (buffered_requests == null) diag.lookup_scope = .retained_matches;
-            break :matched .{ .requested = requested.names.items };
+            break :matched .{ .gathered = &gathered.names };
         } else .lookup_full_map;
         break :load try index_format.loadIndex(backing_allocator, io, fasta_path, .automatic, load_mode, diag.failure);
     };
     defer idx.deinit();
     diag.index_source = if (idx.source == .zfi) .zfi else .fai;
     if (idx.source == .zfi) diag.lookup_scope = .complete_catalog;
-    if (buffered_requests) |bytes| small_reader = std.Io.Reader.fixed(bytes);
-    if (request_reader != null) request_reader = request_file.?.file.reader(io, request_buffer);
-    return emitGet(backing_allocator, io, &idx, options, &.{}, request_file, if (buffered_requests != null) &small_reader else if (request_reader) |*reader| &reader.interface else null, if (request_reader) |*reader| reader else null, diag, buffers);
+    if (buffered_requests) |bytes| {
+        small_reader = std.Io.Reader.fixed(bytes);
+        request_reader = null;
+    } else if (request_file) |opened| request_reader = opened.file.reader(io, request_buffer);
+    return emitGet(backing_allocator, io, &idx, options, &.{}, request_file, if (buffered_requests != null) &small_reader else if (request_reader) |*reader| &reader.interface else null, if (request_reader) |*reader| reader else null, diag, buffers, if (gathered.fit(&idx)) .checked else .unchecked);
 }
 
-fn zfiPresent(io: std.Io, fasta_path: []const u8) bool {
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const zfi_path = std.fmt.bufPrint(&path_buffer, "{s}.zfi", .{fasta_path}) catch return false;
-    std.Io.Dir.cwd().access(io, zfi_path, .{}) catch return false;
-    return true;
+fn readToEnd(reader: *std.Io.Reader) ?[]const u8 {
+    while (reader.bufferedLen() < reader.buffer.len) reader.fillMore() catch |err| return if (err == error.EndOfStream) reader.buffered() else null;
+    return null;
 }
 
 fn emitGet(
@@ -1431,6 +1718,7 @@ fn emitGet(
     prepared_file_reader: ?*std.Io.File.Reader,
     diag: *Diagnostics,
     buffers: *GetBuffers,
+    state: ListState,
 ) diagnostics.Error!BatchStats {
     const fasta_source = fastaSource(idx);
     var stdout_fw = std.Io.File.Writer.initStreaming(.stdout(), io, &buffers.stdout);
@@ -1444,9 +1732,9 @@ fn emitGet(
         }
     }
     const totals = switch (options.source) {
-        .positional => try processParsedRequests(allocator, idx, requests, &.{}, options.annotate_transform, writer, fasta_source, diag, 0, 0, buffers),
-        .names => |path| try processRequestPath(allocator, io, idx, path, request_file, prepared_reader, prepared_file_reader, .{ .names = options.orientation }, options.annotate_transform, writer, fasta_source, diag, buffers),
-        .bed => |path| try processRequestPath(allocator, io, idx, path, request_file, prepared_reader, prepared_file_reader, .{ .bed = .{ .honor_strand = options.honor_strand, .global_orientation = options.orientation } }, options.annotate_transform, writer, fasta_source, diag, buffers),
+        .positional => try processParsedRequests(allocator, idx, requests, &.{}, options.annotate_transform, writer, fasta_source, diag, 0, 0, buffers, .check_and_emit),
+        .names => |path| try processRequestPath(allocator, io, idx, path, request_file, prepared_reader, prepared_file_reader, .{ .names = options.orientation }, options.annotate_transform, writer, fasta_source, diag, buffers, state),
+        .bed => |path| try processRequestPath(allocator, io, idx, path, request_file, prepared_reader, prepared_file_reader, .{ .bed = .{ .honor_strand = options.honor_strand, .global_orientation = options.orientation } }, options.annotate_transform, writer, fasta_source, diag, buffers, state),
     };
     if (totals.region_count == 0) return diag.fail(.{ .@"request.no_regions" = .{ .request_source = switch (options.source) {
         .positional => .positional,
@@ -1464,17 +1752,17 @@ fn loadTestIndex(test_io: std.Io, fasta_path: []const u8) diagnostics.Error!Load
     return index_format.loadIndex(std.testing.allocator, test_io, fasta_path, .automatic, .on_access, &failure);
 }
 
-fn collectNamesForAllocationCheck(allocator: std.mem.Allocator, stable_input: bool) !void {
-    var requested = RequestedNames.init(allocator);
-    defer requested.deinit();
+fn readAheadForAllocationCheck(allocator: std.mem.Allocator) !void {
+    var gathered = NamedRequests{ .allocator = allocator, .has_starts = false };
+    defer gathered.deinit();
     var buffer: [8192]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try writer.writeAll("# skip\na\nb\na\ncolon:name\na\n");
     for (0..300) |i| try writer.print("name{d}\n", .{i});
     var reader = std.Io.Reader.fixed(writer.buffered());
-    try std.testing.expect(try requested.collect(&reader, .{ .names = .{} }, stable_input));
-    try std.testing.expectEqual(@as(usize, 303), requested.names.items.len);
-    try std.testing.expectEqualStrings("name299", requested.names.items[302]);
+    try std.testing.expect(try readAhead(&reader, .{ .names = .{} }, &gathered));
+    try std.testing.expectEqual(@as(usize, 303), gathered.names.count());
+    try std.testing.expectEqualStrings("name299", gathered.names.nameAt(302));
 }
 
 fn checkGetRequestAllocations(allocator: std.mem.Allocator) !void {
@@ -1488,7 +1776,7 @@ fn checkGetRequestAllocations(allocator: std.mem.Allocator) !void {
     var context = Diagnostics{ .failure = &failure, .at = .{ .source = .bed } };
     var storage: GetBuffers = undefined;
     const buffers = &storage;
-    const result = processRequestReader(allocator, &idx, &reader, .{ .bed = .{ .honor_strand = false, .global_orientation = .{} } }, 0, false, &output.writer, fastaSource(&idx), &context, null, buffers) catch |err| {
+    const result = processRequestReader(allocator, &idx, &reader, .{ .bed = .{ .honor_strand = false, .global_orientation = .{} } }, 0, false, &output.writer, fastaSource(&idx), &context, null, buffers, .unchecked) catch |err| {
         try std.testing.expectEqual(diagnostics.Code.@"resource.out_of_memory", failure.primary().?.code());
         try std.testing.expectEqual(error.OutOfMemory, failure.primary().?.cause.?.zig);
         return err;
@@ -1508,25 +1796,8 @@ test "[unit] - [get regions]: range bounds are ASCII digits only" {
     }
 }
 
-test "[failure] - [get extraction]: a record whose name is unreadable fails instead of losing its name" {
-    var idx = try loadTestIndex(std.testing.io, "tests/data/simple.fasta");
-    defer idx.deinit();
-    var failure: diagnostics.Failure = undefined;
-    var symbols: [4]u8 = undefined;
-    var input: [64]u8 = undefined;
-    _ = try fetchSymbols(&idx, 0, 0, 4, &symbols, &input, &failure);
-
-    idx.name_blob = "";
-    try std.testing.expectError(error.Internal, fetchSymbols(&idx, 0, 0, 4, &symbols, &input, &failure));
-    const primary = failure.primary().?;
-    try std.testing.expectEqual(diagnostics.Check.retained_name, primary.details.@"internal.consistency_failed".check);
-    try std.testing.expectEqual(@as(?u64, 1), primary.at.record);
-}
-
 test "[failure] - [get requests]: releases partial collection" {
-    for ([_]bool{ false, true }) |stable_input| {
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, collectNamesForAllocationCheck, .{stable_input});
-    }
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, readAheadForAllocationCheck, .{});
 }
 
 test "[unit] - [get extraction]: shares a read across overlap and small gaps in either order" {
@@ -1696,7 +1967,7 @@ fn streamRequests(idx: *LoadedIndex, input: []const u8, source: StreamRequestSou
     failure.reset(.get);
     var context = Diagnostics{ .failure = &failure, .at = .{ .source = if (source == .bed) .bed else .names } };
     var storage: GetBuffers = undefined;
-    return processRequestReader(std.testing.allocator, idx, &reader, source, 0, false, out, fastaSource(idx), &context, null, &storage);
+    return processRequestReader(std.testing.allocator, idx, &reader, source, 0, false, out, fastaSource(idx), &context, null, &storage, .unchecked);
 }
 
 test "[unit] - [get names]: reads LF, CRLF, and a final unterminated line" {
@@ -1805,23 +2076,56 @@ test "[failure] - [get requests]: keeps original rows and ordinals across skippe
     defer rows.deinit();
     try rows.writer.writeAll("# skip\n\n");
     for (0..BED_REQUEST_BATCH_SIZE) |_| try rows.writer.writeAll("seq1\t0\t1\n");
+    for (0..REGION_WINDOW + 1) |_| try rows.writer.writeAll("seq1\t0\t1\n");
     try rows.writer.writeAll("# later skip\nmissing\t0\t1\n");
-    var reader = std.Io.Reader.fixed(rows.written());
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var failure: diagnostics.Failure = undefined;
-    failure.reset(.get);
-    var context = Diagnostics{ .failure = &failure, .at = .{ .source = .bed } };
-    var storage: GetBuffers = undefined;
-    const buffers = &storage;
-    try std.testing.expectError(error.InvalidRequest, processRequestReader(std.testing.allocator, &idx, &reader, .{ .bed = .{ .honor_strand = false, .global_orientation = .{} } }, 0, false, &output.writer, fastaSource(&idx), &context, null, buffers));
-    const primary = failure.primary().?;
-    try std.testing.expectEqual(@as(?u64, BED_REQUEST_BATCH_SIZE + 4), primary.at.location.line);
-    try std.testing.expectEqual(@as(?u64, BED_REQUEST_BATCH_SIZE + 1), primary.at.request);
-    try std.testing.expectEqual(@as(?u64, BED_REQUEST_BATCH_SIZE), failure.outputs.stdout.records);
-    try std.testing.expect(primary.at.location.offset == null);
-    try std.testing.expectEqualStrings("missing", failure.preview(primary.details.@"request.sequence_not_found".identifier.?));
-    try std.testing.expectEqual(@as(usize, 12 * BED_REQUEST_BATCH_SIZE), output.written().len);
+    for ([_]ListState{ .checked_in_batches, .unchecked }, [_]usize{ BED_REQUEST_BATCH_SIZE, 0 }) |state, written| {
+        var reader = std.Io.Reader.fixed(rows.written());
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var failure: diagnostics.Failure = undefined;
+        failure.reset(.get);
+        var context = Diagnostics{ .failure = &failure, .at = .{ .source = .bed } };
+        var storage: GetBuffers = undefined;
+        const buffers = &storage;
+        try std.testing.expectError(error.InvalidRequest, processRequestReader(std.testing.allocator, &idx, &reader, .{ .bed = .{ .honor_strand = false, .global_orientation = .{} } }, 0, false, &output.writer, fastaSource(&idx), &context, null, buffers, state));
+        const primary = failure.primary().?;
+        try std.testing.expectEqual(@as(?u64, BED_REQUEST_BATCH_SIZE + REGION_WINDOW + 5), primary.at.location.line);
+        try std.testing.expectEqual(@as(?u64, BED_REQUEST_BATCH_SIZE + REGION_WINDOW + 2), primary.at.request);
+        try std.testing.expectEqual(@as(u64, written), failure.outputs.stdout.records orelse 0);
+        try std.testing.expect(primary.at.location.offset == null);
+        try std.testing.expectEqualStrings("missing", failure.preview(primary.details.@"request.sequence_not_found".identifier.?));
+        try std.testing.expectEqual(12 * written, output.written().len);
+    }
+}
+
+test "[failure] - [get requests]: a record refused while writing names its row, checked list or not" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const root = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const fasta_path = try std.fmt.allocPrint(allocator, "{s}/ref.fa", .{root});
+    defer allocator.free(fasta_path);
+    try directory.dir.writeFile(io, .{ .sub_path = "ref.fa", .data = ">n\nACGT\n>p\nMKVLWLEE\n" });
+    try directory.dir.writeFile(io, .{ .sub_path = "ref.fa.fai", .data = "n\t4\t3\t4\t5\np\t8\t11\t8\t9\n" });
+    var idx = try loadTestIndex(io, fasta_path);
+    defer idx.deinit();
+    const rows = "n\t0\t1\n" ** BED_REQUEST_BATCH_SIZE ++ "# no request\np\t0\t1\n";
+    for ([_]ListState{ .checked_in_batches, .unchecked, .checked }) |state| {
+        var reader = std.Io.Reader.fixed(rows);
+        var output = std.Io.Writer.Discarding.init(&.{});
+        var failure: diagnostics.Failure = undefined;
+        failure.reset(.get);
+        var context = Diagnostics{ .failure = &failure, .at = .{ .source = .bed } };
+        var storage: GetBuffers = undefined;
+        try std.testing.expectError(error.UnsupportedTransform, processRequestReader(allocator, &idx, &reader, .{ .bed = .{ .honor_strand = false, .global_orientation = .reverseComplement() } }, 0, false, &output.writer, fastaSource(&idx), &context, null, &storage, state));
+        const primary = failure.primary().?;
+        try std.testing.expectEqual(diagnostics.Code.@"transform.complement_on_protein", primary.code());
+        try std.testing.expectEqual(@as(?u64, BED_REQUEST_BATCH_SIZE + 2), primary.at.location.line);
+        try std.testing.expectEqual(@as(?u64, BED_REQUEST_BATCH_SIZE + 1), primary.at.request);
+        try std.testing.expectEqual(@as(?u64, BED_REQUEST_BATCH_SIZE), failure.outputs.stdout.records);
+    }
 }
 
 test "[failure] - [get requests]: rejects repeated-request overflow before writing another region" {
@@ -1835,7 +2139,7 @@ test "[failure] - [get requests]: rejects repeated-request overflow before writi
     var storage: GetBuffers = undefined;
     const buffers = &storage;
     const request = [_]ParsedRequest{.{ .region = parseRegion("seq1:1-2"), .orientation = .{} }};
-    try std.testing.expectError(error.CountOverflow, processParsedRequests(std.testing.allocator, &idx, &request, &.{}, false, &output.writer, fastaSource(&idx), &context, 0, std.math.maxInt(u64) - 1, buffers));
+    try std.testing.expectError(error.CountOverflow, processParsedRequests(std.testing.allocator, &idx, &request, &.{}, false, &output.writer, fastaSource(&idx), &context, 0, std.math.maxInt(u64) - 1, buffers, .check_and_emit));
     try std.testing.expectEqual(@as(usize, 0), output.written().len);
     const detail = failure.primary().?.details.@"resource.count_overflow";
     try std.testing.expectEqual(diagnostics.Counter.total_symbols, detail.counter);
@@ -1874,7 +2178,7 @@ test "[failure] - [get requests]: detects metadata changes and finds uncollected
     var reader = file.reader(io, &input);
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
-    _ = try processRequestReader(std.testing.allocator, &idx, &reader.interface, .{ .names = .{} }, 0, false, &output.writer, fastaSource(&idx), &context, opened, buffers);
+    _ = try processRequestReader(std.testing.allocator, &idx, &reader.interface, .{ .names = .{} }, 0, false, &output.writer, fastaSource(&idx), &context, opened, buffers, .unchecked);
     try std.testing.expectEqualStrings(">seq2\nGGGGCCCCAAAA\n", output.written());
 }
 
@@ -1920,13 +2224,90 @@ test "[failure] - [get requests]: retains required read and comparison causes" {
     defer idx.deinit();
     var writer = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer writer.deinit();
-    try std.testing.expectError(error.Io, processRequestReader(std.testing.allocator, &idx, &reader.interface, .{ .names = .{} }, 0, false, &writer.writer, fastaSource(&idx), &context, null, buffers));
+    try std.testing.expectError(error.Io, processRequestReader(std.testing.allocator, &idx, &reader.interface, .{ .names = .{} }, 0, false, &writer.writer, fastaSource(&idx), &context, null, buffers, .checked_in_batches));
     try std.testing.expectEqual(diagnostics.Code.@"io.read_failed", failure.primary().?.code());
     try std.testing.expectEqual(error.InputOutput, failure.primary().?.cause.?.zig);
     try std.testing.expectEqual(@as(?u64, 1), failure.primary().?.at.location.line);
     try std.testing.expectEqual(@as(?u64, 0), failure.primary().?.at.location.offset);
     try std.testing.expect(failure.primary().?.at.location.column == null);
     try std.testing.expectEqual(@as(usize, 0), writer.written().len);
+}
+
+test "[property] - [get requests]: checking a right list of several batches takes one more read of it" {
+    const io = std.testing.io;
+    const Count = struct {
+        var handle: std.Io.File.Handle = undefined;
+        var bytes: u64 = 0;
+
+        fn read(userdata: ?*anyopaque, file: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
+            const got = try std.testing.io.vtable.fileReadPositional(userdata, file, data, offset);
+            if (file.handle == handle) bytes += got;
+            return got;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.fileReadPositional = Count.read;
+    const count_io = std.Io{ .userdata = io.userdata, .vtable = &vtable };
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var idx = try loadTestIndex(count_io, "tests/data/simple.fasta");
+    defer idx.deinit();
+    const storage = try std.testing.allocator.create(GetBuffers);
+    defer std.testing.allocator.destroy(storage);
+    const bed = StreamRequestSource{ .bed = .{ .honor_strand = true, .global_orientation = .{} } };
+    for ([_]StreamRequestSource{ .{ .names = .{} }, bed }, [_][]const u8{ "seq2\nseq1\r\n", "seq2\t11\t12\nseq1\t23\t99\tx\t0\t-\n" }, [_]usize{ NAMES_REQUEST_BATCH_SIZE, BED_REQUEST_BATCH_SIZE }) |source, rows, batch| {
+        var list = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer list.deinit();
+        for (0..2 * batch) |_| try list.writer.writeAll(rows);
+        try list.writer.writeAll("# end");
+        const file = try directory.dir.createFile(io, "requests.txt", .{ .read = true });
+        defer file.close(io);
+        try file.writePositionalAll(io, list.written(), 0);
+        const stat = try file.stat(io);
+        var input: [REQUEST_LINE_READER_BUFFER_BYTES]u8 = undefined;
+        var reader = file.reader(count_io, &input);
+        var failure: diagnostics.Failure = undefined;
+        failure.reset(.get);
+        var context = Diagnostics{ .failure = &failure, .at = .{ .source = if (source == .bed) .bed else .names }, .request_reader = &reader };
+        var output = std.Io.Writer.Discarding.init(&.{});
+        Count.handle = file.handle;
+        Count.bytes = 0;
+        const result = try processRequestReader(std.testing.allocator, &idx, &reader.interface, source, 0, false, &output.writer, fastaSource(&idx), &context, .{ .file = file, .size = stat.size, .mtime_ns = stat.mtime.toNanoseconds() }, storage, .unchecked);
+        try std.testing.expectEqual(4 * batch, result.region_count);
+        try std.testing.expect(Count.bytes > stat.size and Count.bytes < 2 * stat.size);
+    }
+}
+
+test "[unit] - [get requests]: gathered names fit a .fai whose records reach every start" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const root = try directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const fasta_path = try std.fmt.allocPrint(allocator, "{s}/ref.fa", .{root});
+    defer allocator.free(fasta_path);
+    try directory.dir.writeFile(io, .{ .sub_path = "ref.fa", .data = ">a\nACGT\n>b\nGG\n" });
+    try directory.dir.writeFile(io, .{ .sub_path = "ref.fa.fai", .data = "a\t4\t3\t4\t5\nb\t2\t11\t2\t3\n" });
+    const bed = StreamRequestSource{ .bed = .{ .honor_strand = false, .global_orientation = .{} } };
+    for ([_]struct { source: StreamRequestSource, rows: []const u8, is_read: bool = true, fits: bool }{
+        .{ .source = .{ .names = .{} }, .rows = "b\na\nb\n", .fits = true },
+        .{ .source = .{ .names = .{} }, .rows = "b\na\nc\n", .fits = false },
+        .{ .source = bed, .rows = "b\t1\t2\na\t3\t9\nb\t0\t1\n", .fits = true },
+        .{ .source = bed, .rows = "b\t2\t3\na\t3\t9\nb\t0\t1\n", .fits = false },
+        .{ .source = bed, .rows = "a\t0\t1\nc\t0\t1\n", .fits = false },
+        .{ .source = bed, .rows = "a\t0\t1\na\t1\t1\n", .is_read = false, .fits = false },
+    }) |case| {
+        var gathered = NamedRequests{ .allocator = allocator, .has_starts = case.source == .bed };
+        defer gathered.deinit();
+        var reader = std.Io.Reader.fixed(case.rows);
+        try std.testing.expectEqual(case.is_read, try readAhead(&reader, case.source, &gathered));
+        var failure: diagnostics.Failure = undefined;
+        failure.reset(.get);
+        var idx = try index_format.loadIndex(allocator, io, fasta_path, .automatic, if (case.is_read) .{ .gathered = &gathered.names } else .lookup_full_map, &failure);
+        defer idx.deinit();
+        try std.testing.expectEqual(case.fits, gathered.fit(&idx));
+    }
 }
 
 test "[regression] - [get requests]: retries interrupted discovery with the full catalog" {

@@ -3,14 +3,15 @@
 //! the `Error` tag. Tags are coarse, so callers read the code and facts from `Failure`.
 //! The first failure is primary; later cleanup or report failures become secondaries.
 //! Nothing here allocates. Previews and views borrow the `Failure` until its next reset.
-//! Offsets are zero-based; lines, columns, records, and requests are one-based; null means not
-//! observed. A fact's `Interval` is one-based inclusive, unlike the package's zero-based one.
+//! A retained source label that is shortened holds the end of the path; any other preview holds the
+//! beginning. Offsets are zero-based; lines, columns, records, and requests are one-based; null
+//! means not observed. A fact's `Interval` is one-based inclusive, unlike the package's.
 
 const std = @import("std");
 
 pub const SECONDARY_LIMIT = 2;
 pub const PREVIEW_BYTES = 256;
-pub const SOURCE_LIMIT = 16;
+pub const SOURCE_LIMIT = 15;
 pub const TEMP_ATTEMPT_LIMIT = 4;
 pub const FAILURE_BYTES_LIMIT = 2048;
 
@@ -60,6 +61,7 @@ pub const Action = enum {
     check_source,
     correct_data,
     select_index_format,
+    make_index,
     rebuild_index,
     correct_request,
     select_transform,
@@ -83,7 +85,6 @@ pub const SourceId = enum(u4) {
     fai_spool,
     name_spool,
     side_spool,
-    catalog_spool,
     request_snapshot,
 };
 pub const SourceKind = enum { path, stream, memory };
@@ -202,11 +203,14 @@ pub const Argument = enum {
     max_name_memory,
     width,
     index,
+    table,
+    genome_size,
+    assembly,
     read_buffer,
 };
 pub const Arguments = std.EnumSet(Argument);
 pub const Expected = enum { path, request_source, schema, alphabet, sequence_type, positive_usize, nonempty_buffer, index_path };
-pub const Requirement = enum { bed, transform_or_strand, fix, output, fasta_file };
+pub const Requirement = enum { bed, transform_or_strand, fix, output, fasta_file, nucleotides };
 pub const AllocationRole = enum {
     records,
     names,
@@ -214,27 +218,24 @@ pub const AllocationRole = enum {
     name_map,
     dedup_table,
     side_tables,
+    n_runs,
     retained_names,
     name_cache,
-    catalog,
     reader_buffer,
     requests,
     resolved_requests,
     request_names,
     request_collection,
     lengths,
-    traversal_order,
     validation_identifiers,
     validation_report,
-    serialized_index,
     output_buffer,
 };
 pub const CapacityRole = enum {
     input_bytes,
     map_bytes,
     records,
-    record_bytes,
-    name_blob,
+    sequence_length,
     name_map,
     name_offset,
     name_cache_offset,
@@ -252,7 +253,7 @@ pub const Counter = enum {
     requests,
 };
 pub const PathReason = enum { too_long, directory, not_regular_file };
-pub const TemporaryPurpose = enum { fai, names, side_tables, catalog };
+pub const TemporaryPurpose = enum { fai, names, side_tables };
 pub const TemporaryPlace = enum { environment, system, current_directory };
 pub const TemporaryReason = enum { randomness, directory_open, creation, collisions };
 pub const TempAttempt = struct {
@@ -317,28 +318,12 @@ pub const AlphabetPolicy = struct {
     sample: ?Sample = null,
 };
 pub const Transform = struct { reverse: bool, complement: bool };
-pub const IndexField = enum {
-    length,
-    offset,
-    line_bases,
-    line_bytes,
-    name_offset,
-    name_bytes,
-    name_blob_bytes,
-    record_count,
-    side_offset,
-    side_count,
-    side_byte_end,
-    base_start,
-};
+pub const IndexField = enum { line_bases, line_bytes };
 pub const FaiField = enum { name, length, offset, line_bases, line_bytes };
 pub const BedField = enum { chrom, start, end };
 pub const BedCoordinate = enum { start, end };
 pub const CoordinateSystem = enum { one_based_inclusive, zero_based_half_open };
-pub const Arithmetic = enum { add, multiply };
-pub const Section = enum { header, records, side_table_count, side_table_entries, name_blob, name_table };
-pub const OffsetRole = enum { wire, retained, local };
-pub const CountLimitRole = enum { zfi_header, scanner_count };
+pub const Section = enum { header, records, side_tables, name_table, letters, n_runs, unknown };
 pub const GeometryConstraint = enum { bases_zero, bytes_zero, bytes_below_bases };
 pub const Geometry = struct { line_bases: u64, line_bytes: u64 };
 pub const NonuniformReason = enum {
@@ -352,7 +337,7 @@ pub const NonuniformReason = enum {
 pub const LookupScope = enum { complete_catalog, retained_matches };
 pub const RepairPolicy = enum { preserve_symbols };
 pub const IdentityComparison = enum { lexical_path, canonical_path };
-pub const Component = enum { cli, indexer, index_loader, getter, stats, validator };
+pub const Component = enum { cli, indexer, getter, stats, validator };
 pub const Check = enum {
     missing_side_table,
     retained_name,
@@ -362,7 +347,6 @@ pub const Check = enum {
     traversal_position,
     side_table_state,
     codec_state,
-    numeric_buffer,
 };
 
 pub const MissingValue = struct { option: Argument, expected: Expected };
@@ -393,32 +377,21 @@ pub const Wrapping = struct { expected_width: u64, actual_width: u64 };
 pub const IdentifierLimit = struct { observed_bytes: Measurement, limit_bytes: u64, format: Format };
 pub const LineWidthRole = enum { index_geometry, synthetic_separator };
 pub const LineLimit = struct { field: IndexField, observed: Measurement, limit: u64, width_role: LineWidthRole, format: ?Format = null };
-pub const RecordLimit = struct { record_count: Measurement, max_records: u64, format: Format, limit_role: CountLimitRole };
-pub const SideOffsetLimit = struct { offset: u64, max_offset: u64, offset_role: OffsetRole };
+pub const RecordLimit = struct { record_count: Measurement, max_records: u64, format: Format };
 pub const TimestampRange = struct { timestamp_ns: i128, min_ns: i128, max_ns: i128 };
 pub const Nonuniform = struct { reason: NonuniformReason, expected: ?Geometry = null, observed: ?Geometry = null };
 pub const IndexDiscovery = struct { zfi_source: SourceId, fai_source: SourceId };
 pub const Magic = struct { expected_magic: [4]u8, actual: ?Preview = null };
 pub const Version = struct { found_version: u8, supported_version: u8 };
 pub const Truncation = struct { section: Section, required_end: u128, available_end: u64 };
-pub const NameBlob = struct { name_blob_bytes: u64, payload_end: u64, records_end: u64 };
-pub const NameExtent = struct { name_offset: u64, name_bytes: u64, blob_bytes: u64 };
 pub const InvalidGeometry = struct { geometry: Geometry, constraint: GeometryConstraint };
 pub const SequenceOffset = struct { sequence_offset: u64, source_bytes: u64 };
 pub const SequenceSpan = struct { required_end: u128, source_bytes: u64, entry: ?u64 = null };
-pub const ArithmeticOverflow = struct { field: IndexField, arithmetic: Arithmetic, lhs: u128, rhs: u128, max_value: u128 };
 pub const MissingFaiField = struct { field: FaiField, column_number: u8 };
 pub const FaiInteger = struct { field: FaiField, value: ?Preview = null };
 pub const FaiIntegerRange = struct { field: FaiField, max_value: u64, value: ?Preview = null };
-pub const SideExtent = struct { offset: u64, region_start: u64, region_end: u64 };
-pub const Alignment = struct { offset: u64, alignment_bytes: u8, section: Section };
-pub const SideOrder = struct { table_start: u64, minimum_start: u64 };
-pub const SidePrefix = struct { entry: u64, base_start: u64, expected_base_start: u64 };
-pub const SideGeometry = struct { entry: u64, geometry: Geometry, constraint: GeometryConstraint };
-pub const FirstOffset = struct { first_byte_offset: u64, sequence_offset: u64 };
-pub const LineOrder = struct { entry: u64, byte_offset: u64, minimum_offset: u64 };
-pub const LengthMismatch = struct { indexed_length: u64, side_table_bases: u64 };
 pub const IndexAge = struct { index_mtime_ns: i128, source_mtime_ns: i128 };
+pub const FutureSource = struct { source_mtime_ns: i128, clock_ns: i128 };
 pub const SourceSize = struct { stored_bytes: u64, actual_bytes: u64 };
 pub const SourceTime = struct { stored_mtime_ns: u64, actual_mtime_ns: i128 };
 pub const RegionMismatch = struct { requested_symbols: u64, observed_symbols: u64, interval: Interval, examined_span: ByteSpan };
@@ -427,7 +400,7 @@ pub const SequenceLengthMismatch = struct { indexed_length: u64, observed_length
 pub const OffsetMismatch = struct { indexed_offset: u64, observed_offset: u64 };
 pub const LineLayout = enum { uniform, side_table };
 pub const GeometryMismatch = struct { indexed_line_bases: u64, indexed_line_bytes: u64, indexed_layout: LineLayout, observed_line_bases: u64, observed_line_bytes: u64, observed_layout: LineLayout };
-pub const SideTableMismatch = struct { indexed_lines: u64, observed_lines: u64, line: u64 };
+pub const SideTableMismatch = struct { indexed_entries: u64, observed_entries: u64, entry: u64 };
 pub const MissingSequence = struct { lookup_scope: LookupScope, index_source: SourceId, identifier: ?Preview = null };
 pub const StartAfter = struct { start: u64, sequence_length: u64 };
 pub const ReversedInterval = struct { start: u64, end: u64 };
@@ -449,17 +422,21 @@ pub const UnknownIdentity = struct { input: SourceId, output: SourceId };
 pub const Blocker = union(enum) {
     no_records: void,
     content_before_header: Preamble,
+    comment_line: void,
     header_control_byte: ControlByte,
     sequence_control_byte: ControlByte,
     sequence_header_marker: void,
+    sequence_comment_marker: void,
 
     pub fn code(self: *const Blocker) Code {
         return switch (self.*) {
             .no_records => .@"fasta.no_records",
             .content_before_header => .@"fasta.content_before_header",
+            .comment_line => .@"fasta.comment_line",
             .header_control_byte => .@"fasta.header_control_byte",
             .sequence_control_byte => .@"fasta.sequence_control_byte",
             .sequence_header_marker => .@"fasta.sequence_header_marker",
+            .sequence_comment_marker => .@"fasta.sequence_comment_marker",
         };
     }
 };
@@ -499,9 +476,12 @@ pub const Details = union(enum(u8)) {
     @"input.unsupported_format": UnsupportedFormat,
     @"fasta.no_records": void,
     @"fasta.content_before_header": Preamble,
+    @"fasta.leading_comment": void,
+    @"fasta.comment_line": void,
     @"fasta.header_control_byte": ControlByte,
     @"fasta.sequence_control_byte": ControlByte,
     @"fasta.sequence_header_marker": void,
+    @"fasta.sequence_comment_marker": void,
     @"fasta.empty_record": void,
     @"fasta.empty_identifier": void,
     @"fasta.duplicate_identifier": Duplicate,
@@ -520,7 +500,6 @@ pub const Details = union(enum(u8)) {
     @"index.identifier_too_long": IdentifierLimit,
     @"index.sequence_line_too_long": LineLimit,
     @"index.record_count_limit_exceeded": RecordLimit,
-    @"index.side_table_offset_limit_exceeded": SideOffsetLimit,
     @"index.source_timestamp_out_of_range": TimestampRange,
     @"index.nonuniform_fai": Nonuniform,
     @"index.not_found": IndexDiscovery,
@@ -528,30 +507,21 @@ pub const Details = union(enum(u8)) {
     @"index.invalid_magic": Magic,
     @"index.unsupported_version": Version,
     @"index.truncated": Truncation,
-    @"index.name_footer_missing": void,
-    @"index.name_table_invalid": struct { slot: u64 },
-    @"index.name_blob_out_of_bounds": NameBlob,
-    @"index.name_out_of_bounds": NameExtent,
+    @"index.checksum_mismatch": struct { section: Section },
     @"index.zero_sequence_length": struct { sequence_length: u64 = 0 },
     @"index.invalid_line_geometry": InvalidGeometry,
     @"index.sequence_offset_out_of_bounds": SequenceOffset,
     @"index.sequence_span_out_of_bounds": SequenceSpan,
-    @"index.arithmetic_overflow": ArithmeticOverflow,
     @"index.fai.field_missing": MissingFaiField,
     @"index.fai.invalid_integer": FaiInteger,
     @"index.fai.integer_out_of_range": FaiIntegerRange,
-    @"index.side_table_offset_out_of_bounds": SideExtent,
-    @"index.side_table_misaligned": Alignment,
-    @"index.side_table_empty": struct { line_count: u64 = 0 },
-    @"index.side_table_order_invalid": SideOrder,
-    @"index.side_base_start_mismatch": SidePrefix,
-    @"index.side_line_geometry_invalid": SideGeometry,
-    @"index.side_first_offset_mismatch": FirstOffset,
-    @"index.side_line_order_invalid": LineOrder,
-    @"index.side_sequence_length_mismatch": LengthMismatch,
+    @"index.side_table_invalid": struct { entry: u64 },
     @"index.older_than_source": IndexAge,
+    @"index.source_mtime_in_future": FutureSource,
     @"index.source_size_mismatch": SourceSize,
     @"index.source_mtime_mismatch": SourceTime,
+    @"pair.header_mismatch": void,
+    @"pair.section_mismatch": struct { section: Section },
     @"pair.region_length_mismatch": RegionMismatch,
     @"pair.total_length_mismatch": TotalMismatch,
     @"pair.record_missing_from_index": void,
@@ -562,6 +532,7 @@ pub const Details = union(enum(u8)) {
     @"pair.side_table_mismatch": SideTableMismatch,
     @"request.no_regions": struct { request_source: enum { positional, names, bed } },
     @"request.sequence_not_found": MissingSequence,
+    @"request.commas_in_region": struct { region: ?Preview = null },
     @"request.start_before_one": struct { start: u64, coordinate_system: CoordinateSystem },
     @"request.start_after_sequence": StartAfter,
     @"request.end_before_start": ReversedInterval,
@@ -569,6 +540,7 @@ pub const Details = union(enum(u8)) {
     @"request.ordinal_out_of_range": OrdinalRange,
     @"request.output_buffer_too_small": BufferShortfall,
     @"request.identifier_too_long": RequestIdentifier,
+    @"request.bed.not_tab_separated": void,
     @"request.bed.field_missing": MissingBedField,
     @"request.bed.invalid_coordinate": BedInteger,
     @"request.bed.coordinate_out_of_range": BedIntegerRange,
@@ -643,6 +615,13 @@ pub const Failure = struct {
         self.work_complete = false;
         self.complete = false;
         self.outputs = .{};
+    }
+
+    pub fn withdraw(self: *Failure, preview_len: u16) void {
+        self.has_primary = false;
+        self.secondary_len = 0;
+        self.secondary_truncated = false;
+        self.preview_len = preview_len;
     }
 
     pub fn retain(self: *Failure, bytes: []const u8, limit: u16) Preview {
@@ -792,14 +771,15 @@ pub fn retainReaderCause(failure: *Failure, reader: *const std.Io.File.Reader) v
 
 pub fn registerTemporaryPath(failure: *Failure, role: SourceId, directory: []const u8, name: []const u8) void {
     if (failure.sources.get(role) != null) return;
-    var prefix: [64]u8 = undefined;
-    var retained: usize = 0;
-    for ([_][]const u8{ directory, "/", name }) |part| {
-        const n = @min(part.len, prefix.len - retained);
-        @memcpy(prefix[retained..][0..n], part[0..n]);
-        retained += n;
+    var end: [64]u8 = undefined;
+    var start = end.len;
+    for ([_][]const u8{ name, "/", directory }) |part| {
+        const n = @min(part.len, start);
+        start -= n;
+        @memcpy(end[start..][0..n], part[part.len - n ..]);
     }
-    failure.sources.set(role, .{ .label = .{ .retained = failure.retainPrefix(prefix[0..retained], .{ .exact = directory.len + 1 + name.len }, 64) }, .kind = .path });
+    const kept = end[@max(start, end.len -| (PREVIEW_BYTES - failure.preview_len))..];
+    failure.sources.set(role, .{ .label = .{ .retained = failure.retainPrefix(kept, .{ .exact = directory.len + 1 + name.len }, end.len) }, .kind = .path });
 }
 
 pub fn discardStaged(file: *std.Io.File.Atomic, io: std.Io, failure: ?*Failure, owner: SourceId) void {
@@ -883,9 +863,12 @@ fn describeCode(code: Code) Metadata {
         .@"input.unsupported_format" => describe(code, .structure, .failure, .none, .correct_data, error.InvalidFasta),
         .@"fasta.no_records" => describe(code, .structure, .finding, .file, .correct_data, error.InvalidFasta),
         .@"fasta.content_before_header" => describe(code, .structure, .finding, .line, .correct_data, error.InvalidFasta),
+        .@"fasta.leading_comment" => warning(code, .structure, .line),
+        .@"fasta.comment_line" => describe(code, .structure, .finding, .line, .correct_data, error.InvalidFasta),
         .@"fasta.header_control_byte" => describe(code, .structure, .finding, .byte, .correct_data, error.InvalidFasta),
         .@"fasta.sequence_control_byte" => describe(code, .structure, .finding, .byte, .correct_data, error.InvalidFasta),
         .@"fasta.sequence_header_marker" => warning(code, .structure, .byte),
+        .@"fasta.sequence_comment_marker" => warning(code, .structure, .byte),
         .@"fasta.empty_record" => warning(code, .structure, .record),
         .@"fasta.empty_identifier" => describe(code, .identifiers, .finding, .record, .correct_data, error.InvalidFasta),
         .@"fasta.duplicate_identifier" => describe(code, .identifiers, .finding, .record, .correct_data, error.InvalidFasta),
@@ -904,38 +887,28 @@ fn describeCode(code: Code) Metadata {
         .@"index.identifier_too_long" => describe(code, .index_compatibility, .finding, .record, .correct_data, error.InvalidIndex),
         .@"index.sequence_line_too_long" => describe(code, .index_compatibility, .finding, .line, .correct_data, error.InvalidIndex),
         .@"index.record_count_limit_exceeded" => describe(code, .index_compatibility, .finding, .file, .correct_data, error.InvalidIndex),
-        .@"index.side_table_offset_limit_exceeded" => describe(code, .index_compatibility, .finding, .record, .correct_data, error.InvalidIndex),
         .@"index.source_timestamp_out_of_range" => describe(code, .index_compatibility, .finding, .file, .check_source, error.InvalidIndex),
         .@"index.nonuniform_fai" => describe(code, .index_compatibility, .finding, .record, .select_index_format, error.InvalidIndex),
-        .@"index.not_found" => describe(code, .index_integrity, .failure, .none, .rebuild_index, error.InvalidIndex),
+        .@"index.not_found" => describe(code, .index_integrity, .failure, .none, .make_index, error.InvalidIndex),
         .@"index.no_records" => describe(code, .index_integrity, .finding, .file, .rebuild_index, error.InvalidIndex),
         .@"index.invalid_magic" => describe(code, .index_integrity, .finding, .file, .rebuild_index, error.InvalidIndex),
         .@"index.unsupported_version" => describe(code, .index_integrity, .finding, .file, .rebuild_index, error.InvalidIndex),
         .@"index.truncated" => describe(code, .index_integrity, .finding, .file, .rebuild_index, error.InvalidIndex),
-        .@"index.name_footer_missing" => describe(code, .index_integrity, .finding, .file, .rebuild_index, error.InvalidIndex),
-        .@"index.name_table_invalid" => describe(code, .index_integrity, .finding, .file, .rebuild_index, error.InvalidIndex),
-        .@"index.name_blob_out_of_bounds" => describe(code, .index_integrity, .finding, .file, .rebuild_index, error.InvalidIndex),
-        .@"index.name_out_of_bounds" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
+        .@"index.checksum_mismatch" => describe(code, .index_integrity, .finding, .file, .rebuild_index, error.InvalidIndex),
         .@"index.zero_sequence_length" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
         .@"index.invalid_line_geometry" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
         .@"index.sequence_offset_out_of_bounds" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
         .@"index.sequence_span_out_of_bounds" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
-        .@"index.arithmetic_overflow" => describe(code, .index_integrity, .finding, .field, .rebuild_index, error.InvalidIndex),
         .@"index.fai.field_missing" => describe(code, .index_integrity, .finding, .field, .rebuild_index, error.InvalidIndex),
         .@"index.fai.invalid_integer" => describe(code, .index_integrity, .finding, .field, .rebuild_index, error.InvalidIndex),
         .@"index.fai.integer_out_of_range" => describe(code, .index_integrity, .finding, .field, .rebuild_index, error.InvalidIndex),
-        .@"index.side_table_offset_out_of_bounds" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
-        .@"index.side_table_misaligned" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
-        .@"index.side_table_empty" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
-        .@"index.side_table_order_invalid" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
-        .@"index.side_base_start_mismatch" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
-        .@"index.side_line_geometry_invalid" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
-        .@"index.side_first_offset_mismatch" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
-        .@"index.side_line_order_invalid" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
-        .@"index.side_sequence_length_mismatch" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
+        .@"index.side_table_invalid" => describe(code, .index_integrity, .finding, .record, .rebuild_index, error.InvalidIndex),
         .@"index.older_than_source" => describe(code, .index_match, .finding, .file, .rebuild_index, error.InvalidIndex),
+        .@"index.source_mtime_in_future" => describe(code, .index_match, .finding, .file, .check_source, error.InvalidIndex),
         .@"index.source_size_mismatch" => describe(code, .index_match, .finding, .file, .rebuild_index, error.InvalidIndex),
         .@"index.source_mtime_mismatch" => describe(code, .index_match, .finding, .file, .rebuild_index, error.InvalidIndex),
+        .@"pair.header_mismatch" => describe(code, .index_match, .finding, .record, .rebuild_index, error.InvalidIndex),
+        .@"pair.section_mismatch" => describe(code, .index_match, .finding, .file, .rebuild_index, error.InvalidIndex),
         .@"pair.region_length_mismatch" => describe(code, .index_match, .finding, .record, .rebuild_index, error.InvalidIndex),
         .@"pair.total_length_mismatch" => describe(code, .index_match, .finding, .file, .rebuild_index, error.InvalidIndex),
         .@"pair.record_missing_from_index" => describe(code, .index_match, .finding, .record, .rebuild_index, error.InvalidIndex),
@@ -946,6 +919,7 @@ fn describeCode(code: Code) Metadata {
         .@"pair.side_table_mismatch" => describe(code, .index_match, .finding, .record, .rebuild_index, error.InvalidIndex),
         .@"request.no_regions" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.sequence_not_found" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
+        .@"request.commas_in_region" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.start_before_one" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.start_after_sequence" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.end_before_start" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
@@ -953,6 +927,7 @@ fn describeCode(code: Code) Metadata {
         .@"request.ordinal_out_of_range" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.output_buffer_too_small" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.identifier_too_long" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
+        .@"request.bed.not_tab_separated" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.bed.field_missing" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.bed.invalid_coordinate" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),
         .@"request.bed.coordinate_out_of_range" => describe(code, .requests, .failure, .none, .correct_request, error.InvalidRequest),

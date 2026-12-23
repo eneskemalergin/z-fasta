@@ -5,11 +5,11 @@ Every command, option, and exit status on one page. The command pages explain th
 ```text
 z-fasta index    [--emit-fai] FASTA
 z-fasta get      FASTA [options] REGION...  |  --names FILE  |  --bed FILE
-z-fasta stats    FASTA
+z-fasta stats    [options] FASTA...
 z-fasta validate [options] FASTA
 ```
 
-Options may come before or after the FASTA. `-` reads standard input as the FASTA of `validate` and as the file of `--names` and `--bed`.
+Options may come before or after the FASTA. `-` reads standard input as the FASTA of `validate` and `stats`, and as the file of `--names` and `--bed`.
 
 ## index
 
@@ -26,7 +26,8 @@ Options may come before or after the FASTA. `-` reads standard input as the FAST
 | -------------------- | ---------------------------------------------- |
 | `chr1`               | the whole record                               |
 | `chr1:1000-2000`     | bases 1000 to 2000, both included              |
-| `chr1:1000-`         | base 1000 to the end                           |
+| `chr1:1000-`         | base 1000 to the end; `chr1:1000` is the same  |
+| `chr1:-2000`         | the first 2000 bases                           |
 | `--names FILE`       | one whole record per line of FILE              |
 | `--bed FILE`         | one interval per BED row, counted from 0       |
 
@@ -61,12 +62,19 @@ Options may come before or after the FASTA. `-` reads standard input as the FAST
 
 [Statistics](Statistics)
 
-- `z-fasta stats genome.fa` prints one report. It has no options of its own.
+`z-fasta stats genome.fa` prints one report, from the index beside the file or from the file itself. Several files give several reports.
+
+| Option            | Effect                                         |
+| ----------------- | ---------------------------------------------- |
+| `--table`         | one tab-separated row for each file            |
+| `--json`          | one JSON object for each file, on one line     |
+| `--genome-size N` | add NG50, NG90, and auNG for a genome of N     |
+| `--assembly`      | add gaps and contigs; 10 or more N are a gap   |
 
 ## Every command
 
 - `--error-format=text` (default) or `--error-format=json` sets how a failure is written to standard error. The `=` is required. [Error diagnostics](Error-Diagnostics) describes both.
-- `-h`, `--help` prints the built-in help.
+- `-h`, `--help` prints the built-in help, and after a command, as in `z-fasta get --help`, the help of that command.
 - `-V`, `--version` prints the version, and works only without a command or after `index`.
 
 ## Exit status

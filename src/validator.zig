@@ -1,13 +1,13 @@
 //! Validates FASTA for `z-fasta validate` in one streaming pass through a fixed buffer; `--fix`
-//! writes the repaired copy during the same pass. Rules follow `fasta.zig`; a line ends at LF or
-//! CRLF. Each finding code keeps an exact count, its affected records, and its first occurrence.
-//! Memory is the buffer, one identifier, and the duplicate-name set (a fingerprint and an offset
-//! per name on a file). The alphabet comes from the first 100,000 symbols unless set.
-//! `--fix` wraps at a fixed width, refuses content it cannot keep, and publishes atomically, from
-//! a regular file only if it is unchanged; after a failed `repair` the caller discards the output,
-//! and a failed `validate` reports what it examined. `--index` runs `index`'s scanner on the same
-//! windows and compares each record with the loaded index. `Pair` must not move once open, and
-//! the name set starts only once `Scan` has its final address, which its failures read.
+//! writes the repaired copy during the same pass. Rules follow `fasta.zig`, but in a record too a
+//! line that starts with `;` is a comment, unless a custom alphabet holds `;`. A line ends at LF or
+//! CRLF. Each code keeps an exact count, its records, and its first occurrence. The first 65,536
+//! names of a file are compared as they come; of more only the hashes are kept. If one repeats, or
+//! a name table differs, a second read compares the names behind it. A stream keeps every name.
+//! The alphabet comes from the first 100,000 symbols unless set. `--fix` refuses content it cannot
+//! keep and publishes atomically, from an unchanged file only; after a failed `repair` the caller
+//! discards the output. `--index` runs `index`'s scanner on the same windows and compares a `.zfi`
+//! in file order, a `.fai` by name. Neither `Pair` nor `Scan` may move once it is set up.
 
 const std = @import("std");
 
@@ -45,7 +45,7 @@ pub const Options = struct {
     producer_version: ?[]const u8 = null,
 };
 
-pub const NameSource = struct { io: std.Io, file: std.Io.File, size: u64 };
+pub const NameSource = struct { io: std.Io, file: std.Io.File, size: u64, environ: ?std.process.Environ = null };
 
 pub const Result = struct { status: u8 };
 
@@ -63,6 +63,7 @@ pub const Report = struct {
     invalid_symbols: [256]u64 = @splat(0),
     name_budget_stop: ?reporting.Validation.BudgetStop = null,
     index: ?reporting.Validation.IndexComparison = null,
+    copy: ?reporting.Validation.Copy = null,
 
     pub fn validation(self: *const Report, rules: Rules, strict: bool) reporting.Validation {
         return .{
@@ -78,6 +79,7 @@ pub const Report = struct {
             .invalid_symbols = &self.invalid_symbols,
             .name_budget_stop = self.name_budget_stop,
             .index = self.index,
+            .copy = self.copy,
         };
     }
 
@@ -99,7 +101,7 @@ pub const Report = struct {
     }
 };
 
-pub fn runValidate(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const u8, options: Options, failure: *diagnostics.Failure) diagnostics.Error!Result {
+pub fn runValidate(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, fasta_path: []const u8, options: Options, failure: *diagnostics.Failure) diagnostics.Error!Result {
     failure.reset(.validate);
     const from_stdin = std.mem.eql(u8, fasta_path, "-");
     failure.sources.set(.fasta, if (from_stdin) .{ .label = .{ .borrowed = "stdin" }, .kind = .stream } else .{ .label = .{ .borrowed = fasta_path }, .kind = .path });
@@ -139,7 +141,7 @@ pub fn runValidate(allocator: std.mem.Allocator, io: std.Io, fasta_path: []const
     const io_buf = buffers[READ_BUFFER_BYTES..];
     var reader = if (from_stdin) file.readerStreaming(io, io_buf) else file.reader(io, io_buf);
     const regular = if (before) |stat| stat.kind == .file else false;
-    const names: ?NameSource = if (regular) .{ .io = io, .file = file, .size = before.?.size } else null;
+    const names: ?NameSource = if (regular) .{ .io = io, .file = file, .size = before.?.size, .environ = environ } else null;
     const compared: ?*Pair = if (options.index != null) &pair else null;
     const scanned = if (rewrite) |*sink|
         repairInto(allocator, &reader.interface, read_buf, names, options.rules, sink, compared, report, failure)
@@ -181,13 +183,18 @@ const OUTPUT_BUFFER_BYTES = 64 * 1024;
 const FILE_IO_BUFFER_BYTES = 8 * 1024;
 const MAX_LINK_HOPS = 32;
 const UTF8_BOM = "\xEF\xBB\xBF";
+const COMPARED_NAMES = 64 * 1024;
+const HASHED_NAMES_BYTES = 10 * 1024 * 1024;
 
 const REPORT_CODES = [_]diagnostics.Code{
     .@"fasta.no_records",
     .@"fasta.content_before_header",
+    .@"fasta.leading_comment",
+    .@"fasta.comment_line",
     .@"fasta.header_control_byte",
     .@"fasta.sequence_control_byte",
     .@"fasta.sequence_header_marker",
+    .@"fasta.sequence_comment_marker",
     .@"fasta.empty_record",
     .@"fasta.empty_identifier",
     .@"fasta.duplicate_identifier",
@@ -201,6 +208,8 @@ const REPORT_CODES = [_]diagnostics.Code{
     .@"format.leading_bom",
     .@"format.missing_terminal_newline",
     .@"format.mixed_line_endings",
+    .@"pair.header_mismatch",
+    .@"pair.section_mismatch",
     .@"pair.record_missing_from_index",
     .@"pair.record_missing_from_fasta",
     .@"pair.sequence_length_mismatch",
@@ -317,9 +326,11 @@ fn fixBlocker(report: *const Report) ?FixBlocker {
     if (report.finding(.@"fasta.no_records").occurrences != 0) return .{ .blocker = .{ .no_records = {} }, .at = .{ .source = .fasta } };
     var best: ?FixBlocker = null;
     if (report.finding(.@"fasta.content_before_header").first) |first| keepEarliest(&best, .{ .content_before_header = first.details.@"fasta.content_before_header" }, first.at);
+    if (report.finding(.@"fasta.comment_line").first) |first| keepEarliest(&best, .{ .comment_line = {} }, first.at);
     if (report.finding(.@"fasta.header_control_byte").first) |first| keepEarliest(&best, .{ .header_control_byte = first.details.@"fasta.header_control_byte" }, first.at);
     if (report.finding(.@"fasta.sequence_control_byte").first) |first| keepEarliest(&best, .{ .sequence_control_byte = first.details.@"fasta.sequence_control_byte" }, first.at);
     if (report.finding(.@"fasta.sequence_header_marker").first) |first| keepEarliest(&best, .{ .sequence_header_marker = {} }, first.at);
+    if (report.finding(.@"fasta.sequence_comment_marker").first) |first| keepEarliest(&best, .{ .sequence_comment_marker = {} }, first.at);
     return best;
 }
 
@@ -379,7 +390,14 @@ const Rewrite = struct {
         self.column = 0;
     }
 
-    fn write(self: *Rewrite, bytes: []const u8) std.Io.Writer.Error!void {
+    inline fn write(self: *Rewrite, bytes: []const u8) std.Io.Writer.Error!void {
+        const room = self.writer.unusedCapacitySlice();
+        if (bytes.len > room.len) return self.writeAcross(bytes);
+        @memcpy(room[0..bytes.len], bytes);
+        self.writer.advance(bytes.len);
+    }
+
+    fn writeAcross(self: *Rewrite, bytes: []const u8) std.Io.Writer.Error!void {
         var rest = bytes;
         while (rest.len != 0) {
             var room = self.writer.unusedCapacitySlice();
@@ -397,6 +415,7 @@ const Rewrite = struct {
 };
 
 fn repairInto(allocator: std.mem.Allocator, source: *std.Io.Reader, buffer: []u8, names: ?NameSource, rules: Rules, sink: *Rewrite, pair: ?*Pair, report: *Report, failure: *diagnostics.Failure) diagnostics.Error!void {
+    errdefer report.copy = null;
     try scan(allocator, source, buffer, names, rules, sink, pair, report, failure);
     if (fixBlocker(report)) |blocker| return failure.fail(.{ .details = .{ .@"repair.blocked" = .{ .blocker = blocker.blocker, .repair_policy = .preserve_symbols } }, .stage = .scan, .at = blocker.at });
     sink.finish() catch |err| return failure.fail(.{ .details = .{ .@"io.write_failed" = {} }, .stage = .write, .at = .{ .source = .output }, .cause = .{ .zig = if (sink.file) |file| file.err orelse err else err } });
@@ -413,31 +432,38 @@ fn scan(allocator: std.mem.Allocator, source: *std.Io.Reader, buffer: []u8, name
     }
     const state = allocator.create(Scan) catch return failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = .validation_report, .requested_bytes = @sizeOf(Scan) } }, .stage = .allocate, .at = .{ .source = .fasta }, .cause = .{ .zig = error.OutOfMemory } });
     defer allocator.destroy(state);
-    state.* = .init(allocator, rules, report, rewrite, failure, names);
-    state.pair = pair;
-    state.startNames();
+    state.init(allocator, rules, report, rewrite, failure, names, pair, null);
     defer state.deinit();
-    while (true) {
-        const n = source.readSliceShort(buffer) catch |err| {
-            state.finish(.interrupted);
-            return failure.fail(.{ .details = diagnostics.readFailure(buffer.len, null), .stage = .read, .at = .{ .source = .fasta, .location = .{ .offset = state.offset } }, .cause = .{ .zig = err } });
-        };
-        if (n == 0) break;
-        if (state.offset == 0) if (diagnostics.compressedInput(buffer[0..n])) |found| {
-            state.finish(.interrupted);
-            return failure.fail(found);
-        };
-        state.feed(buffer[0..n]) catch |err| {
-            state.finish(.interrupted);
-            return err;
-        };
-        if (n < buffer.len) break;
+    try state.readAll(source, buffer);
+
+    var hashed = state.hashed orelse return;
+    state.hashed = null;
+    defer hashed.deinit();
+    const is_settled = pair == null or pair.?.name_table == null or (namesTellRepeats(report) and report.finding(.@"pair.section_mismatch").occurrences == 0);
+    if (state.names != .stopped and is_settled) return;
+    errdefer report.completion = .interrupted;
+    const repeated = hashed.findRepeated() catch |err| return state.hashingFailed(err);
+    if (repeated.len == 0) return;
+    var seen = std.DynamicBitSetUnmanaged.initEmpty(allocator, repeated.len) catch return state.outOfMemoryAt(.dedup_table, .{ .source = .fasta });
+    defer seen.deinit(allocator);
+
+    var second_pair: Pair = undefined;
+    if (pair) |first| {
+        first.freeNameTable();
+        try second_pair.open(allocator, first.io, first.fasta_path, first.selection, failure);
     }
-    state.end() catch |err| {
-        state.finish(.interrupted);
-        return err;
-    };
-    state.finish(.complete);
+    defer if (pair != null) second_pair.deinit();
+    const copy = report.copy;
+    var second_reader = names.?.file.reader(names.?.io, &.{});
+    state.deinit();
+    report.* = .{ .alphabet = alphabetPolicy(rules, 0, 0) };
+    state.init(allocator, rules, report, null, failure, names, if (pair != null) &second_pair else null, .{ .hashes = repeated, .seen = seen });
+    try state.readAll(&second_reader.interface, buffer);
+    report.copy = copy;
+}
+
+fn namesTellRepeats(report: *const Report) bool {
+    return report.finding(.@"fasta.duplicate_identifier").occurrences == 0 or report.finding(.@"fasta.empty_record").occurrences == 0;
 }
 
 const LineEnding = enum { lf, crlf };
@@ -470,10 +496,11 @@ const Record = struct {
     has_error: bool = false,
     has_warning: bool = false,
     duplicate: bool = false,
+    repeated_hash: ?usize = null,
 };
 
 const Line = struct {
-    kind: enum { start, preamble, header, sequence } = .start,
+    kind: enum { start, preamble, comment, header, sequence } = .start,
     start: u64 = 0,
     len: u64 = 0,
     content_at: ?u64 = null,
@@ -589,6 +616,8 @@ comptime {
 }
 const NO_ENTRY = std.math.maxInt(u32);
 
+const LineRun = index_format.LineRun;
+
 const Pair = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -597,16 +626,18 @@ const Pair = struct {
     selection: index_format.IndexSelection,
     stream: *index_format.EntryStream,
     head: ?*const index_format.EntryStream.Entry = null,
-    catalog: ?index_format.LoadedIndex = null,
+    name_table: ?index_format.NameTable.Digest = null,
     lookup: ?Lookup = null,
     scanner: fasta.RecordScannerWith(ScanDiag),
+    letters: ?*fasta.LetterCounter = null,
     fed: u64 = 0,
     taken_in_order: usize = 0,
     matched: u64 = 0,
     omitted: u64 = 0,
+    has_unnamed: bool = false,
 
     const Lookup = struct {
-        heads: std.StringHashMapUnmanaged(u32),
+        index: index_format.LoadedIndex,
         next: []u32,
         taken: std.DynamicBitSetUnmanaged,
     };
@@ -617,7 +648,15 @@ const Pair = struct {
         const stream = allocator.create(index_format.EntryStream) catch return failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = .reader_buffer, .requested_bytes = @sizeOf(index_format.EntryStream) } }, .stage = .allocate, .cause = .{ .zig = error.OutOfMemory } });
         errdefer allocator.destroy(stream);
         try stream.open(allocator, io, fasta_path, selection, failure);
-        const format: diagnostics.Format = if (stream.source == .zfi) .zfi else .fai;
+        errdefer stream.close();
+        const format: diagnostics.Format = if (stream.index.source == .zfi) .zfi else .fai;
+        const letters = if (format == .zfi) allocator.create(fasta.LetterCounter) catch return outOfMemory(failure, .zfi, .reader_buffer) else null;
+        errdefer if (letters) |counter| allocator.destroy(counter);
+        if (letters) |counter| counter.* = .{ .allocator = allocator, .n_runs = .empty };
+        const name_table = if (stream.recordCount()) |count|
+            index_format.NameTable.Digest.init(allocator, count) catch return outOfMemory(failure, .zfi, .name_map)
+        else
+            null;
         self.* = .{
             .allocator = allocator,
             .io = io,
@@ -625,32 +664,53 @@ const Pair = struct {
             .fasta_path = fasta_path,
             .selection = selection,
             .stream = stream,
-            .scanner = .{ .allocator = allocator, .collect_side_tables = format == .zfi, .skip_long_names = true, .diag = .{ .failure = failure, .format = format } },
+            .name_table = name_table,
+            .letters = letters,
+            .scanner = .{ .allocator = allocator, .collect_side_tables = format == .zfi, .letters = letters, .skip_long_names = true, .diag = .{ .failure = failure, .format = format } },
         };
     }
 
+    fn outOfMemory(failure: *diagnostics.Failure, source_id: diagnostics.SourceId, role: diagnostics.AllocationRole) diagnostics.Error {
+        @branchHint(.cold);
+        return failure.fail(.{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = role } }, .stage = .allocate, .at = .{ .source = source_id }, .cause = .{ .zig = error.OutOfMemory } });
+    }
+
+    fn freeNameTable(self: *Pair) void {
+        if (self.name_table) |*table| table.deinit(self.allocator);
+        self.name_table = null;
+    }
+
     fn deinit(self: *Pair) void {
+        self.freeNameTable();
+        if (self.letters) |letters| {
+            letters.deinit();
+            self.allocator.destroy(letters);
+        }
         self.stream.close();
         self.allocator.destroy(self.stream);
         self.scanner.name.deinit(self.allocator);
         self.scanner.side_table.deinit(self.allocator);
         if (self.lookup) |*lookup| {
-            lookup.heads.deinit(self.allocator);
             self.allocator.free(lookup.next);
             lookup.taken.deinit(self.allocator);
+            lookup.index.deinit();
         }
-        if (self.catalog) |*catalog| catalog.deinit();
     }
 
     fn entriesRead(self: *const Pair) u64 {
-        return if (self.catalog) |*catalog| catalog.records.len() else self.stream.ordinal;
+        return if (self.lookup) |*lookup| lookup.index.records.len() else self.stream.ordinal;
     }
 
     fn source(self: *const Pair) diagnostics.SourceId {
-        return if (self.stream.source == .zfi) .zfi else .fai;
+        return if (self.stream.index.source == .zfi) .zfi else .fai;
     }
 
-    fn associate(self: *Pair, name: []const u8, duplicate: bool) diagnostics.Error!Association {
+    fn associate(self: *Pair, name: []const u8, repeats: bool) diagnostics.Error!Association {
+        if (self.name_table) |*table| {
+            const entry = try self.stream.next() orelse return .missing;
+            table.take(name, repeats);
+            return .{ .entry = entry.record };
+        }
         if (self.lookup == null) {
             if (self.head == null) self.head = try self.stream.next();
             if (self.head) |head| {
@@ -660,57 +720,56 @@ const Pair = struct {
                     return .{ .entry = head.record };
                 }
             }
-            if (duplicate) return .omitted;
+            if (repeats) return .omitted;
             try self.buildLookup();
         }
-        const catalog = &self.catalog.?;
         const lookup = &self.lookup.?;
-        const head = lookup.heads.getPtr(name) orelse return .missing;
-        while (head.* != NO_ENTRY and lookup.taken.isSet(head.*)) head.* = lookup.next[head.*];
-        if (head.* == NO_ENTRY) return .omitted;
-        const entry = head.*;
+        const first = lookup.index.lookupName(name) orelse return .missing;
+        var entry: u32 = @intCast(first);
+        while (entry != NO_ENTRY and lookup.taken.isSet(entry)) entry = lookup.next[entry];
+        if (entry != first) lookup.next[first] = entry;
+        if (entry == NO_ENTRY) return .omitted;
         lookup.taken.set(entry);
-        head.* = lookup.next[entry];
-        return .{ .entry = catalog.records.get(entry) };
+        return .{ .entry = try lookup.index.checkedRecord(entry, self.failure) };
     }
 
     fn buildLookup(self: *Pair) diagnostics.Error!void {
-        self.catalog = try index_format.loadIndex(self.allocator, self.io, self.fasta_path, self.selection, .catalog, self.failure);
-        const catalog = &self.catalog.?;
-        const entries = catalog.records.len();
-        if (entries >= NO_ENTRY) return self.failure.fail(.{ .details = .{ .@"resource.capacity_limit_exceeded" = .{ .capacity_role = .name_map, .limit = NO_ENTRY - 1, .required = .{ .exact = entries } } }, .stage = .allocate, .at = .{ .source = self.source() } });
-        const oom = diagnostics.Diagnostic{ .details = .{ .@"resource.out_of_memory" = .{ .allocation_role = .name_map } }, .stage = .allocate, .at = .{ .source = self.source() }, .cause = .{ .zig = error.OutOfMemory } };
-        var lookup: Lookup = .{ .heads = .empty, .next = self.allocator.alloc(u32, entries) catch return self.failure.fail(oom), .taken = undefined };
-        errdefer self.allocator.free(lookup.next);
-        lookup.taken = std.DynamicBitSetUnmanaged.initEmpty(self.allocator, entries) catch return self.failure.fail(oom);
-        errdefer lookup.taken.deinit(self.allocator);
-        lookup.heads.ensureTotalCapacity(self.allocator, @intCast(entries)) catch return self.failure.fail(oom);
-        var entry = entries;
-        while (entry > 0) {
-            entry -= 1;
-            const slot = lookup.heads.getOrPutAssumeCapacity(catalog.recordName(entry).?);
-            lookup.next[entry] = if (slot.found_existing) slot.value_ptr.* else NO_ENTRY;
-            slot.value_ptr.* = @intCast(entry);
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const fai_path = switch (self.selection) {
+            .fai => |path| path,
+            else => std.fmt.bufPrint(&path_buffer, "{s}.fai", .{self.fasta_path}) catch return self.failure.fail(.{ .details = .{ .@"io.invalid_path" = .{ .reason = .too_long, .limit_bytes = path_buffer.len } }, .stage = .open, .at = .{ .source = .fai } }),
+        };
+        var index = try index_format.loadIndex(self.allocator, self.io, self.fasta_path, .{ .fai = fai_path }, .lookup_full_map, self.failure);
+        errdefer index.deinit();
+        const rows = index.records.len();
+        for (0..rows) |row| _ = try index.checkedRecord(row, self.failure);
+        const next = self.allocator.alloc(u32, rows) catch return outOfMemory(self.failure, .fai, .name_map);
+        errdefer self.allocator.free(next);
+        @memset(next, NO_ENTRY);
+        var row = rows;
+        while (row > 0) {
+            row -= 1;
+            const first = index.lookupName(try index.recordName(row, self.failure)).?;
+            if (first == row) continue;
+            next[row] = next[first];
+            next[first] = @intCast(row);
         }
-        lookup.taken.setRangeValue(.{ .start = 0, .end = self.taken_in_order }, true);
-        self.lookup = lookup;
-    }
-
-    fn sideTableDifference(self: *Pair, record: index_format.IndexRecord, observed: []const u8) diagnostics.Error!?diagnostics.SideTableMismatch {
-        const lines = (observed.len - @sizeOf(u64)) / @sizeOf(fasta.LineEntry);
-        const mapped: ?[]const index_format.SideTableLine = if (self.catalog) |*catalog| catalog.sideTableLines(record) else null;
-        const indexed: u64 = if (mapped) |table| table.len else try self.stream.sideLineCount(record);
-        for (0..@min(lines, indexed)) |k| {
-            const line = std.mem.bytesToValue(fasta.LineEntry, observed[@sizeOf(u64) + k * @sizeOf(fasta.LineEntry) ..][0..@sizeOf(fasta.LineEntry)]);
-            const entry = if (mapped) |table| table[k] else try self.stream.sideLine(record, k);
-            if (line.base_start != entry.base_start or line.byte_offset != entry.byte_offset or line.line_bytes != entry.line_bytes or line.line_bases != entry.line_bases) {
-                return .{ .indexed_lines = indexed, .observed_lines = lines, .line = k + 1 };
-            }
-        }
-        if (lines == indexed) return null;
-        return .{ .indexed_lines = indexed, .observed_lines = lines, .line = @min(lines, indexed) + 1 };
+        var taken = std.DynamicBitSetUnmanaged.initEmpty(self.allocator, rows) catch return outOfMemory(self.failure, .fai, .name_map);
+        taken.setRangeValue(.{ .start = 0, .end = self.taken_in_order }, true);
+        self.lookup = .{ .index = index, .next = next, .taken = taken };
     }
 };
+
+fn sideTableDifference(indexed: []const LineRun, observed: []const LineRun) ?diagnostics.SideTableMismatch {
+    const shared = @min(indexed.len, observed.len);
+    const same = for (indexed[0..shared], observed[0..shared], 0..) |a, b, i| {
+        if (!std.meta.eql(a, b)) break i;
+    } else shared;
+    if (same == indexed.len and same == observed.len) return null;
+    return .{ .indexed_entries = indexed.len, .observed_entries = observed.len, .entry = same + 1 };
+}
+
+const Repeated = struct { hashes: []const u64, seen: std.DynamicBitSetUnmanaged };
 
 const Scan = struct {
     allocator: std.mem.Allocator,
@@ -719,12 +778,15 @@ const Scan = struct {
     rewrite: ?*Rewrite,
     failure: *diagnostics.Failure,
     names: union(enum) { source: SourceNames, copied: PackedNames, stopped },
+    hashed: ?fasta.HashedNames = null,
+    repeated: ?Repeated = null,
     budget: ?NameBudget = null,
     name_buf: std.ArrayList(u8) = .empty,
     first_duplicate: ?[]u8 = null,
     pending_name: ?u32 = null,
     file: ?NameSource,
     classes: [256]u8,
+    semicolon_is_symbol: bool,
     fast_after_choice: FastSet,
     fast: FastSet = .none,
     chosen: ?u1 = null,
@@ -736,6 +798,7 @@ const Scan = struct {
     last_records: [REPORT_CODES.len]u64 = @splat(0),
     record: Record = .{},
     line: Line = .{},
+    copy: reporting.Validation.Copy = .{ .wrap_width = 0 },
     offset: u64 = 0,
     line_number: u64 = 1,
     origin: u64 = 0,
@@ -748,7 +811,7 @@ const Scan = struct {
     window: []const u8 = &.{},
     window_base: u64 = 0,
 
-    fn init(allocator: std.mem.Allocator, rules: Rules, report: *Report, rewrite: ?*Rewrite, failure: *diagnostics.Failure, file: ?NameSource) Scan {
+    fn init(self: *Scan, allocator: std.mem.Allocator, rules: Rules, report: *Report, rewrite: ?*Rewrite, failure: *diagnostics.Failure, file: ?NameSource, pair: ?*Pair, repeated: ?Repeated) void {
         const alphabets: [2][256]bool = if (rules.custom_alphabet) |custom|
             .{ buildAlphabet(custom), buildAlphabet(custom) }
         else switch (rules.alphabet) {
@@ -758,19 +821,22 @@ const Scan = struct {
             .protein => .{ buildAlphabet(fasta.PROTEIN_SYMBOLS), buildAlphabet(fasta.PROTEIN_SYMBOLS) },
             .any => .{ @splat(true), @splat(true) },
         };
+        const semicolon_is_symbol = if (rules.custom_alphabet) |custom| std.mem.findScalar(u8, custom, ';') != null else false;
         var classes: [256]u8 = undefined;
         for (&classes, 0..) |*class, index| {
             const byte: u8 = @intCast(index);
             class.* = if (byte == ' ' or byte == '\t') WHITESPACE else if (byte < ' ') CONTROL else @as(u8, @intFromBool(!alphabets[0][index])) | @as(u8, @intFromBool(!alphabets[1][index])) << 1;
-            if (byte == '>') class.* |= MARKER;
+            if (byte == '>' or (byte == ';' and !semicolon_is_symbol)) class.* |= MARKER;
         }
-        var self = Scan{
+        self.* = .{
             .allocator = allocator,
             .rules = rules,
             .report = report,
             .rewrite = rewrite,
             .failure = failure,
             .file = file,
+            .pair = pair,
+            .repeated = repeated,
             .classes = classes,
             .fast_after_choice = if (rules.custom_alphabet != null) .none else switch (rules.alphabet) {
                 .auto => .plain_nucleotides,
@@ -781,21 +847,42 @@ const Scan = struct {
             },
             .names = .stopped,
             .budget = if (rules.max_name_bytes) |limit| .{ .child = allocator, .limit = limit } else null,
+            .semicolon_is_symbol = semicolon_is_symbol,
         };
         if (rules.custom_alphabet != null or rules.alphabet != .auto) self.chooseAlphabet(0);
-        return self;
+        self.startNames();
     }
 
     fn startNames(self: *Scan) void {
         const names_allocator = if (self.budget) |*budget| budget.allocator() else self.allocator;
         const diag = ScanDiag{ .failure = self.failure, .scan = self, .budget = if (self.budget) |*budget| budget else null };
-        self.names = if (self.file) |source| .{ .source = SourceNames.init(names_allocator, diag, source.io, source.file, source.size) } else .{ .copied = PackedNames.init(names_allocator, diag) };
+        const source = self.file orelse {
+            self.names = .{ .copied = PackedNames.init(names_allocator, diag) };
+            return;
+        };
+        self.names = .{ .source = SourceNames.init(names_allocator, diag, source.io, source.file, source.size) };
+        if (self.repeated != null or (self.rules.max_name_bytes orelse HASHED_NAMES_BYTES) < HASHED_NAMES_BYTES) return;
+        self.hashed = .{ .allocator = self.allocator, .io = source.io, .environ = source.environ, .failure = self.failure };
     }
 
     fn deinit(self: *Scan) void {
         self.stopNames();
+        if (self.hashed) |*hashed| hashed.deinit();
         self.name_buf.deinit(self.allocator);
         if (self.first_duplicate) |name| self.allocator.free(name);
+    }
+
+    fn readAll(self: *Scan, source: *std.Io.Reader, buffer: []u8) diagnostics.Error!void {
+        errdefer self.finish(.interrupted);
+        while (true) {
+            const n = source.readSliceShort(buffer) catch |err| return self.failure.fail(.{ .details = diagnostics.readFailure(buffer.len, null), .stage = .read, .at = .{ .source = .fasta, .location = .{ .offset = self.offset } }, .cause = .{ .zig = err } });
+            if (n == 0) break;
+            if (self.offset == 0) if (diagnostics.compressedInput(buffer[0..n])) |found| return self.failure.fail(found);
+            try self.feed(buffer[0..n]);
+            if (n < buffer.len) break;
+        }
+        try self.end();
+        self.finish(.complete);
     }
 
     fn feed(self: *Scan, data: []const u8) diagnostics.Error!void {
@@ -861,6 +948,11 @@ const Scan = struct {
         invalid.first = self.candidates[chosen].first;
         if (invalid.first) |*first| first.details.@"sequence.invalid_symbol".policy = report.alphabet;
         report.records_with_errors = self.candidates[chosen].records_with_errors;
+        if (self.rewrite) |sink| if (completion == .complete) {
+            self.copy.wrap_width = sink.width;
+            self.copy.byte_order_mark_removed = report.finding(.@"format.leading_bom").occurrences != 0;
+            report.copy = self.copy;
+        };
         if (self.pair) |pair| report.index = .{ .format = pair.scanner.diag.format, .entries = pair.entriesRead(), .matched = pair.matched, .omitted_duplicates = pair.omitted };
     }
 
@@ -890,17 +982,21 @@ const Scan = struct {
                     i += 1;
                     continue;
                 }
-                if (self.record.ordinal == 0) {
-                    self.line = .{ .kind = .preamble, .start = at };
-                } else {
+                const kind: @FieldType(Line, "kind") = if (data[i] == ';' and (!self.semicolon_is_symbol or self.record.ordinal == 0)) .comment else if (self.record.ordinal == 0) .preamble else .sequence;
+                if (kind == .sequence and self.mayBePlain(data[i])) {
                     const lines = self.denseLines(data, i);
                     if (lines != 0) {
                         try self.takeDenseLines(data[i..], at, lines);
                         i += lines * @as(usize, @intCast(self.record.width.? + self.endingBytes()));
                         continue;
                     }
-                    self.line = .{ .kind = .sequence, .start = at };
+                    const taken = try self.takePlainLines(data[i..], at);
+                    if (taken != 0) {
+                        i += taken;
+                        continue;
+                    }
                 }
+                self.line = .{ .kind = kind, .start = at };
             }
             const lf = std.mem.indexOfScalarPos(u8, data, i, '\n') orelse data.len;
             if (lf == data.len) {
@@ -927,10 +1023,14 @@ const Scan = struct {
         };
     }
 
+    fn mayBePlain(self: *const Scan, first_byte: u8) bool {
+        if (self.fast == .none or first_byte == '\n') return false;
+        return if (self.record.last_line) |last| last.dense else true;
+    }
+
     fn denseLines(self: *Scan, data: []const u8, i: usize) usize {
-        if (self.fast == .none) return 0;
         const last = self.record.last_line orelse return 0;
-        if (!last.dense or last.ending == null) return 0;
+        if (last.ending == null) return 0;
         const width = self.record.width orelse last.symbols;
         if (last.symbols != width or width == 0) return 0;
         const line_bytes = width + self.endingBytes();
@@ -941,7 +1041,7 @@ const Scan = struct {
             .plain_dna => fasta.countDenseLines(fasta.PlainDna, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
             .plain_rna => fasta.countDenseLines(fasta.PlainRna, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
             .protein => fasta.countDenseLines(fasta.ProteinSymbols, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
-            .any => fasta.countDenseLines(fasta.Bases, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
+            .any => fasta.countDenseLines(fasta.UnmarkedBases, data, i, @intCast(width), @intCast(line_bytes), self.dense_block_lines),
         };
         self.dense_block_lines = run.block_lines;
         return run.lines;
@@ -952,7 +1052,10 @@ const Scan = struct {
         self.record.width = width;
         const symbols_per_line: usize = @intCast(width);
         const line_bytes: usize = symbols_per_line + @as(usize, @intCast(self.endingBytes()));
-        if (self.rewrite) |sink| sink.wholeLines(data, symbols_per_line, line_bytes, lines) catch |err| return self.writeFailed(err);
+        if (self.rewrite) |sink| {
+            sink.wholeLines(data, symbols_per_line, line_bytes, lines) catch |err| return self.writeFailed(err);
+            if (self.record.last_line.?.ending == .crlf) self.copy.crlf_lines_changed += lines;
+        }
         const symbols = width * lines;
         self.record.symbols += symbols;
         self.report.examined.symbols += symbols;
@@ -970,6 +1073,52 @@ const Scan = struct {
         self.report.examined.bytes = self.origin;
     }
 
+    fn takePlainLines(self: *Scan, data: []const u8, at: u64) diagnostics.Error!usize {
+        const ending = self.first_ending orelse return 0;
+        var taken: usize = 0;
+        var symbols: u64 = 0;
+        while (taken < data.len) {
+            const stop = self.firstNotPlain(data, taken);
+            const line_feed = stop + @intFromBool(ending == .crlf);
+            if (stop == taken or line_feed >= data.len or data[line_feed] != '\n' or (ending == .crlf and data[stop] != '\r')) break;
+            const line = SymbolLine{ .symbols = stop - taken, .start = .{ .offset = at + taken, .line = self.line_number, .column = 1 }, .dense = true, .ending = ending };
+            if (self.record.last_line) |previous| self.checkWidth(previous);
+            if (self.rewrite) |sink| {
+                sink.symbols(data[taken..stop]) catch |err| return self.writeFailed(err);
+                self.copy.crlf_lines_changed += @intFromBool(ending == .crlf);
+            }
+            self.record.last_line = line;
+            self.line_number += 1;
+            self.report.examined.lines += 1;
+            symbols += line.symbols;
+            taken = line_feed + 1;
+            if (line.symbols == self.record.width) break;
+        }
+        if (taken == 0) return 0;
+        self.record.symbols += symbols;
+        self.report.examined.symbols += symbols;
+        self.origin = at + taken;
+        self.report.examined.bytes = self.origin;
+        return taken;
+    }
+
+    fn firstNotPlain(self: *const Scan, data: []const u8, start: usize) usize {
+        return switch (self.fast) {
+            .none => unreachable,
+            .plain_nucleotides => fasta.PlainNucleotides.firstOutside(fasta.DENSE_VECTOR_LEN, data, start),
+            .plain_dna => fasta.PlainDna.firstOutside(fasta.DENSE_VECTOR_LEN, data, start),
+            .plain_rna => fasta.PlainRna.firstOutside(fasta.DENSE_VECTOR_LEN, data, start),
+            .protein => fasta.ProteinSymbols.firstOutside(fasta.DENSE_VECTOR_LEN, data, start),
+            .any => fasta.UnmarkedBases.firstOutside(fasta.DENSE_VECTOR_LEN, data, start),
+        };
+    }
+
+    fn checkWidth(self: *Scan, previous: SymbolLine) void {
+        const width = self.record.width orelse previous.symbols;
+        self.record.width = width;
+        if (previous.symbols != width) self.reportWrapping(width, previous);
+    }
+
     fn startHeader(self: *Scan, at: u64) diagnostics.Error!void {
         try self.checkPendingDuplicate();
         try self.advancePair(at + 1);
@@ -985,6 +1134,7 @@ const Scan = struct {
     fn content(self: *Scan, bytes: []const u8, at: u64) diagnostics.Error!void {
         switch (self.line.kind) {
             .start => unreachable,
+            .comment => try self.copyComment(bytes),
             .preamble => {
                 if (self.line.content_at == null) {
                     for (bytes, 0..) |byte, index| {
@@ -1009,12 +1159,12 @@ const Scan = struct {
             self.line.identifier_bytes += stop;
             if (stop < bytes.len) self.line.in_identifier = false;
         }
-        for (bytes, 0..) |byte, index| {
+        if (fasta.hasControlInHeader(bytes)) for (bytes, 0..) |byte, index| {
             if (byte < ' ' and byte != '\t') {
                 if (self.line.first_control == null) self.line.first_control = .{ .byte = byte, .index = self.line.len + index };
                 self.line.controls += 1;
             }
-        }
+        };
         if (self.rewrite) |sink| sink.header(bytes) catch |err| return self.writeFailed(err);
     }
 
@@ -1026,7 +1176,7 @@ const Scan = struct {
             .plain_dna => !fasta.PlainDna.anyOutside(fasta.DENSE_VECTOR_LEN, bytes),
             .plain_rna => !fasta.PlainRna.anyOutside(fasta.DENSE_VECTOR_LEN, bytes),
             .protein => !fasta.ProteinSymbols.anyOutside(fasta.DENSE_VECTOR_LEN, bytes),
-            .any => !fasta.Bases.anyOutside(fasta.DENSE_VECTOR_LEN, bytes) and std.mem.findScalar(u8, bytes, '>') == null,
+            .any => !fasta.UnmarkedBases.anyOutside(fasta.DENSE_VECTOR_LEN, bytes),
         };
         if (all_fast) {
             self.line.symbols += bytes.len;
@@ -1066,7 +1216,8 @@ const Scan = struct {
     fn countMarkers(self: *Scan, bytes: []const u8, at: u64) void {
         @branchHint(.cold);
         for (bytes, 0..) |byte, index| {
-            if (byte == '>') self.count(.{ .@"fasta.sequence_header_marker" = {} }, self.recordAt(at + index));
+            if (self.classes[byte] & MARKER == 0) continue;
+            self.count(if (byte == '>') .{ .@"fasta.sequence_header_marker" = {} } else .{ .@"fasta.sequence_comment_marker" = {} }, self.recordAt(at + index));
         }
     }
 
@@ -1127,9 +1278,11 @@ const Scan = struct {
             .preamble => if (self.line.content_at) |index| {
                 self.count(.{ .@"fasta.content_before_header" = .{ .content_bytes = .{ .exact = self.line.len } } }, self.fileAt(self.line.start + index));
             },
+            .comment => try self.endComment(),
             .header => try self.endHeader(),
             .sequence => self.endSequenceLine(ending),
         }
+        if (self.rewrite != null) self.countCopiedLine(ending);
         self.report.examined.lines += 1;
         if (ending) |kind| {
             self.line_number += 1;
@@ -1137,6 +1290,29 @@ const Scan = struct {
             self.report.examined.bytes = self.origin;
         } else self.report.examined.bytes = at;
         self.line = .{};
+    }
+
+    fn copyComment(self: *Scan, bytes: []const u8) diagnostics.Error!void {
+        @branchHint(.cold);
+        if (self.record.ordinal != 0) return;
+        if (self.rewrite) |sink| sink.write(bytes) catch |err| return self.writeFailed(err);
+    }
+
+    fn endComment(self: *Scan) diagnostics.Error!void {
+        @branchHint(.cold);
+        const above = self.record.ordinal == 0;
+        if (above) self.count(.{ .@"fasta.leading_comment" = {} }, self.fileAt(self.line.start)) else self.count(.{ .@"fasta.comment_line" = {} }, self.recordAt(self.line.start));
+        try self.copyComment("\n");
+    }
+
+    fn countCopiedLine(self: *Scan, ending: ?LineEnding) void {
+        if (self.line.kind != .header and self.line.kind != .comment and self.line.symbols == 0) {
+            self.copy.blank_lines_removed += 1;
+            return;
+        }
+        if (self.line.whitespace != 0) self.copy.lines_stripped_of_whitespace += 1;
+        if (ending == null) self.copy.final_newline_added = true;
+        if (ending == .crlf) self.copy.crlf_lines_changed += 1;
     }
 
     fn endHeader(self: *Scan) diagnostics.Error!void {
@@ -1148,11 +1324,7 @@ const Scan = struct {
             self.count(.{ .@"fasta.empty_identifier" = {} }, self.recordAt(start + 1));
         } else if (self.line.identifier_bytes > MAX_INDEX_NAME_BYTES) {
             self.count(.{ .@"fasta.identifier_too_long" = .{ .observed_bytes = self.line.identifier_bytes, .limit_bytes = MAX_INDEX_NAME_BYTES } }, self.recordAt(start + 1));
-        } else switch (self.names) {
-            .stopped => {},
-            .source => |*set| self.pending_name = set.prefetch(identifier),
-            .copied => self.pending_name = 0,
-        }
+        } else try self.takeName(identifier);
         if (self.line.first_control) |control| {
             self.countMany(.{ .@"fasta.header_control_byte" = .{ .byte = control.byte, .grammar = .controls_except_tab } }, self.recordAt(start + 1 + control.index), self.line.controls);
         }
@@ -1161,6 +1333,30 @@ const Scan = struct {
             if (!matchesSchema(self.rules.schema, identifier)) self.count(.{ .@"header.convention_mismatch" = .{ .convention = selected } }, self.inRecord(self.record.header));
         }
         if (self.rewrite) |sink| sink.endHeader() catch |err| return self.writeFailed(err);
+    }
+
+    fn takeName(self: *Scan, identifier: []const u8) diagnostics.Error!void {
+        const hash = index_format.NameTable.hash(identifier);
+        if (self.hashed) |*hashed| {
+            if (hashed.hashes.items.len == COMPARED_NAMES) self.stopNames();
+            hashed.add(hash) catch |err| return self.hashingFailed(err);
+        }
+        if (self.repeated) |repeated| self.record.repeated_hash = std.sort.binarySearch(u64, repeated.hashes, hash, orderOf) orelse return;
+        switch (self.names) {
+            .stopped => {},
+            .source => |*set| self.pending_name = set.prefetch(hash),
+            .copied => self.pending_name = 0,
+        }
+    }
+
+    fn orderOf(wanted: u64, hash: u64) std.math.Order {
+        return std.math.order(wanted, hash);
+    }
+
+    fn hashingFailed(self: *Scan, err: anyerror) diagnostics.Error {
+        @branchHint(.cold);
+        if (err == error.OutOfMemory) return self.outOfMemoryAt(.dedup_table, self.inRecord(self.record.header));
+        return self.failure.fail(.{ .details = diagnostics.readFailure(fasta.HashedNames.MOST_IN_MEMORY * @sizeOf(u64), null), .stage = .read, .at = .{ .source = .name_spool }, .cause = .{ .zig = err } });
     }
 
     fn stopNames(self: *Scan) void {
@@ -1206,11 +1402,7 @@ const Scan = struct {
         if (line.whitespace != 0) self.count(.{ .@"format.sequence_whitespace" = .{ .whitespace_bytes = line.whitespace } }, self.recordAt(line.start + line.first_whitespace));
         if (line.symbols == 0) return;
         self.record.symbols += line.symbols;
-        if (self.record.last_line) |previous| {
-            const width = self.record.width orelse previous.symbols;
-            self.record.width = width;
-            if (previous.symbols != width) self.reportWrapping(width, previous);
-        }
+        if (self.record.last_line) |previous| self.checkWidth(previous);
         self.record.last_line = .{ .symbols = line.symbols, .start = self.position(line.start), .dense = line.dense and line.symbols == line.len, .ending = ending };
     }
 
@@ -1226,6 +1418,10 @@ const Scan = struct {
         if (record.last_line) |last| {
             if (record.width) |width| {
                 if (last.symbols > width) self.reportWrapping(width, last);
+            }
+            if (self.rewrite) |sink| {
+                const keeps_lines = if (record.width) |width| width == sink.width and !record.wrapping_reported else last.symbols <= sink.width;
+                if (!keeps_lines) self.copy.records_rewrapped += 1;
             }
         }
         if (record.symbols == 0) self.count(.{ .@"fasta.empty_record" = {} }, self.inRecord(record.header));
@@ -1321,32 +1517,51 @@ const Scan = struct {
     fn finishPair(self: *Scan) diagnostics.Error!void {
         const pair = self.pair orelse return;
         if (pair.scanner.active) pair.scanner.emitRecord(self, compareRecord) catch |err| return self.pairFailed(err);
-        if (pair.catalog) |*catalog| {
-            const lookup = &pair.lookup.?;
-            for (0..catalog.records.len()) |entry| {
+        if (pair.lookup) |*lookup| {
+            for (0..lookup.index.records.len()) |entry| {
                 if (lookup.taken.isSet(entry)) continue;
-                const offset = if (pair.source() == .zfi) @sizeOf(index_format.ZfiHeader) + entry * index_format.ZFI_INDEX_RECORD_BYTES else catalog.records.get(entry).name_offset;
-                self.countMissingEntry(offset, entry + 1, catalog.recordName(entry).?);
+                const record = try lookup.index.checkedRecord(entry, pair.failure);
+                self.countMissingEntry(record.name_offset, entry + 1, try lookup.index.recordName(entry, pair.failure));
             }
             return;
         }
         if (pair.head) |head| self.countMissingEntry(head.offset, head.ordinal, head.name);
         pair.head = null;
         while (try pair.stream.next()) |entry| self.countMissingEntry(entry.offset, entry.ordinal, entry.name);
+        if (pair.name_table) |*table| {
+            if (pair.matched != pair.stream.recordCount().? or self.report.finding(.@"pair.record_missing_from_index").occurrences != 0) return;
+            var letters = index_format.EncodedLetters{};
+            letters.encode(pair.letters.?.finish());
+            const n_runs = if (pair.letters.?.n_runs) |runs| std.mem.sliceAsBytes(runs.items) else null;
+            const knows_repeats = self.hashed != null or self.repeated != null or (self.report.name_budget_stop == null and namesTellRepeats(self.report));
+            if (knows_repeats) self.countSectionFinding(.name_table, try pair.stream.nameTableDifference(table));
+            self.countSectionFinding(.letters, try pair.stream.sectionDifference(.letters, letters.checkedBytes()));
+            self.countSectionFinding(.n_runs, try pair.stream.sectionDifference(.n_runs, n_runs));
+        }
+    }
+
+    fn countSectionFinding(self: *Scan, section: diagnostics.Section, difference: ?diagnostics.Reference) void {
+        if (difference) |at| self.countIndexFinding(.{ .@"pair.section_mismatch" = .{ .section = section } }, at, null);
     }
 
     fn countMissingEntry(self: *Scan, offset: u64, ordinal: u64, name: []const u8) void {
-        const finding = &self.report.findings[comptime reportSlot(.@"pair.record_missing_from_fasta")];
+        const at = diagnostics.Reference{ .source = self.pair.?.source(), .location = .{ .offset = offset }, .record = ordinal };
+        self.countIndexFinding(.{ .@"pair.record_missing_from_fasta" = {} }, at, if (self.pair.?.name_table == null) .init(name) else null);
+    }
+
+    fn countIndexFinding(self: *Scan, details: diagnostics.Details, at: diagnostics.Reference, identifier: ?reporting.Identifier) void {
+        const finding = &self.report.findings[REPORT_SLOTS[@intFromEnum(std.meta.activeTag(details))].?];
         finding.occurrences += 1;
-        finding.records += 1;
-        if (finding.first == null) finding.first = .{ .details = .{ .@"pair.record_missing_from_fasta" = {} }, .at = .{ .source = self.pair.?.source(), .location = .{ .offset = offset }, .record = ordinal }, .identifier = .init(name) };
+        if (at.record != null) finding.records += 1;
+        if (finding.first == null) finding.first = .{ .details = details, .at = at, .identifier = identifier };
     }
 
     fn compareRecord(self: *Scan, record: fasta.ScannedRecord) anyerror!void {
         const pair = self.pair.?;
         const current = self.record.ordinal != 0 and self.record.header.offset == record.header_offset;
         const at: diagnostics.Reference = if (current) self.inRecord(self.record.header) else .{ .source = .fasta, .location = .{ .offset = record.header_offset } };
-        const entry = switch (try pair.associate(record.name, current and self.record.duplicate)) {
+        const repeats = if (pair.name_table == null) current and self.record.duplicate else self.hasSlot(record.name, current);
+        const entry = switch (try pair.associate(record.name, repeats)) {
             .entry => |entry| entry,
             .omitted => {
                 pair.omitted += 1;
@@ -1356,15 +1571,33 @@ const Scan = struct {
         };
         pair.matched += 1;
         if (entry.seq_len != record.seq_len) self.count(.{ .@"pair.sequence_length_mismatch" = .{ .indexed_length = entry.seq_len, .observed_length = record.seq_len } }, at);
-        if (entry.seq_offset != record.seq_offset) self.count(.{ .@"pair.sequence_offset_mismatch" = .{ .indexed_offset = entry.seq_offset, .observed_offset = record.seq_offset } }, at);
+        if (entry.seq_offset != record.seq_offset) {
+            self.count(.{ .@"pair.sequence_offset_mismatch" = .{ .indexed_offset = entry.seq_offset, .observed_offset = record.seq_offset } }, at);
+        } else if (pair.name_table != null and entry.name_offset != record.header_offset + 1) {
+            self.count(.{ .@"pair.header_mismatch" = {} }, at);
+        }
+        var storage: [2]LineRun = undefined;
+        const side_table: []const LineRun = if (pair.name_table == null or index_format.ZfiRecord.withoutSideTable(record) != null) &.{} else index_format.lineRuns(record, &storage);
         const indexed_layout: diagnostics.LineLayout = if (entry.isUniformWidth()) .uniform else .side_table;
-        const observed_layout: diagnostics.LineLayout = if (record.uses_uniform_formula) .uniform else .side_table;
+        const observed_layout: diagnostics.LineLayout = if (record.uses_uniform_formula and side_table.len == 0) .uniform else .side_table;
         const geometry_differs = indexed_layout == .uniform and (entry.line_bases != record.line_bases or entry.line_bytes != record.line_bytes);
         if (indexed_layout != observed_layout or geometry_differs) {
             self.count(.{ .@"pair.line_geometry_mismatch" = .{ .indexed_line_bases = entry.line_bases, .indexed_line_bytes = entry.line_bytes, .indexed_layout = indexed_layout, .observed_line_bases = record.line_bases, .observed_line_bytes = record.line_bytes, .observed_layout = observed_layout } }, at);
         } else if (indexed_layout == .side_table) {
-            if (try pair.sideTableDifference(entry, record.side_table)) |mismatch| self.count(.{ .@"pair.side_table_mismatch" = mismatch }, at);
+            if (sideTableDifference(entry.side_table, side_table)) |mismatch| self.count(.{ .@"pair.side_table_mismatch" = mismatch }, at);
         }
+    }
+
+    fn hasSlot(self: *Scan, name: []const u8, current: bool) bool {
+        const pair = self.pair.?;
+        if (name.len == 0) {
+            defer pair.has_unnamed = true;
+            return pair.has_unnamed;
+        }
+        if (!current) return false;
+        const place = self.record.repeated_hash orelse return self.record.duplicate;
+        defer self.repeated.?.seen.set(place);
+        return self.repeated.?.seen.isSet(place);
     }
 
     fn pairFailed(self: *Scan, err: anyerror) diagnostics.Error {
@@ -1953,7 +2186,7 @@ test "[failure] - [validate fix]: an output buffer allocation failure leaves the
     const failure = while (fail_index < 16) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
         var failure: diagnostics.Failure = undefined;
-        _ = runValidate(failing.allocator(), std.testing.io, input_path, .{ .fix = true, .output_path = output_path }, &failure) catch {
+        _ = runValidate(failing.allocator(), std.testing.io, .empty, input_path, .{ .fix = true, .output_path = output_path }, &failure) catch {
             const details = failure.primary().?.details;
             if (details == .@"resource.out_of_memory" and details.@"resource.out_of_memory".allocation_role == .output_buffer) break failure;
             continue;

@@ -43,7 +43,7 @@ bench/get/run.sh ab HEAD        # your change against the last commit, on every 
 | `src/validator.zig`    | `validate` and `--fix`                                            | [Validation and repair](Validation-and-Repair) |
 | `src/diagnostics.zig`  | every code and its facts                                          | [Error diagnostics](Error-Diagnostics)         |
 | `src/reporting.zig`    | turning those facts into text and JSON                            | [Error diagnostics](Error-Diagnostics)         |
-| `src/platform.zig`     | memory maps and opening files                                     |                                                |
+| `src/platform.zig`     | memory maps, opening files, and temporary files                   |                                                |
 
 Command modules do not import each other. What two of them need moves down into a format module or a shared one.
 

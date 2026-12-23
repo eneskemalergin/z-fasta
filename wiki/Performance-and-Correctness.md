@@ -8,7 +8,7 @@ The expected answer never comes from z-fasta or from a tool it is compared with.
 
 - **`index`:** every `.fai` row is compared with one computed from the text of the file, which matches `samtools faidx` on all four real files. A `.zfi` is decoded from its bytes, and each record and line in it is held against the FASTA.
 - **`get`:** the bases of every region are cut from the FASTA beforehand. Another check sends about 4,000 random requests through every source, transform, line layout, and index format.
-- **`stats`:** every field is compared with a separate count, on files up to the human genome.
+- **`stats`:** every field is compared with a separate count, on files up to the human genome. NG50 and its relatives equal what QUAST works out from the same lengths, and the contig N50 of GRCh38, 57,879,411, is the one NCBI publishes.
 - **`validate`:** real records get one defect each, in fifteen ways, and every one has to be noticed. Repaired copies must hold the same bases.
 - **Damaged input:** indexes that are cut short, stale, or point past the end of the file must be refused, by z-fasta and as a comparison by the others.
 
@@ -20,16 +20,16 @@ Each job on one CPU, the median of several runs, with the file already in the pa
 
 | Job                           | z-fasta time | z-fasta memory | Fastest other tool | Its time | Its memory |
 | ----------------------------- | -----------: | -------------: | ------------------ | -------: | ---------: |
-| Index a genome (.fai)         |       302 ms |        0.8 MiB | SeqKit             |    3.45x |      23.0x |
-| Index transcripts (.fai)      |       127 ms |        0.8 MiB | noodles            |    2.60x |      56.7x |
-| One region of a genome        |       0.5 ms |        0.6 MiB | noodles            |    2.43x |      3.76x |
-| One region of transcripts     |       0.4 ms |        0.6 MiB | noodles            |     188x |      81.2x |
-| 10,000 regions of transcripts |      24.8 ms |        2.3 MiB | rust-bio           |    14.3x |      41.1x |
-| 1,000 proteins by name        |       3.6 ms |        0.8 MiB | samtools           |     114x |      88.7x |
-| A whole chromosome            |      25.8 ms |        0.8 MiB | samtools           |    10.3x |       290x |
-| Statistics of a genome        |       451 ms |        0.8 MiB | rust-bio           |    13.2x |       289x |
-| Statistics of proteins        |       174 ms |        3.1 MiB | rust-bio           |    4.88x |      14.7x |
-| Validate a genome             |       362 ms |        0.8 MiB | SeqKit (part)      |    19.2x |     1,158x |
+| Index a genome (.fai)         |       261 ms |        1.0 MiB | SeqKit             |    3.79x |      18.2x |
+| Index transcripts (.fai)      |      93.5 ms |        1.3 MiB | noodles            |    3.18x |      37.1x |
+| One region of a genome        |       0.4 ms |        0.8 MiB | rust-bio           |    2.20x |      2.79x |
+| One region of transcripts     |       0.5 ms |        0.8 MiB | noodles            |     160x |      61.3x |
+| 10,000 regions of transcripts |      16.8 ms |        2.3 MiB | rust-bio           |    18.7x |      42.3x |
+| 1,000 proteins by name        |       2.7 ms |        1.0 MiB | samtools           |     140x |      72.3x |
+| A whole chromosome            |      18.0 ms |        1.0 MiB | rust-bio           |    11.7x |       236x |
+| Statistics of a genome        |       304 ms |        1.1 MiB | rust-bio           |    18.7x |       225x |
+| Statistics of proteins        |      78.9 ms |        1.1 MiB | noodles            |    8.51x |      43.0x |
+| Validate a genome             |       276 ms |        0.8 MiB | SeqKit (part)      |    22.1x |     1,234x |
 
 <p align="center">
   <a href="https://github.com/eneskemalergin/z-fasta/blob/main/bench/get/README.md">
@@ -53,15 +53,15 @@ Every call pays for starting up and finding the index before the first base arri
 
 | Tool         | Human genome: first region | each more | Human transcripts: first region | each more | Human proteome: first region | each more |
 | ------------ | -------------------------: | --------: | ------------------------------: | --------: | ---------------------------: | --------: |
-| z-fasta .zfi |                     0.5 ms |   1.31 us |                          0.5 ms |   2.44 us |                       0.6 ms |   1.71 us |
-| z-fasta .fai |                     0.5 ms |   1.30 us |                          8.0 ms |   2.44 us |                       0.8 ms |   1.74 us |
-| noodles      |                     1.0 ms |   2.43 us |                         80.3 ms | 486.64 us |                       7.6 ms |  47.63 us |
-| rust-bio     |                     0.9 ms |   2.03 us |                          309 ms |   4.54 us |                      14.7 ms |   2.16 us |
-| samtools     |                     1.1 ms |   6.35 us |                          301 ms |   9.30 us |                      16.1 ms |   6.87 us |
-| seqtk        |                     1.36 s |     ~0 us |                          221 ms |   4.60 us |                      10.6 ms |   1.71 us |
-| bedtools     |                     2.2 ms |   8.36 us |                          648 ms |  17.22 us |                      37.1 ms |  10.15 us |
-| SeqKit       |                    16.6 ms |   3.73 us |                          429 ms |  24.82 us |                      47.4 ms |   3.71 us |
-| pyfaidx      |                    61.5 ms |  54.14 us |                          1.21 s |  85.81 us |                       190 ms |  57.48 us |
+| z-fasta .zfi |                     0.5 ms |   1.27 us |                          0.5 ms |   1.63 us |                       0.5 ms |   1.27 us |
+| z-fasta .fai |                     0.5 ms |   1.22 us |                          5.5 ms |   1.74 us |                       0.6 ms |   1.37 us |
+| noodles      |                     0.9 ms |   2.57 us |                         71.8 ms | 363.35 us |                       4.8 ms |  39.14 us |
+| rust-bio     |                     0.8 ms |   1.80 us |                          292 ms |   2.16 us |                       9.0 ms |   1.93 us |
+| samtools     |                     1.0 ms |   4.93 us |                          269 ms |   7.46 us |                       9.9 ms |   6.25 us |
+| seqtk        |                     1.16 s |   6.22 us |                          188 ms |   3.45 us |                       7.1 ms |   1.09 us |
+| bedtools     |                     2.1 ms |   8.28 us |                          608 ms |   6.20 us |                      23.7 ms |   9.28 us |
+| SeqKit       |                    15.0 ms |   3.59 us |                          405 ms |  10.29 us |                      30.3 ms |   3.70 us |
+| pyfaidx      |                    58.0 ms |  49.46 us |                          1.18 s |  52.12 us |                       123 ms |  51.40 us |
 <!-- end of regions -->
 
 So ask for regions together. A thousand calls for one region each cost a thousand starts; one call with a table costs one:
@@ -70,13 +70,15 @@ So ask for regions together. A thousand calls for one region each cost a thousan
 z-fasta get genome.fa --bed regions.bed > regions.fa
 ```
 
+The order of a list starts to matter when it is long. Up to 10,000 names it makes little difference, but a list of every record is answered 2.5 to 4 times faster in the order of the file than shuffled, because `get` can read the file from front to back. A list that was taken from the file itself is in that order already.
+
 ## Why memory stays flat
 
 - **Sequence** passes through fixed buffers in every command, so a longer chromosome takes longer and no more memory. Only a record with uneven lines costs more, for the table of its lines.
-- **`get`** looks up only the names it was asked for. With a `.zfi` it goes straight to them; with a `.fai` it reads the index only until it has found them all. The exception is a list of names from a pipe with a `.fai`, which needs every name in memory, because a pipe cannot be read twice.
-- **`stats`** keeps one length per record.
-- **`index`** moves names and tables to temporary files when the FASTA is over 32 MiB.
-- **`validate`** remembers every name to find repeats, which makes it the command whose memory grows fastest with the number of records.
+- **`get`** looks up only the names it was asked for. With a `.zfi` it goes straight to them; with a `.fai` it reads the index only until it has found them all. The exception is a long list of names from a pipe with a `.fai`: a pipe cannot be read twice, so for a list of more than 1/16 of the size of the `.fai`, `get` makes a table of every name in the index.
+- **`stats`** counts equal lengths instead of keeping them, so its memory stays level however many records there are. With a `.zfi` it reads no sequence. Without one it reads it once.
+- **`index`** builds its table of names in parts, from a temporary file, so its memory stays level too.
+- **`validate`** keeps a hash of every name to find repeats, up to 8 MiB of them in memory and the rest in a temporary file, so its memory is level from about a million records on. From a pipe it has to keep the names themselves.
 
 [Limits and supported formats](Limits-and-Supported-Formats#memory) has the peaks, measured.
 

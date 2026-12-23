@@ -4,8 +4,8 @@
 
 > <sub>`z-fasta get` against 8 other tools that pull regions and records out of a FASTA by name. This page is written by `bench/get/run.sh report` from its last measurements.</sub>
 
-- `z-fasta`: *0.4.2, at 63749a8*
-- `build`: *Zig 0.16.0, ReleaseFast, x86-64-v3, 927,880 bytes*
+- `z-fasta`: *0.5.0*
+- `build`: *Zig 0.16.0, ReleaseFast, x86-64-v3, 1,013,496 bytes*
 - `machine`: *Ryzen 9 3950X, Linux; one CPU per run, files in the page cache*
 - `runner`: *zebrac 0.6.3, starting each tool through zexec ([why](../README.md#how-it-is-measured))*
 - `files`: *real, whole:*
@@ -20,11 +20,12 @@ An index is built once and then used for every lookup, so what a lookup costs is
 
 ## Findings
 
-- **One region:** with a `.zfi`, z-fasta takes 0.4 ms to 0.5 ms on every file here, from 100 records to 1,000,000. The fastest other tool is noodles at 2.43x its time on the human genome, with 194 records, and noodles at 434x in the generated file with 1,000,000.
-- **With a `.fai`:** z-fasta reads it only as far as the name it needs, so its time depends on the file: 0.4 ms to 9.0 ms.
-- **Many regions:** 10,000 regions of the human transcripts take 24.8 ms in one call; the fastest other tool is rust-bio at 14.3x. After the start, a region costs the same with either index.
-- **A whole chromosome:** chromosome 1, 249 million bases, takes 25.8 ms and 0.8 MiB of memory. samtools takes 265 ms and 240 MiB.
-- **Memory:** 0.6 MiB for one region, on every file and with either index.
+- **One region:** with a `.zfi`, z-fasta takes 0.4 ms to 0.5 ms on every file here, from 100 records to 1,000,000. The fastest other tool is rust-bio at 2.20x its time on the human genome, with 194 records, and noodles at 402x in the generated file with 1,000,000.
+- **With a `.fai`:** z-fasta reads it only as far as the name it needs, so its time depends on the file: 0.4 ms to 5.2 ms.
+- **Many regions:** 10,000 regions of the human transcripts take 16.8 ms in one call; the fastest other tool is rust-bio at 18.7x. After the start, a region costs the same with either index.
+- **A whole chromosome:** chromosome 1, 249 million bases, takes 18.0 ms and 1.0 MiB of memory. samtools takes 224 ms and 240 MiB.
+- **Long lists:** all 575,748 records of Swiss-Prot by name take 177 ms in the order of the file and 668 ms shuffled. SeqKit takes 504 ms for the shuffled list, because it writes in the order of the file.
+- **Memory:** 0.8 MiB for one region, on every file and with either index.
 - **Bad requests:** z-fasta refuses every request it cannot answer. Several tools print something and exit 0; the [matrix below](#right-answers) shows which.
 
 <picture>
@@ -37,8 +38,8 @@ An index is built once and then used for every lookup, so what a lookup costs is
 
 | Tool         | Version | Region | Many regions | Records by name | Reverse complement | Uneven lines |
 | ------------ | ------- | ------ | ------------ | --------------- | ------------------ | ------------ |
-| z-fasta .zfi | 0.4.2   | yes    | yes          | yes             | yes                | yes          |
-| z-fasta .fai | 0.4.2   | yes    | yes          | yes             | yes                | -            |
+| z-fasta .zfi | 0.5.0   | yes    | yes          | yes             | yes                | yes          |
+| z-fasta .fai | 0.5.0   | yes    | yes          | yes             | yes                | -            |
 | noodles      | 0.70.0  | yes    | yes          | yes             | yes                | -            |
 | rust-bio     | 4.2.2   | yes    | yes          | yes             | yes                | -            |
 | samtools     | 1.25    | yes    | yes          | yes             | yes                | -            |
@@ -60,9 +61,9 @@ An index is built once and then used for every lookup, so what a lookup costs is
 
 ## Right answers
 
-The expected bases are cut from each FASTA by a separate program that uses none of these tools, and compared with what each tool prints, headers and line widths aside; from z-fasta they have to be exactly what samtools prints. Another 3960 random commands cover every source of regions, every transform, open ranges, annotation, seven line layouts, and both index formats, and the package's `RecordReader` gave every record of three files as `get` does. The matrix holds small requests where tools part ways: names and ranges that do not exist, indexes that are damaged or out of date.
+The expected bases are cut from each FASTA by a separate program that uses none of these tools, and compared with what each tool prints, headers and line widths aside; from z-fasta they have to be exactly what samtools prints. Another 4840 random commands cover every source of regions, every transform, open ranges, annotation, seven line layouts, and both index formats, and the package's `RecordReader` gave every record of three files as `get` does. The matrix holds small requests where tools part ways: names and ranges that do not exist, indexes that are damaged or out of date.
 
-z-fasta was right on all 98 jobs timed here. So was every other tool on every file it was timed on.
+z-fasta was right on all 110 jobs timed here. So was every other tool on every file it was timed on.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="results/figures/edges-dark.png">
@@ -103,10 +104,10 @@ The files behind this figure hold the same 100 MiB, cut into more and more recor
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools | fastahack (part) |  SeqKit | pyfaidx |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | ---------------: | ------: | ------: |
-| Human genome      |     194 | 2.9 GiB |       0.5 ms |       0.5 ms |  1.3 ms |   1.3 ms |   1.6 ms |       1.75 s |   2.8 ms |           2.3 ms | 21.6 ms | 92.1 ms |
-| Human transcripts | 254,070 | 459 MiB |       0.4 ms |       5.3 ms | 83.2 ms |   389 ms |   334 ms |       234 ms |   682 ms |           815 ms |  475 ms |  1.50 s |
-| Human proteome    |  20,652 |  13 MiB |       0.5 ms |       0.7 ms |  5.3 ms |  10.3 ms |  11.1 ms |       7.7 ms |  25.2 ms |          32.7 ms | 32.2 ms |  135 ms |
-| Swiss-Prot        | 575,748 | 275 MiB |       0.5 ms |       5.2 ms |  115 ms |   489 ms |   413 ms |       140 ms |   1.20 s |           1.30 s |  874 ms |  2.79 s |
+| Human genome      |     194 | 2.9 GiB |       0.4 ms |       0.4 ms |  0.9 ms |   0.9 ms |   1.1 ms |       1.25 s |   2.2 ms |           1.7 ms | 15.9 ms | 59.8 ms |
+| Human transcripts | 254,070 | 459 MiB |       0.5 ms |       3.3 ms | 72.0 ms |   295 ms |   273 ms |       191 ms |   627 ms |           627 ms |  422 ms |  1.19 s |
+| Human proteome    |  20,652 |  13 MiB |       0.5 ms |       0.6 ms |  4.7 ms |   8.9 ms |   9.6 ms |       7.4 ms |  22.3 ms |          27.5 ms | 28.5 ms |  118 ms |
+| Swiss-Prot        | 575,748 | 275 MiB |       0.4 ms |       3.1 ms |  103 ms |   434 ms |   375 ms |       116 ms |   1.04 s |           1.14 s |  749 ms |  2.57 s |
 
 <details><summary>Memory, multiples of z-fasta's, page faults, and spread</summary>
 
@@ -114,46 +115,46 @@ Peak memory:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai |  noodles | rust-bio | samtools | seqtk (part) | bedtools | fastahack (part) |   SeqKit |  pyfaidx |
 | ----------------- | ------: | ------: | -----------: | -----------: | -------: | -------: | -------: | -----------: | -------: | ---------------: | -------: | -------: |
-| Human genome      |     194 | 2.9 GiB |      0.6 MiB |      0.6 MiB |  2.2 MiB |  2.2 MiB |  3.5 MiB |      240 MiB |  5.8 MiB |          4.2 MiB | 19.3 MiB | 18.9 MiB |
-| Human transcripts | 254,070 | 459 MiB |      0.6 MiB |      0.6 MiB | 47.0 MiB | 95.8 MiB | 60.6 MiB |      3.4 MiB |  189 MiB |          137 MiB |  132 MiB |  176 MiB |
-| Human proteome    |  20,652 |  13 MiB |      0.6 MiB |      0.6 MiB |  3.7 MiB |  5.3 MiB |  5.5 MiB |      2.9 MiB | 12.8 MiB |          9.0 MiB | 23.6 MiB | 28.6 MiB |
-| Swiss-Prot        | 575,748 | 275 MiB |      0.6 MiB |      0.6 MiB | 50.5 MiB |  104 MiB | 73.5 MiB |      2.9 MiB |  204 MiB |          148 MiB |  193 MiB |  309 MiB |
+| Human genome      |     194 | 2.9 GiB |      0.8 MiB |      0.8 MiB |  2.0 MiB |  2.1 MiB |  3.5 MiB |      240 MiB |  5.9 MiB |          4.3 MiB | 18.2 MiB | 18.9 MiB |
+| Human transcripts | 254,070 | 459 MiB |      0.8 MiB |      0.8 MiB | 46.9 MiB | 95.8 MiB | 60.7 MiB |      3.4 MiB |  189 MiB |          137 MiB |  130 MiB |  176 MiB |
+| Human proteome    |  20,652 |  13 MiB |      0.8 MiB |      0.8 MiB |  3.7 MiB |  5.3 MiB |  5.5 MiB |      2.9 MiB | 12.8 MiB |          9.0 MiB | 22.7 MiB | 28.7 MiB |
+| Swiss-Prot        | 575,748 | 275 MiB |      0.8 MiB |      0.8 MiB | 50.4 MiB |  104 MiB | 73.5 MiB |      2.9 MiB |  204 MiB |          148 MiB |  187 MiB |  309 MiB |
 
 Time as a multiple of z-fasta's:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools | fastahack (part) | SeqKit | pyfaidx |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | ---------------: | -----: | ------: |
-| Human genome      |     194 | 2.9 GiB |        1.00x |        0.92x |   2.43x |    2.48x |    3.06x |       3,281x |    5.33x |            4.29x |  40.5x |    173x |
-| Human transcripts | 254,070 | 459 MiB |        1.00x |        11.9x |    188x |     879x |     755x |         529x |   1,539x |           1,841x | 1,072x |  3,391x |
-| Human proteome    |  20,652 |  13 MiB |        1.00x |        1.49x |   11.7x |    22.7x |    24.6x |        17.0x |    55.7x |            72.3x |  71.2x |    299x |
-| Swiss-Prot        | 575,748 | 275 MiB |        1.00x |        11.3x |    249x |   1,064x |     897x |         304x |   2,612x |           2,815x | 1,900x |  6,057x |
+| Human genome      |     194 | 2.9 GiB |        1.00x |        1.10x |   2.26x |    2.20x |    2.80x |       3,082x |    5.37x |            4.14x |  39.3x |    148x |
+| Human transcripts | 254,070 | 459 MiB |        1.00x |        7.28x |    160x |     656x |     607x |         424x |   1,392x |           1,393x |   939x |  2,637x |
+| Human proteome    |  20,652 |  13 MiB |        1.00x |        1.35x |   10.0x |    19.1x |    20.7x |        16.0x |    48.1x |            59.3x |  61.5x |    255x |
+| Swiss-Prot        | 575,748 | 275 MiB |        1.00x |        6.88x |    231x |     971x |     839x |         259x |   2,324x |           2,557x | 1,676x |  5,749x |
 
 Peak memory as a multiple of z-fasta's:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools | fastahack (part) | SeqKit | pyfaidx |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | ---------------: | -----: | ------: |
-| Human genome      |     194 | 2.9 GiB |        1.00x |        1.00x |   3.76x |    3.79x |    6.05x |         416x |    10.0x |            7.28x |  33.4x |   32.7x |
-| Human transcripts | 254,070 | 459 MiB |        1.00x |        1.00x |   81.2x |     166x |     105x |        5.89x |     327x |             237x |   228x |    304x |
-| Human proteome    |  20,652 |  13 MiB |        1.00x |        1.00x |   6.41x |    9.15x |    9.44x |        5.04x |    22.1x |            15.6x |  40.7x |   49.5x |
-| Swiss-Prot        | 575,748 | 275 MiB |        1.00x |        1.00x |   87.3x |     180x |     127x |        5.04x |     352x |             256x |   334x |    535x |
+| Human genome      |     194 | 2.9 GiB |        1.00x |        1.00x |   2.56x |    2.79x |    4.52x |         314x |    7.69x |            5.56x |  23.8x |   24.7x |
+| Human transcripts | 254,070 | 459 MiB |        1.00x |        1.00x |   61.3x |     125x |    79.3x |        4.44x |     247x |             179x |   169x |    230x |
+| Human proteome    |  20,652 |  13 MiB |        1.00x |        1.00x |   4.82x |    6.91x |    7.13x |        3.80x |    16.7x |            11.8x |  29.7x |   37.4x |
+| Swiss-Prot        | 575,748 | 275 MiB |        1.00x |        1.00x |   65.9x |     136x |    95.9x |        3.81x |     266x |             193x |   244x |    404x |
 
 Page faults:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools | fastahack (part) | SeqKit | pyfaidx |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | ---------------: | -----: | ------: |
-| Human genome      |     194 | 2.9 GiB |           35 |           37 |      92 |      101 |      146 |       61,043 |      228 |              152 |  2,052 |   3,210 |
-| Human transcripts | 254,070 | 459 MiB |           35 |           53 |  11,591 |   28,050 |   14,874 |          347 |   49,022 |           36,272 | 31,501 |  46,042 |
-| Human proteome    |  20,652 |  13 MiB |           35 |           52 |     533 |    1,201 |      736 |          209 |    2,153 |            1,639 |  3,201 |   5,744 |
-| Swiss-Prot        | 575,748 | 275 MiB |           34 |           53 |  12,466 |   33,852 |   18,140 |          208 |   58,097 |           44,363 | 47,884 |  83,147 |
+| Human genome      |     194 | 2.9 GiB |           43 |           43 |      92 |      102 |      148 |       61,044 |      229 |              154 |  2,064 |   3,212 |
+| Human transcripts | 254,070 | 459 MiB |           42 |           58 |  11,591 |   28,050 |   14,875 |          348 |   49,023 |           36,273 | 31,232 |  46,043 |
+| Human proteome    |  20,652 |  13 MiB |           43 |           58 |     535 |    1,200 |      736 |          210 |    2,153 |            1,640 |  3,213 |   5,744 |
+| Swiss-Prot        | 575,748 | 275 MiB |           43 |           58 |  12,467 |   33,854 |   18,139 |          210 |   58,097 |           44,364 | 46,752 |  83,147 |
 
 Spread between runs, half the distance between the quartiles of the time as a share of the median:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools | fastahack (part) | SeqKit | pyfaidx |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | ---------------: | -----: | ------: |
-| Human genome      |     194 | 2.9 GiB |         3.8% |        11.7% |    1.3% |    14.2% |     7.1% |         2.8% |     7.8% |            10.4% |   9.2% |    9.7% |
-| Human transcripts | 254,070 | 459 MiB |        15.0% |         3.9% |    1.8% |     7.8% |    13.3% |        17.6% |     3.2% |             3.1% |  22.2% |   10.4% |
-| Human proteome    |  20,652 |  13 MiB |         2.9% |         1.0% |    0.2% |     2.1% |     0.6% |         1.9% |     2.8% |             3.0% |   1.0% |    0.9% |
-| Swiss-Prot        | 575,748 | 275 MiB |         3.6% |         0.6% |    2.7% |     4.8% |    10.5% |         1.8% |     2.9% |            11.1% |   7.0% |    2.3% |
+| Human genome      |     194 | 2.9 GiB |         4.0% |         2.3% |   13.5% |     9.7% |     6.7% |         5.9% |     4.5% |             5.7% |   4.0% |    8.1% |
+| Human transcripts | 254,070 | 459 MiB |         7.0% |         1.5% |    1.8% |     2.1% |     4.6% |         3.4% |     3.4% |             3.9% |   2.8% |    2.3% |
+| Human proteome    |  20,652 |  13 MiB |         7.8% |         6.4% |    3.5% |    19.2% |     6.6% |         7.5% |    19.3% |             9.7% |   8.8% |    3.4% |
+| Swiss-Prot        | 575,748 | 275 MiB |         3.7% |         1.3% |    3.1% |     4.6% |     7.6% |         2.5% |     3.0% |             4.4% |   2.5% |    0.6% |
 
 </details>
 
@@ -169,35 +170,35 @@ Starting costs the same for one region or ten thousand, so regions are cheapest 
 
 | Tool         | Human genome: first region | each more | Human transcripts: first region | each more | Human proteome: first region | each more |
 | ------------ | -------------------------: | --------: | ------------------------------: | --------: | ---------------------------: | --------: |
-| z-fasta .zfi |                     0.5 ms |   1.31 us |                          0.5 ms |   2.44 us |                       0.6 ms |   1.71 us |
-| z-fasta .fai |                     0.5 ms |   1.30 us |                          8.0 ms |   2.44 us |                       0.8 ms |   1.74 us |
-| noodles      |                     1.0 ms |   2.43 us |                         80.3 ms | 486.64 us |                       7.6 ms |  47.63 us |
-| rust-bio     |                     0.9 ms |   2.03 us |                          309 ms |   4.54 us |                      14.7 ms |   2.16 us |
-| samtools     |                     1.1 ms |   6.35 us |                          301 ms |   9.30 us |                      16.1 ms |   6.87 us |
-| seqtk        |                     1.36 s |     ~0 us |                          221 ms |   4.60 us |                      10.6 ms |   1.71 us |
-| bedtools     |                     2.2 ms |   8.36 us |                          648 ms |  17.22 us |                      37.1 ms |  10.15 us |
-| SeqKit       |                    16.6 ms |   3.73 us |                          429 ms |  24.82 us |                      47.4 ms |   3.71 us |
-| pyfaidx      |                    61.5 ms |  54.14 us |                          1.21 s |  85.81 us |                       190 ms |  57.48 us |
+| z-fasta .zfi |                     0.5 ms |   1.27 us |                          0.5 ms |   1.63 us |                       0.5 ms |   1.27 us |
+| z-fasta .fai |                     0.5 ms |   1.22 us |                          5.5 ms |   1.74 us |                       0.6 ms |   1.37 us |
+| noodles      |                     0.9 ms |   2.57 us |                         71.8 ms | 363.35 us |                       4.8 ms |  39.14 us |
+| rust-bio     |                     0.8 ms |   1.80 us |                          292 ms |   2.16 us |                       9.0 ms |   1.93 us |
+| samtools     |                     1.0 ms |   4.93 us |                          269 ms |   7.46 us |                       9.9 ms |   6.25 us |
+| seqtk        |                     1.16 s |   6.22 us |                          188 ms |   3.45 us |                       7.1 ms |   1.09 us |
+| bedtools     |                     2.1 ms |   8.28 us |                          608 ms |   6.20 us |                      23.7 ms |   9.28 us |
+| SeqKit       |                    15.0 ms |   3.59 us |                          405 ms |  10.29 us |                      30.3 ms |   3.70 us |
+| pyfaidx      |                    58.0 ms |  49.46 us |                          1.18 s |  52.12 us |                       123 ms |  51.40 us |
 
 <details><summary>The time of every point</summary>
 
 | File                         | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools |  SeqKit | pyfaidx |
 | ---------------------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | ------: | ------: |
-| Human genome, n = 1          |     194 | 2.9 GiB |       0.5 ms |       0.5 ms |  1.0 ms |   0.9 ms |   1.1 ms |       1.36 s |   2.2 ms | 16.6 ms | 61.5 ms |
-| Human genome, n = 10         |     194 | 2.9 GiB |       0.6 ms |       0.6 ms |  1.2 ms |   1.2 ms |   1.7 ms |       1.77 s |   2.4 ms | 22.0 ms | 79.7 ms |
-| Human genome, n = 100        |     194 | 2.9 GiB |       0.7 ms |       0.7 ms |  1.3 ms |   1.2 ms |   1.7 ms |       1.37 s |   3.1 ms | 17.0 ms | 68.5 ms |
-| Human genome, n = 1000       |     194 | 2.9 GiB |       2.0 ms |       2.0 ms |  3.6 ms |   3.2 ms |   7.5 ms |       1.40 s |  11.0 ms | 20.2 ms |  118 ms |
-| Human genome, n = 10000      |     194 | 2.9 GiB |      13.5 ms |      13.5 ms | 25.3 ms |  21.3 ms |  64.5 ms |       1.35 s |  85.8 ms | 53.9 ms |  603 ms |
-| Human transcripts, n = 1     | 254,070 | 459 MiB |       0.5 ms |       8.0 ms | 80.3 ms |   309 ms |   301 ms |       221 ms |   648 ms |  429 ms |  1.21 s |
-| Human transcripts, n = 10    | 254,070 | 459 MiB |       0.5 ms |       8.6 ms | 90.5 ms |   349 ms |   308 ms |       241 ms |   686 ms |  484 ms |  1.35 s |
-| Human transcripts, n = 100   | 254,070 | 459 MiB |       1.0 ms |       9.0 ms |  130 ms |   339 ms |   311 ms |       229 ms |   670 ms |  502 ms |  1.39 s |
-| Human transcripts, n = 1000  | 254,070 | 459 MiB |       3.5 ms |      10.7 ms |  423 ms |   306 ms |   302 ms |       224 ms |   645 ms |  440 ms |  1.35 s |
-| Human transcripts, n = 10000 | 254,070 | 459 MiB |      24.8 ms |      32.3 ms |  4.95 s |   354 ms |   394 ms |       267 ms |   820 ms |  677 ms |  2.07 s |
-| Human proteome, n = 1        |  20,652 |  13 MiB |       0.6 ms |       0.8 ms |  7.6 ms |  14.7 ms |  16.1 ms |      10.6 ms |  37.1 ms | 47.4 ms |  190 ms |
-| Human proteome, n = 10       |  20,652 |  13 MiB |       0.7 ms |       1.2 ms |  8.3 ms |  15.6 ms |  16.3 ms |      11.0 ms |  38.5 ms | 48.8 ms |  196 ms |
-| Human proteome, n = 100      |  20,652 |  13 MiB |       1.1 ms |       1.4 ms | 13.1 ms |  15.8 ms |  17.5 ms |      11.1 ms |  38.9 ms | 49.2 ms |  206 ms |
-| Human proteome, n = 1000     |  20,652 |  13 MiB |       2.4 ms |       2.6 ms | 48.7 ms |  15.1 ms |  18.7 ms |      10.2 ms |  41.8 ms | 39.6 ms |  208 ms |
-| Human proteome, n = 10000    |  20,652 |  13 MiB |      17.7 ms |      18.2 ms |  484 ms |  36.3 ms |  84.7 ms |      27.7 ms |   139 ms | 84.5 ms |  765 ms |
+| Human genome, n = 1          |     194 | 2.9 GiB |       0.5 ms |       0.5 ms |  0.9 ms |   0.8 ms |   1.0 ms |       1.16 s |   2.1 ms | 15.0 ms | 58.0 ms |
+| Human genome, n = 10         |     194 | 2.9 GiB |       0.5 ms |       0.5 ms |  0.9 ms |   0.9 ms |   1.1 ms |       1.25 s |   2.1 ms | 16.3 ms | 57.1 ms |
+| Human genome, n = 100        |     194 | 2.9 GiB |       0.7 ms |       0.7 ms |  1.2 ms |   1.0 ms |   1.5 ms |       1.16 s |   2.7 ms | 16.0 ms | 60.5 ms |
+| Human genome, n = 1000       |     194 | 2.9 GiB |       1.8 ms |       1.9 ms |  3.0 ms |   2.6 ms |   6.0 ms |       1.17 s |   8.9 ms | 17.9 ms |  102 ms |
+| Human genome, n = 10000      |     194 | 2.9 GiB |      13.2 ms |      12.7 ms | 26.6 ms |  18.9 ms |  50.3 ms |       1.23 s |  84.9 ms | 50.9 ms |  552 ms |
+| Human transcripts, n = 1     | 254,070 | 459 MiB |       0.5 ms |       5.5 ms | 71.8 ms |   292 ms |   269 ms |       188 ms |   608 ms |  405 ms |  1.18 s |
+| Human transcripts, n = 10    | 254,070 | 459 MiB |       0.5 ms |       5.7 ms | 82.2 ms |   282 ms |   291 ms |       195 ms |   617 ms |  435 ms |  1.25 s |
+| Human transcripts, n = 100   | 254,070 | 459 MiB |       0.8 ms |       6.2 ms |  103 ms |   301 ms |   271 ms |       192 ms |   626 ms |  417 ms |  1.17 s |
+| Human transcripts, n = 1000  | 254,070 | 459 MiB |       2.6 ms |       7.8 ms |  418 ms |   278 ms |   269 ms |       190 ms |   600 ms |  414 ms |  1.19 s |
+| Human transcripts, n = 10000 | 254,070 | 459 MiB |      16.8 ms |      22.9 ms |  3.70 s |   313 ms |   343 ms |       222 ms |   669 ms |  508 ms |  1.70 s |
+| Human proteome, n = 1        |  20,652 |  13 MiB |       0.5 ms |       0.6 ms |  4.8 ms |   9.0 ms |   9.9 ms |       7.1 ms |  23.7 ms | 30.3 ms |  123 ms |
+| Human proteome, n = 10       |  20,652 |  13 MiB |       0.5 ms |       0.8 ms |  4.8 ms |   8.5 ms |   9.6 ms |       7.2 ms |  21.6 ms | 28.5 ms |  114 ms |
+| Human proteome, n = 100      |  20,652 |  13 MiB |       0.8 ms |       1.0 ms |  7.9 ms |   9.3 ms |  10.9 ms |       9.6 ms |  24.7 ms | 30.1 ms |  129 ms |
+| Human proteome, n = 1000     |  20,652 |  13 MiB |       2.0 ms |       2.3 ms | 42.2 ms |  10.9 ms |  17.0 ms |       8.5 ms |  32.4 ms | 33.1 ms |  173 ms |
+| Human proteome, n = 10000    |  20,652 |  13 MiB |      13.2 ms |      14.3 ms |  396 ms |  28.3 ms |  72.4 ms |      17.9 ms |   117 ms | 67.3 ms |  637 ms |
 
 </details>
 
@@ -207,101 +208,101 @@ Peak memory:
 
 | File                         | Records |    Size | z-fasta .zfi | z-fasta .fai |  noodles | rust-bio | samtools | seqtk (part) | bedtools |   SeqKit |  pyfaidx |
 | ---------------------------- | ------: | ------: | -----------: | -----------: | -------: | -------: | -------: | -----------: | -------: | -------: | -------: |
-| Human genome, n = 1          |     194 | 2.9 GiB |      0.6 MiB |      0.6 MiB |  2.2 MiB |  2.2 MiB |  3.4 MiB |      240 MiB |  5.9 MiB | 19.3 MiB | 18.9 MiB |
-| Human genome, n = 10         |     194 | 2.9 GiB |      0.6 MiB |      0.6 MiB |  2.2 MiB |  2.2 MiB |  3.5 MiB |      240 MiB |  5.9 MiB | 19.4 MiB | 18.9 MiB |
-| Human genome, n = 100        |     194 | 2.9 GiB |      0.6 MiB |      0.6 MiB |  2.2 MiB |  2.0 MiB |  3.4 MiB |      240 MiB |  5.9 MiB | 19.6 MiB | 18.9 MiB |
-| Human genome, n = 1000       |     194 | 2.9 GiB |      0.8 MiB |      0.8 MiB |  2.2 MiB |  2.1 MiB |  3.5 MiB |      241 MiB |  5.9 MiB | 19.6 MiB | 19.2 MiB |
-| Human genome, n = 10000      |     194 | 2.9 GiB |      1.3 MiB |      1.1 MiB |  2.2 MiB |  2.0 MiB |  3.5 MiB |      241 MiB |  5.9 MiB | 21.5 MiB | 19.2 MiB |
-| Human transcripts, n = 1     | 254,070 | 459 MiB |      0.6 MiB |      0.6 MiB | 46.9 MiB | 95.8 MiB | 60.7 MiB |      3.4 MiB |  189 MiB |  130 MiB |  176 MiB |
-| Human transcripts, n = 10    | 254,070 | 459 MiB |      0.6 MiB |      0.6 MiB | 46.9 MiB | 95.8 MiB | 60.7 MiB |      3.4 MiB |  189 MiB |  132 MiB |  176 MiB |
-| Human transcripts, n = 100   | 254,070 | 459 MiB |      0.6 MiB |      0.6 MiB | 47.0 MiB | 95.7 MiB | 60.7 MiB |      3.4 MiB |  189 MiB |  132 MiB |  176 MiB |
-| Human transcripts, n = 1000  | 254,070 | 459 MiB |      1.1 MiB |      1.1 MiB | 46.9 MiB | 95.7 MiB | 60.7 MiB |      3.6 MiB |  189 MiB |  133 MiB |  176 MiB |
-| Human transcripts, n = 10000 | 254,070 | 459 MiB |      2.3 MiB |      3.8 MiB | 46.9 MiB | 95.8 MiB | 60.7 MiB |      5.9 MiB |  189 MiB |  140 MiB |  176 MiB |
-| Human proteome, n = 1        |  20,652 |  13 MiB |      0.6 MiB |      0.6 MiB |  3.7 MiB |  5.3 MiB |  5.5 MiB |      2.9 MiB | 12.8 MiB | 23.8 MiB | 28.9 MiB |
-| Human proteome, n = 10       |  20,652 |  13 MiB |      0.6 MiB |      0.6 MiB |  3.7 MiB |  5.3 MiB |  5.5 MiB |      2.9 MiB | 12.7 MiB | 24.0 MiB | 28.9 MiB |
-| Human proteome, n = 100      |  20,652 |  13 MiB |      0.6 MiB |      0.6 MiB |  3.7 MiB |  5.3 MiB |  5.5 MiB |      2.9 MiB | 12.8 MiB | 24.2 MiB | 28.9 MiB |
-| Human proteome, n = 1000     |  20,652 |  13 MiB |      1.1 MiB |      0.8 MiB |  3.7 MiB |  5.3 MiB |  5.5 MiB |      2.9 MiB | 12.8 MiB | 24.5 MiB | 28.9 MiB |
-| Human proteome, n = 10000    |  20,652 |  13 MiB |      1.8 MiB |      2.6 MiB |  3.7 MiB |  5.3 MiB |  5.5 MiB |      4.2 MiB | 12.8 MiB | 27.2 MiB | 28.9 MiB |
+| Human genome, n = 1          |     194 | 2.9 GiB |      0.8 MiB |      0.8 MiB |  2.0 MiB |  2.2 MiB |  3.5 MiB |      240 MiB |  5.9 MiB | 18.2 MiB | 18.9 MiB |
+| Human genome, n = 10         |     194 | 2.9 GiB |      0.8 MiB |      0.8 MiB |  2.0 MiB |  2.2 MiB |  3.6 MiB |      240 MiB |  5.9 MiB | 18.2 MiB | 18.9 MiB |
+| Human genome, n = 100        |     194 | 2.9 GiB |      0.8 MiB |      0.8 MiB |  2.0 MiB |  2.1 MiB |  3.5 MiB |      240 MiB |  5.9 MiB | 18.5 MiB | 18.9 MiB |
+| Human genome, n = 1000       |     194 | 2.9 GiB |      1.0 MiB |      1.0 MiB |  2.4 MiB |  2.2 MiB |  3.4 MiB |      241 MiB |  5.9 MiB | 18.5 MiB | 19.2 MiB |
+| Human genome, n = 10000      |     194 | 2.9 GiB |      1.5 MiB |      1.5 MiB |  2.2 MiB |  2.2 MiB |  3.5 MiB |      241 MiB |  5.9 MiB | 20.5 MiB | 19.2 MiB |
+| Human transcripts, n = 1     | 254,070 | 459 MiB |      0.8 MiB |      0.8 MiB | 47.0 MiB | 95.8 MiB | 60.7 MiB |      3.4 MiB |  189 MiB |  133 MiB |  176 MiB |
+| Human transcripts, n = 10    | 254,070 | 459 MiB |      0.8 MiB |      0.8 MiB | 47.0 MiB | 95.7 MiB | 60.6 MiB |      3.4 MiB |  189 MiB |  130 MiB |  176 MiB |
+| Human transcripts, n = 100   | 254,070 | 459 MiB |      0.8 MiB |      0.8 MiB | 47.0 MiB | 95.8 MiB | 60.7 MiB |      3.4 MiB |  189 MiB |  133 MiB |  176 MiB |
+| Human transcripts, n = 1000  | 254,070 | 459 MiB |      1.3 MiB |      1.3 MiB | 47.0 MiB | 95.7 MiB | 60.7 MiB |      3.7 MiB |  189 MiB |  133 MiB |  176 MiB |
+| Human transcripts, n = 10000 | 254,070 | 459 MiB |      2.3 MiB |      3.3 MiB | 47.0 MiB | 95.8 MiB | 60.7 MiB |      5.9 MiB |  189 MiB |  138 MiB |  176 MiB |
+| Human proteome, n = 1        |  20,652 |  13 MiB |      0.8 MiB |      0.8 MiB |  3.7 MiB |  5.3 MiB |  5.5 MiB |      2.9 MiB | 12.8 MiB | 23.0 MiB | 28.9 MiB |
+| Human proteome, n = 10       |  20,652 |  13 MiB |      0.8 MiB |      0.8 MiB |  3.7 MiB |  5.3 MiB |  5.5 MiB |      2.9 MiB | 12.8 MiB | 23.0 MiB | 28.9 MiB |
+| Human proteome, n = 100      |  20,652 |  13 MiB |      0.8 MiB |      0.8 MiB |  3.7 MiB |  5.3 MiB |  5.5 MiB |      2.9 MiB | 12.8 MiB | 23.0 MiB | 28.9 MiB |
+| Human proteome, n = 1000     |  20,652 |  13 MiB |      1.3 MiB |      1.0 MiB |  3.7 MiB |  5.3 MiB |  5.5 MiB |      2.9 MiB | 12.8 MiB | 23.5 MiB | 28.9 MiB |
+| Human proteome, n = 10000    |  20,652 |  13 MiB |      1.8 MiB |      2.0 MiB |  3.7 MiB |  5.3 MiB |  5.5 MiB |      4.2 MiB | 12.8 MiB | 26.5 MiB | 28.9 MiB |
 
 Time as a multiple of z-fasta's:
 
 | File                         | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools | SeqKit | pyfaidx |
 | ---------------------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | -----: | ------: |
-| Human genome, n = 1          |     194 | 2.9 GiB |        1.00x |        1.02x |   2.09x |    1.96x |    2.27x |       2,853x |    4.57x |  34.8x |    129x |
-| Human genome, n = 10         |     194 | 2.9 GiB |        1.00x |        1.02x |   2.02x |    2.01x |    2.82x |       2,982x |    4.09x |  37.0x |    134x |
-| Human genome, n = 100        |     194 | 2.9 GiB |        1.00x |        1.04x |   1.91x |    1.77x |    2.60x |       2,071x |    4.75x |  25.8x |    104x |
-| Human genome, n = 1000       |     194 | 2.9 GiB |        1.00x |        1.02x |   1.81x |    1.61x |    3.76x |         701x |    5.49x |  10.1x |   59.3x |
-| Human genome, n = 10000      |     194 | 2.9 GiB |        1.00x |        1.00x |   1.87x |    1.57x |    4.77x |         100x |    6.34x |  3.99x |   44.5x |
-| Human transcripts, n = 1     | 254,070 | 459 MiB |        1.00x |        16.6x |    168x |     646x |     629x |         462x |   1,355x |   897x |  2,537x |
-| Human transcripts, n = 10    | 254,070 | 459 MiB |        1.00x |        16.7x |    176x |     677x |     598x |         467x |   1,332x |   941x |  2,614x |
-| Human transcripts, n = 100   | 254,070 | 459 MiB |        1.00x |        9.36x |    135x |     352x |     323x |         238x |     696x |   521x |  1,445x |
-| Human transcripts, n = 1000  | 254,070 | 459 MiB |        1.00x |        3.04x |    120x |    86.6x |    85.4x |        63.5x |     183x |   124x |    382x |
-| Human transcripts, n = 10000 | 254,070 | 459 MiB |        1.00x |        1.30x |    199x |    14.3x |    15.9x |        10.7x |    33.0x |  27.3x |   83.4x |
-| Human proteome, n = 1        |  20,652 |  13 MiB |        1.00x |        1.36x |   12.5x |    24.2x |    26.4x |        17.4x |    60.8x |  77.8x |    312x |
-| Human proteome, n = 10       |  20,652 |  13 MiB |        1.00x |        1.74x |   12.0x |    22.5x |    23.5x |        15.9x |    55.5x |  70.2x |    282x |
-| Human proteome, n = 100      |  20,652 |  13 MiB |        1.00x |        1.33x |   12.1x |    14.6x |    16.1x |        10.3x |    36.0x |  45.5x |    190x |
-| Human proteome, n = 1000     |  20,652 |  13 MiB |        1.00x |        1.09x |   20.6x |    6.38x |    7.89x |        4.31x |    17.7x |  16.7x |   87.9x |
-| Human proteome, n = 10000    |  20,652 |  13 MiB |        1.00x |        1.03x |   27.3x |    2.05x |    4.79x |        1.57x |    7.83x |  4.77x |   43.2x |
+| Human genome, n = 1          |     194 | 2.9 GiB |        1.00x |        1.10x |   2.00x |    1.83x |    2.15x |       2,530x |    4.60x |  32.7x |    126x |
+| Human genome, n = 10         |     194 | 2.9 GiB |        1.00x |        1.12x |   1.97x |    1.80x |    2.23x |       2,610x |    4.39x |  34.1x |    119x |
+| Human genome, n = 100        |     194 | 2.9 GiB |        1.00x |        1.05x |   1.81x |    1.56x |    2.34x |       1,772x |    4.10x |  24.3x |   92.0x |
+| Human genome, n = 1000       |     194 | 2.9 GiB |        1.00x |        1.04x |   1.67x |    1.46x |    3.34x |         656x |    4.98x |  10.0x |   57.2x |
+| Human genome, n = 10000      |     194 | 2.9 GiB |        1.00x |        0.96x |   2.02x |    1.43x |    3.81x |        92.9x |    6.44x |  3.86x |   41.9x |
+| Human transcripts, n = 1     | 254,070 | 459 MiB |        1.00x |        11.4x |    148x |     603x |     556x |         388x |   1,255x |   837x |  2,439x |
+| Human transcripts, n = 10    | 254,070 | 459 MiB |        1.00x |        11.2x |    160x |     551x |     569x |         381x |   1,205x |   850x |  2,435x |
+| Human transcripts, n = 100   | 254,070 | 459 MiB |        1.00x |        7.48x |    124x |     361x |     325x |         230x |     751x |   501x |  1,406x |
+| Human transcripts, n = 1000  | 254,070 | 459 MiB |        1.00x |        2.96x |    159x |     106x |     102x |        72.1x |     228x |   157x |    454x |
+| Human transcripts, n = 10000 | 254,070 | 459 MiB |        1.00x |        1.37x |    221x |    18.7x |    20.5x |        13.2x |    39.9x |  30.3x |    101x |
+| Human proteome, n = 1        |  20,652 |  13 MiB |        1.00x |        1.28x |   9.87x |    18.6x |    20.4x |        14.6x |    49.1x |  62.5x |    253x |
+| Human proteome, n = 10       |  20,652 |  13 MiB |        1.00x |        1.56x |   9.96x |    17.4x |    19.7x |        14.8x |    44.4x |  58.5x |    233x |
+| Human proteome, n = 100      |  20,652 |  13 MiB |        1.00x |        1.27x |   10.6x |    12.3x |    14.5x |        12.8x |    32.8x |  40.0x |    171x |
+| Human proteome, n = 1000     |  20,652 |  13 MiB |        1.00x |        1.16x |   21.0x |    5.39x |    8.44x |        4.24x |    16.1x |  16.4x |   85.9x |
+| Human proteome, n = 10000    |  20,652 |  13 MiB |        1.00x |        1.09x |   30.0x |    2.15x |    5.49x |        1.36x |    8.83x |  5.10x |   48.3x |
 
 Peak memory as a multiple of z-fasta's:
 
 | File                         | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools | SeqKit | pyfaidx |
 | ---------------------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | -----: | ------: |
-| Human genome, n = 1          |     194 | 2.9 GiB |        1.00x |        1.03x |   3.78x |    3.78x |    5.87x |         416x |    10.2x |  33.4x |   32.7x |
-| Human genome, n = 10         |     194 | 2.9 GiB |        1.00x |        1.03x |   3.75x |    3.82x |    6.05x |         416x |    10.1x |  33.6x |   32.7x |
-| Human genome, n = 100        |     194 | 2.9 GiB |        1.00x |        1.03x |   3.75x |    3.41x |    5.87x |         416x |    10.1x |  33.8x |   32.7x |
-| Human genome, n = 1000       |     194 | 2.9 GiB |        1.00x |        1.02x |   2.70x |    2.58x |    4.17x |         291x |    7.11x |  23.6x |   23.1x |
-| Human genome, n = 10000      |     194 | 2.9 GiB |        1.00x |        0.81x |   1.66x |    1.49x |    2.60x |         181x |    4.43x |  16.2x |   14.4x |
-| Human transcripts, n = 1     | 254,070 | 459 MiB |        1.00x |        1.03x |   81.2x |     166x |     105x |        5.87x |     327x |   225x |    304x |
-| Human transcripts, n = 10    | 254,070 | 459 MiB |        1.00x |        1.03x |   81.2x |     166x |     105x |        5.91x |     327x |   229x |    304x |
-| Human transcripts, n = 100   | 254,070 | 459 MiB |        1.00x |        1.03x |   81.2x |     166x |     105x |        5.88x |     327x |   229x |    304x |
-| Human transcripts, n = 1000  | 254,070 | 459 MiB |        1.00x |        1.00x |   43.5x |    88.8x |    56.3x |        3.38x |     175x |   123x |    163x |
-| Human transcripts, n = 10000 | 254,070 | 459 MiB |        1.00x |        1.64x |   20.2x |    41.1x |    26.1x |        2.54x |    81.1x |  60.0x |   75.6x |
-| Human proteome, n = 1        |  20,652 |  13 MiB |        1.00x |        1.03x |   6.43x |    9.09x |    9.44x |        5.04x |    22.1x |  41.2x |   50.0x |
-| Human proteome, n = 10       |  20,652 |  13 MiB |        1.00x |        1.03x |   6.35x |    9.18x |    9.44x |        5.03x |    22.0x |  41.5x |   50.0x |
-| Human proteome, n = 100      |  20,652 |  13 MiB |        1.00x |        1.03x |   6.43x |    9.18x |    9.44x |        5.04x |    22.1x |  41.9x |   50.1x |
-| Human proteome, n = 1000     |  20,652 |  13 MiB |        1.00x |        0.78x |   3.43x |    4.95x |    5.06x |        2.70x |    11.8x |  22.7x |   26.8x |
-| Human proteome, n = 10000    |  20,652 |  13 MiB |        1.00x |        1.41x |   2.02x |    2.90x |    3.00x |        2.28x |    6.99x |  14.9x |   15.8x |
+| Human genome, n = 1          |     194 | 2.9 GiB |        1.00x |        1.00x |   2.57x |    2.90x |    4.52x |         314x |    7.69x |  23.8x |   24.7x |
+| Human genome, n = 10         |     194 | 2.9 GiB |        1.00x |        1.00x |   2.59x |    2.90x |    4.64x |         314x |    7.68x |  23.8x |   24.7x |
+| Human genome, n = 100        |     194 | 2.9 GiB |        1.00x |        1.00x |   2.59x |    2.78x |    4.52x |         314x |    7.69x |  24.1x |   24.7x |
+| Human genome, n = 1000       |     194 | 2.9 GiB |        1.00x |        1.00x |   2.38x |    2.16x |    3.34x |         237x |    5.80x |  18.2x |   18.9x |
+| Human genome, n = 10000      |     194 | 2.9 GiB |        1.00x |        1.00x |   1.47x |    1.45x |    2.28x |         159x |    3.87x |  13.5x |   12.6x |
+| Human transcripts, n = 1     | 254,070 | 459 MiB |        1.00x |        1.00x |   61.3x |     125x |    79.3x |        4.45x |     247x |   173x |    230x |
+| Human transcripts, n = 10    | 254,070 | 459 MiB |        1.00x |        1.00x |   61.3x |     125x |    79.2x |        4.44x |     247x |   170x |    230x |
+| Human transcripts, n = 100   | 254,070 | 459 MiB |        1.00x |        1.00x |   61.4x |     125x |    79.3x |        4.43x |     247x |   173x |    230x |
+| Human transcripts, n = 1000  | 254,070 | 459 MiB |        1.00x |        1.00x |   37.1x |    75.6x |    48.0x |        2.89x |     149x |   105x |    139x |
+| Human transcripts, n = 10000 | 254,070 | 459 MiB |        1.00x |        1.44x |   20.7x |    42.3x |    26.8x |        2.61x |    83.3x |  60.9x |   77.7x |
+| Human proteome, n = 1        |  20,652 |  13 MiB |        1.00x |        1.00x |   4.82x |    6.95x |    7.13x |        3.79x |    16.7x |  30.0x |   37.8x |
+| Human proteome, n = 10       |  20,652 |  13 MiB |        1.00x |        1.00x |   4.78x |    6.90x |    7.13x |        3.79x |    16.7x |  30.0x |   37.8x |
+| Human proteome, n = 100      |  20,652 |  13 MiB |        1.00x |        1.00x |   4.83x |    6.92x |    7.13x |        3.78x |    16.7x |  30.0x |   37.8x |
+| Human proteome, n = 1000     |  20,652 |  13 MiB |        1.00x |        0.80x |   2.91x |    4.15x |    4.31x |        2.29x |    10.1x |  18.6x |   22.9x |
+| Human proteome, n = 10000    |  20,652 |  13 MiB |        1.00x |        1.14x |   2.12x |    3.00x |    3.09x |        2.36x |    7.23x |  15.0x |   16.4x |
 
 Page faults:
 
 | File                         | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools | SeqKit | pyfaidx |
 | ---------------------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | -----: | ------: |
-| Human genome, n = 1          |     194 | 2.9 GiB |           38 |           43 |      93 |      102 |      147 |       61,044 |      228 |  2,054 |   3,169 |
-| Human genome, n = 10         |     194 | 2.9 GiB |           38 |           45 |      93 |      102 |      147 |       61,045 |      228 |  1,991 |   3,171 |
-| Human genome, n = 100        |     194 | 2.9 GiB |           48 |           53 |     101 |      103 |      147 |       61,043 |      229 |  2,064 |   3,245 |
-| Human genome, n = 1000       |     194 | 2.9 GiB |          104 |          104 |     112 |      103 |      148 |       61,117 |      229 |  2,090 |   3,270 |
-| Human genome, n = 10000      |     194 | 2.9 GiB |          298 |          209 |     111 |      102 |      147 |       61,227 |      229 |  2,532 |   3,270 |
-| Human transcripts, n = 1     | 254,070 | 459 MiB |           38 |           58 |  11,592 |   28,051 |   14,874 |          348 |   49,022 | 31,063 |  46,066 |
-| Human transcripts, n = 10    | 254,070 | 459 MiB |           39 |           61 |  11,594 |   28,053 |   14,874 |          347 |   49,023 | 31,934 |  46,069 |
-| Human transcripts, n = 100   | 254,070 | 459 MiB |           58 |           77 |  11,604 |   28,056 |   14,874 |          359 |   49,023 | 31,938 |  46,077 |
-| Human transcripts, n = 1000  | 254,070 | 459 MiB |          176 |          228 |  11,613 |   28,058 |   14,874 |          475 |   49,023 | 31,701 |  46,100 |
-| Human transcripts, n = 10000 | 254,070 | 459 MiB |          559 |          996 |  11,612 |   28,059 |   14,875 |        1,061 |   49,023 | 34,004 |  46,100 |
-| Human proteome, n = 1        |  20,652 |  13 MiB |           38 |           58 |     534 |    1,202 |      735 |          209 |    2,153 |  3,239 |   5,770 |
-| Human proteome, n = 10       |  20,652 |  13 MiB |           38 |           60 |     536 |    1,203 |      735 |          209 |    2,154 |  3,229 |   5,770 |
-| Human proteome, n = 100      |  20,652 |  13 MiB |           60 |           69 |     543 |    1,205 |      735 |          206 |    2,154 |  3,284 |   5,778 |
-| Human proteome, n = 1000     |  20,652 |  13 MiB |          186 |          151 |     553 |    1,205 |      735 |          259 |    2,154 |  3,404 |   5,801 |
-| Human proteome, n = 10000    |  20,652 |  13 MiB |          454 |          623 |     553 |    1,204 |      735 |          590 |    2,154 |  4,009 |   5,801 |
+| Human genome, n = 1          |     194 | 2.9 GiB |           45 |           50 |      94 |      102 |      149 |       61,044 |      229 |  2,010 |   3,169 |
+| Human genome, n = 10         |     194 | 2.9 GiB |           44 |           49 |      94 |      103 |      148 |       61,046 |      228 |  2,073 |   3,171 |
+| Human genome, n = 100        |     194 | 2.9 GiB |           55 |           59 |     100 |      104 |      147 |       61,044 |      228 |  2,074 |   3,246 |
+| Human genome, n = 1000       |     194 | 2.9 GiB |          110 |          109 |     112 |      104 |      147 |       61,118 |      228 |  2,113 |   3,271 |
+| Human genome, n = 10000      |     194 | 2.9 GiB |          304 |          261 |     112 |      105 |      148 |       61,224 |      229 |  2,534 |   3,270 |
+| Human transcripts, n = 1     | 254,070 | 459 MiB |           45 |           65 |  11,592 |   28,052 |   14,873 |          348 |   49,022 | 32,445 |  46,066 |
+| Human transcripts, n = 10    | 254,070 | 459 MiB |           45 |           65 |  11,593 |   28,054 |   14,874 |          349 |   49,024 | 31,390 |  46,069 |
+| Human transcripts, n = 100   | 254,070 | 459 MiB |           65 |           86 |  11,604 |   28,056 |   14,875 |          359 |   49,024 | 32,171 |  46,078 |
+| Human transcripts, n = 1000  | 254,070 | 459 MiB |          169 |          201 |  11,611 |   28,059 |   14,876 |          476 |   49,024 | 32,318 |  46,101 |
+| Human transcripts, n = 10000 | 254,070 | 459 MiB |          519 |          811 |  11,614 |   28,060 |   14,875 |        1,061 |   49,024 | 33,496 |  46,101 |
+| Human proteome, n = 1        |  20,652 |  13 MiB |           46 |           66 |     536 |    1,202 |      735 |          210 |    2,154 |  3,238 |   5,771 |
+| Human proteome, n = 10       |  20,652 |  13 MiB |           47 |           64 |     537 |    1,205 |      736 |          210 |    2,154 |  3,260 |   5,770 |
+| Human proteome, n = 100      |  20,652 |  13 MiB |           68 |           76 |     542 |    1,206 |      737 |          208 |    2,154 |  3,304 |   5,778 |
+| Human proteome, n = 1000     |  20,652 |  13 MiB |          180 |          147 |     555 |    1,206 |      736 |          260 |    2,155 |  3,315 |   5,802 |
+| Human proteome, n = 10000    |  20,652 |  13 MiB |          402 |          442 |     554 |    1,206 |      737 |          590 |    2,154 |  4,135 |   5,802 |
 
 Spread between runs, half the distance between the quartiles of the time as a share of the median:
 
 | File                         | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools | SeqKit | pyfaidx |
 | ---------------------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | -----: | ------: |
-| Human genome, n = 1          |     194 | 2.9 GiB |         1.5% |         2.6% |    0.4% |     0.4% |     0.9% |         0.3% |     2.0% |   0.6% |    0.1% |
-| Human genome, n = 10         |     194 | 2.9 GiB |        11.6% |        14.5% |   19.0% |    12.6% |     2.0% |         9.7% |    21.0% |  17.8% |   21.3% |
-| Human genome, n = 100        |     194 | 2.9 GiB |         0.6% |         1.6% |    2.3% |     3.6% |     1.3% |         0.5% |     2.7% |   0.9% |    0.1% |
-| Human genome, n = 1000       |     194 | 2.9 GiB |         0.5% |         5.6% |    0.6% |     1.3% |     6.5% |         0.5% |     3.7% |   1.7% |    2.1% |
-| Human genome, n = 10000      |     194 | 2.9 GiB |         0.4% |         0.4% |    0.6% |     1.6% |     1.2% |         0.5% |     2.1% |   1.5% |    0.5% |
-| Human transcripts, n = 1     | 254,070 | 459 MiB |         1.4% |         0.8% |    0.9% |     0.1% |     1.0% |         1.4% |     0.9% |   3.2% |    2.4% |
-| Human transcripts, n = 10    | 254,070 | 459 MiB |         1.8% |         0.7% |    1.2% |     4.3% |     2.7% |         5.1% |     0.4% |   4.1% |    2.4% |
-| Human transcripts, n = 100   | 254,070 | 459 MiB |         1.2% |         1.5% |   11.1% |     3.4% |     3.8% |         2.6% |     2.1% |   3.8% |    4.6% |
-| Human transcripts, n = 1000  | 254,070 | 459 MiB |         4.8% |        11.4% |   13.7% |     2.1% |     2.9% |         1.7% |     3.6% |  10.2% |    8.0% |
-| Human transcripts, n = 10000 | 254,070 | 459 MiB |         1.6% |         4.9% |    4.7% |     0.9% |     1.3% |         6.2% |     1.6% |   6.8% |    1.0% |
-| Human proteome, n = 1        |  20,652 |  13 MiB |         2.5% |         1.6% |    0.8% |     0.2% |     1.2% |         0.7% |     1.4% |   3.9% |    1.8% |
-| Human proteome, n = 10       |  20,652 |  13 MiB |         1.0% |         1.0% |    1.8% |     1.3% |     0.8% |         0.8% |     3.5% |   1.3% |    0.8% |
-| Human proteome, n = 100      |  20,652 |  13 MiB |         1.9% |         1.9% |    0.7% |     0.3% |     2.2% |         0.6% |     2.8% |   1.2% |    1.6% |
-| Human proteome, n = 1000     |  20,652 |  13 MiB |         1.4% |         1.9% |    4.6% |    13.5% |     5.7% |         4.5% |     5.7% |  11.9% |    1.8% |
-| Human proteome, n = 10000    |  20,652 |  13 MiB |         9.6% |         7.8% |    9.0% |     5.7% |     4.0% |        14.0% |     3.5% |   7.2% |    4.4% |
+| Human genome, n = 1          |     194 | 2.9 GiB |         1.2% |        13.9% |    3.0% |     4.6% |    14.9% |         4.5% |     6.4% |  22.7% |    7.4% |
+| Human genome, n = 10         |     194 | 2.9 GiB |         1.1% |         1.4% |   10.9% |     2.0% |     4.5% |         3.3% |     2.7% |   2.6% |    4.7% |
+| Human genome, n = 100        |     194 | 2.9 GiB |         0.7% |         1.7% |    5.9% |     3.3% |     8.2% |         2.4% |     3.7% |   2.7% |    1.5% |
+| Human genome, n = 1000       |     194 | 2.9 GiB |         1.5% |         1.5% |    2.3% |     3.6% |     3.3% |         0.9% |     2.8% |   0.7% |    1.4% |
+| Human genome, n = 10000      |     194 | 2.9 GiB |         5.0% |        16.8% |   12.3% |     6.9% |     7.5% |         7.1% |    12.6% |  17.4% |   10.9% |
+| Human transcripts, n = 1     | 254,070 | 459 MiB |         5.3% |         8.8% |    9.2% |     2.0% |     2.4% |         3.9% |     3.8% |   8.0% |    3.0% |
+| Human transcripts, n = 10    | 254,070 | 459 MiB |         8.1% |         8.6% |    7.8% |     5.0% |     5.0% |         7.5% |     7.8% |  10.1% |    8.2% |
+| Human transcripts, n = 100   | 254,070 | 459 MiB |         4.6% |         2.9% |    7.4% |     4.6% |     2.5% |         4.7% |     1.9% |   4.1% |    3.4% |
+| Human transcripts, n = 1000  | 254,070 | 459 MiB |         4.1% |         1.3% |    2.7% |     1.4% |     3.3% |         6.2% |     3.6% |   7.6% |    5.3% |
+| Human transcripts, n = 10000 | 254,070 | 459 MiB |         1.1% |        13.9% |    5.7% |     2.4% |     2.7% |         3.0% |     4.7% |   2.4% |    3.7% |
+| Human proteome, n = 1        |  20,652 |  13 MiB |         8.1% |         2.7% |   11.2% |     5.1% |     4.9% |         4.5% |     3.4% |   2.8% |    2.2% |
+| Human proteome, n = 10       |  20,652 |  13 MiB |         1.3% |         0.3% |    1.1% |     2.3% |     2.0% |         1.3% |     3.5% |   6.5% |    3.9% |
+| Human proteome, n = 100      |  20,652 |  13 MiB |        12.9% |        16.4% |    2.5% |     9.3% |    14.5% |        17.2% |     5.7% |  20.8% |   10.9% |
+| Human proteome, n = 1000     |  20,652 |  13 MiB |         7.2% |         3.4% |    2.1% |     4.7% |     6.7% |         1.9% |     9.4% |   2.3% |    2.2% |
+| Human proteome, n = 10000    |  20,652 |  13 MiB |         3.8% |         1.0% |    1.5% |     6.6% |     5.8% |        20.5% |     5.2% |   3.8% |    3.2% |
 
 </details>
 
@@ -317,11 +318,11 @@ A short region is all start-up. A long one shows how a tool moves bases: through
 
 | File                          | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | bedtools | fastahack (part) |  SeqKit | pyfaidx |
 | ----------------------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -------: | ---------------: | ------: | ------: |
-| Human genome, bases = 100     |     194 | 2.9 GiB |       0.5 ms |       0.5 ms |  1.3 ms |   1.2 ms |   1.4 ms |   2.8 ms |           2.2 ms | 23.0 ms | 83.3 ms |
-| Human genome, bases = 1000    |     194 | 2.9 GiB |       0.5 ms |       0.6 ms |  1.3 ms |   1.2 ms |   1.5 ms |   2.9 ms |           2.3 ms | 23.1 ms | 83.8 ms |
-| Human genome, bases = 10000   |     194 | 2.9 GiB |       0.5 ms |       0.6 ms |  1.3 ms |   1.2 ms |   1.4 ms |   2.8 ms |           2.0 ms | 22.6 ms | 81.6 ms |
-| Human genome, bases = 100000  |     194 | 2.9 GiB |       0.7 ms |       0.7 ms |  1.5 ms |   1.3 ms |   1.5 ms |   3.3 ms |           2.2 ms | 22.5 ms | 82.0 ms |
-| Human genome, bases = 1000000 |     194 | 2.9 GiB |       1.0 ms |       1.0 ms |  2.9 ms |   2.6 ms |   2.6 ms |   9.3 ms |           4.2 ms | 26.5 ms |  103 ms |
+| Human genome, bases = 100     |     194 | 2.9 GiB |       0.4 ms |       0.5 ms |  0.9 ms |   0.9 ms |   1.0 ms |   2.2 ms |           1.5 ms | 16.6 ms | 59.1 ms |
+| Human genome, bases = 1000    |     194 | 2.9 GiB |       0.4 ms |       0.4 ms |  0.9 ms |   0.8 ms |   1.0 ms |   2.0 ms |           1.4 ms | 15.3 ms | 57.2 ms |
+| Human genome, bases = 10000   |     194 | 2.9 GiB |       0.4 ms |       0.5 ms |  0.9 ms |   0.8 ms |   1.0 ms |   2.1 ms |           1.4 ms | 15.3 ms | 57.5 ms |
+| Human genome, bases = 100000  |     194 | 2.9 GiB |       0.5 ms |       0.6 ms |  1.1 ms |   0.9 ms |   1.1 ms |   2.5 ms |           1.5 ms | 15.4 ms | 56.9 ms |
+| Human genome, bases = 1000000 |     194 | 2.9 GiB |       0.8 ms |       0.8 ms |  2.1 ms |   2.0 ms |   1.9 ms |   6.8 ms |           3.3 ms | 19.0 ms | 75.3 ms |
 
 <details><summary>Memory, multiples of z-fasta's, page faults, and spread</summary>
 
@@ -329,51 +330,51 @@ Peak memory:
 
 | File                          | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | bedtools | fastahack (part) |   SeqKit |  pyfaidx |
 | ----------------------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -------: | ---------------: | -------: | -------: |
-| Human genome, bases = 100     |     194 | 2.9 GiB |      0.6 MiB |      0.6 MiB | 2.0 MiB |  2.2 MiB |  3.5 MiB |  5.8 MiB |          4.2 MiB | 19.3 MiB | 18.9 MiB |
-| Human genome, bases = 1000    |     194 | 2.9 GiB |      0.6 MiB |      0.6 MiB | 1.9 MiB |  2.2 MiB |  3.5 MiB |  5.9 MiB |          4.2 MiB | 19.1 MiB | 18.9 MiB |
-| Human genome, bases = 10000   |     194 | 2.9 GiB |      0.6 MiB |      0.6 MiB | 2.0 MiB |  2.2 MiB |  3.5 MiB |  5.9 MiB |          4.2 MiB | 19.3 MiB | 18.9 MiB |
-| Human genome, bases = 100000  |     194 | 2.9 GiB |      0.8 MiB |      0.8 MiB | 2.2 MiB |  2.4 MiB |  3.5 MiB |  6.1 MiB |          4.3 MiB | 19.3 MiB | 18.9 MiB |
-| Human genome, bases = 1000000 |     194 | 2.9 GiB |      0.8 MiB |      0.8 MiB | 2.9 MiB |  3.2 MiB |  4.2 MiB |  7.5 MiB |          5.7 MiB | 21.6 MiB | 20.6 MiB |
+| Human genome, bases = 100     |     194 | 2.9 GiB |      0.8 MiB |      0.8 MiB | 2.0 MiB |  2.0 MiB |  3.5 MiB |  5.9 MiB |          4.2 MiB | 18.0 MiB | 18.9 MiB |
+| Human genome, bases = 1000    |     194 | 2.9 GiB |      0.8 MiB |      0.8 MiB | 2.0 MiB |  2.1 MiB |  3.5 MiB |  5.9 MiB |          4.2 MiB | 18.2 MiB | 18.9 MiB |
+| Human genome, bases = 10000   |     194 | 2.9 GiB |      0.8 MiB |      0.8 MiB | 2.2 MiB |  2.1 MiB |  3.5 MiB |  5.9 MiB |          4.2 MiB | 18.2 MiB | 18.9 MiB |
+| Human genome, bases = 100000  |     194 | 2.9 GiB |      1.0 MiB |      1.0 MiB | 2.4 MiB |  2.4 MiB |  3.5 MiB |  6.1 MiB |          4.2 MiB | 18.2 MiB | 18.9 MiB |
+| Human genome, bases = 1000000 |     194 | 2.9 GiB |      1.0 MiB |      1.0 MiB | 3.0 MiB |  3.2 MiB |  4.2 MiB |  7.6 MiB |          5.7 MiB | 20.7 MiB | 20.7 MiB |
 
 Time as a multiple of z-fasta's:
 
 | File                          | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | bedtools | fastahack (part) | SeqKit | pyfaidx |
 | ----------------------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -------: | ---------------: | -----: | ------: |
-| Human genome, bases = 100     |     194 | 2.9 GiB |        1.00x |        1.03x |   2.39x |    2.33x |    2.70x |    5.32x |            4.14x |  44.1x |    159x |
-| Human genome, bases = 1000    |     194 | 2.9 GiB |        1.00x |        1.08x |   2.38x |    2.31x |    2.76x |    5.44x |            4.45x |  43.7x |    159x |
-| Human genome, bases = 10000   |     194 | 2.9 GiB |        1.00x |        1.10x |   2.41x |    2.29x |    2.61x |    5.32x |            3.84x |  42.8x |    155x |
-| Human genome, bases = 100000  |     194 | 2.9 GiB |        1.00x |        1.07x |   2.19x |    1.96x |    2.18x |    4.96x |            3.34x |  33.5x |    122x |
-| Human genome, bases = 1000000 |     194 | 2.9 GiB |        1.00x |        1.03x |   2.97x |    2.72x |    2.69x |    9.60x |            4.37x |  27.4x |    107x |
+| Human genome, bases = 100     |     194 | 2.9 GiB |        1.00x |        1.14x |   2.23x |    2.06x |    2.45x |    5.15x |            3.53x |  39.7x |    141x |
+| Human genome, bases = 1000    |     194 | 2.9 GiB |        1.00x |        1.10x |   2.20x |    2.04x |    2.40x |    4.98x |            3.46x |  37.3x |    140x |
+| Human genome, bases = 10000   |     194 | 2.9 GiB |        1.00x |        1.13x |   2.11x |    1.95x |    2.29x |    4.88x |            3.22x |  35.3x |    133x |
+| Human genome, bases = 100000  |     194 | 2.9 GiB |        1.00x |        1.10x |   2.04x |    1.78x |    2.04x |    4.63x |            2.82x |  28.9x |    107x |
+| Human genome, bases = 1000000 |     194 | 2.9 GiB |        1.00x |        1.05x |   2.76x |    2.63x |    2.55x |    8.97x |            4.42x |  25.2x |   99.9x |
 
 Peak memory as a multiple of z-fasta's:
 
 | File                          | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | bedtools | fastahack (part) | SeqKit | pyfaidx |
 | ----------------------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -------: | ---------------: | -----: | ------: |
-| Human genome, bases = 100     |     194 | 2.9 GiB |        1.00x |        1.00x |   3.43x |    3.85x |    5.98x |    10.1x |            7.28x |  33.4x |   32.7x |
-| Human genome, bases = 1000    |     194 | 2.9 GiB |        1.00x |        1.00x |   3.36x |    3.73x |    5.98x |    10.1x |            7.28x |  33.0x |   32.7x |
-| Human genome, bases = 10000   |     194 | 2.9 GiB |        1.00x |        1.00x |   3.38x |    3.84x |    5.98x |    10.2x |            7.28x |  33.4x |   32.7x |
-| Human genome, bases = 100000  |     194 | 2.9 GiB |        1.00x |        1.00x |   2.68x |    2.94x |    4.25x |    7.40x |            5.14x |  23.3x |   22.8x |
-| Human genome, bases = 1000000 |     194 | 2.9 GiB |        1.00x |        1.00x |   3.55x |    3.84x |    5.08x |    9.00x |            6.89x |  26.0x |   24.9x |
+| Human genome, bases = 100     |     194 | 2.9 GiB |        1.00x |        1.00x |   2.57x |    2.59x |    4.55x |    7.67x |            5.49x |  23.5x |   24.7x |
+| Human genome, bases = 1000    |     194 | 2.9 GiB |        1.00x |        1.00x |   2.57x |    2.79x |    4.52x |    7.67x |            5.49x |  23.8x |   24.7x |
+| Human genome, bases = 10000   |     194 | 2.9 GiB |        1.00x |        1.00x |   2.83x |    2.79x |    4.52x |    7.68x |            5.49x |  23.8x |   24.7x |
+| Human genome, bases = 100000  |     194 | 2.9 GiB |        1.00x |        1.00x |   2.39x |    2.40x |    3.40x |    6.04x |            4.14x |  18.0x |   18.6x |
+| Human genome, bases = 1000000 |     194 | 2.9 GiB |        1.00x |        1.00x |   2.92x |    3.13x |    4.13x |    7.49x |            5.62x |  20.4x |   20.3x |
 
 Page faults:
 
 | File                          | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | bedtools | fastahack (part) | SeqKit | pyfaidx |
 | ----------------------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -------: | ---------------: | -----: | ------: |
-| Human genome, bases = 100     |     194 | 2.9 GiB |           34 |           37 |      92 |      100 |      147 |      228 |              154 |  2,042 |   3,211 |
-| Human genome, bases = 1000    |     194 | 2.9 GiB |           35 |           37 |      92 |      100 |      147 |      228 |              154 |  1,989 |   3,212 |
-| Human genome, bases = 10000   |     194 | 2.9 GiB |           40 |           44 |      95 |      105 |      148 |      229 |              158 |  2,049 |   3,216 |
-| Human genome, bases = 100000  |     194 | 2.9 GiB |           88 |           91 |     141 |      128 |      170 |      277 |              202 |  2,049 |   3,265 |
-| Human genome, bases = 1000000 |     194 | 2.9 GiB |          127 |          130 |     360 |      391 |      392 |      719 |              651 |  2,556 |   3,986 |
+| Human genome, bases = 100     |     194 | 2.9 GiB |           41 |           43 |      91 |      101 |      148 |      229 |              154 |  2,044 |   3,211 |
+| Human genome, bases = 1000    |     194 | 2.9 GiB |           42 |           43 |      93 |      102 |      149 |      230 |              154 |  2,065 |   3,211 |
+| Human genome, bases = 10000   |     194 | 2.9 GiB |           48 |           49 |      96 |      105 |      147 |      228 |              158 |  2,052 |   3,217 |
+| Human genome, bases = 100000  |     194 | 2.9 GiB |           96 |           97 |     140 |      129 |      172 |      278 |              203 |  2,067 |   3,266 |
+| Human genome, bases = 1000000 |     194 | 2.9 GiB |          134 |          136 |     360 |      393 |      393 |      719 |              652 |  2,631 |   3,987 |
 
 Spread between runs, half the distance between the quartiles of the time as a share of the median:
 
 | File                          | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | bedtools | fastahack (part) | SeqKit | pyfaidx |
 | ----------------------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -------: | ---------------: | -----: | ------: |
-| Human genome, bases = 100     |     194 | 2.9 GiB |         0.3% |         0.6% |    0.7% |     0.9% |     0.9% |     0.7% |             1.3% |   0.9% |    0.3% |
-| Human genome, bases = 1000    |     194 | 2.9 GiB |         1.5% |         1.1% |    0.9% |     0.6% |     1.1% |     1.3% |             4.0% |   0.6% |    0.6% |
-| Human genome, bases = 10000   |     194 | 2.9 GiB |         2.8% |         2.2% |    0.3% |     0.8% |     0.7% |     0.5% |             4.2% |   0.1% |    1.0% |
-| Human genome, bases = 100000  |     194 | 2.9 GiB |         1.1% |         0.8% |    4.2% |     1.7% |     1.0% |     0.5% |             3.3% |   0.6% |    0.4% |
-| Human genome, bases = 1000000 |     194 | 2.9 GiB |         0.8% |         0.5% |    0.2% |     2.1% |     0.6% |     0.0% |             2.7% |   0.9% |    0.2% |
+| Human genome, bases = 100     |     194 | 2.9 GiB |        12.4% |         7.3% |    6.0% |     2.3% |     3.3% |     2.2% |            13.0% |   3.6% |    4.2% |
+| Human genome, bases = 1000    |     194 | 2.9 GiB |         2.9% |         3.3% |    2.8% |     6.9% |     3.1% |    20.8% |            10.1% |  15.3% |    2.2% |
+| Human genome, bases = 10000   |     194 | 2.9 GiB |         1.5% |         8.4% |    3.5% |     6.0% |     2.7% |     3.0% |             4.5% |   2.2% |    4.0% |
+| Human genome, bases = 100000  |     194 | 2.9 GiB |         1.4% |         2.0% |    2.5% |     2.9% |     1.8% |     2.5% |             1.5% |   1.0% |    7.0% |
+| Human genome, bases = 1000000 |     194 | 2.9 GiB |         1.5% |         2.7% |    1.5% |     3.7% |     2.9% |     1.7% |             0.9% |   4.0% |    2.5% |
 
 </details>
 
@@ -387,10 +388,10 @@ Spread between runs, half the distance between the quartiles of the time as a sh
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | fastahack (part) |  SeqKit | pyfaidx |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | ---------------: | ------: | ------: |
-| Human genome      |     194 | 2.9 GiB |      25.8 ms |      24.4 ms |  327 ms |   274 ms |   265 ms |       2.25 s |           540 ms |  874 ms |  4.17 s |
-| Human transcripts | 254,070 | 459 MiB |       0.6 ms |       9.2 ms | 81.7 ms |   340 ms |   332 ms |       228 ms |           674 ms |  458 ms |  1.32 s |
-| Human proteome    |  20,652 |  13 MiB |       0.5 ms |       0.8 ms |  5.2 ms |   9.9 ms |  10.6 ms |       7.7 ms |          30.8 ms | 32.0 ms |  132 ms |
-| Swiss-Prot        | 575,748 | 275 MiB |       0.5 ms |       8.1 ms |  122 ms |   450 ms |   429 ms |       142 ms |           1.37 s |  808 ms |  2.85 s |
+| Human genome      |     194 | 2.9 GiB |      18.0 ms |      18.5 ms |  253 ms |   211 ms |   224 ms |       1.83 s |           465 ms |  700 ms |  3.68 s |
+| Human transcripts | 254,070 | 459 MiB |       0.6 ms |       5.7 ms | 71.0 ms |   279 ms |   271 ms |       181 ms |           563 ms |  419 ms |  1.12 s |
+| Human proteome    |  20,652 |  13 MiB |       0.5 ms |       0.6 ms |  4.5 ms |   8.4 ms |   9.4 ms |       7.1 ms |          26.3 ms | 27.6 ms |  111 ms |
+| Swiss-Prot        | 575,748 | 275 MiB |       0.5 ms |       5.0 ms |  102 ms |   398 ms |   330 ms |       113 ms |           1.06 s |  701 ms |  2.42 s |
 
 <details><summary>Memory, multiples of z-fasta's, page faults, and spread</summary>
 
@@ -398,46 +399,46 @@ Peak memory:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai |  noodles | rust-bio | samtools | seqtk (part) | fastahack (part) |   SeqKit |  pyfaidx |
 | ----------------- | ------: | ------: | -----------: | -----------: | -------: | -------: | -------: | -----------: | ---------------: | -------: | -------: |
-| Human genome      |     194 | 2.9 GiB |      0.8 MiB |      0.8 MiB |  239 MiB |  240 MiB |  240 MiB |      240 MiB |          487 MiB |  741 MiB |  501 MiB |
-| Human transcripts | 254,070 | 459 MiB |      0.8 MiB |      0.8 MiB | 47.5 MiB | 95.8 MiB | 61.0 MiB |      3.4 MiB |          138 MiB |  134 MiB |  176 MiB |
-| Human proteome    |  20,652 |  13 MiB |      0.6 MiB |      0.6 MiB |  3.7 MiB |  5.5 MiB |  5.5 MiB |      2.9 MiB |          9.0 MiB | 23.8 MiB | 28.7 MiB |
-| Swiss-Prot        | 575,748 | 275 MiB |      0.6 MiB |      0.6 MiB | 50.5 MiB |  104 MiB | 73.5 MiB |      2.9 MiB |          148 MiB |  193 MiB |  309 MiB |
+| Human genome      |     194 | 2.9 GiB |      1.0 MiB |      1.0 MiB |  239 MiB |  240 MiB |  240 MiB |      240 MiB |          487 MiB |  738 MiB |  501 MiB |
+| Human transcripts | 254,070 | 459 MiB |      1.0 MiB |      1.0 MiB | 47.5 MiB | 95.7 MiB | 61.0 MiB |      3.4 MiB |          138 MiB |  133 MiB |  176 MiB |
+| Human proteome    |  20,652 |  13 MiB |      0.8 MiB |      0.8 MiB |  3.7 MiB |  5.5 MiB |  5.5 MiB |      2.9 MiB |          9.0 MiB | 22.7 MiB | 28.7 MiB |
+| Swiss-Prot        | 575,748 | 275 MiB |      0.8 MiB |      0.8 MiB | 50.5 MiB |  104 MiB | 73.5 MiB |      2.9 MiB |          148 MiB |  186 MiB |  309 MiB |
 
 Time as a multiple of z-fasta's:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | fastahack (part) | SeqKit | pyfaidx |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | ---------------: | -----: | ------: |
-| Human genome      |     194 | 2.9 GiB |        1.00x |        0.94x |   12.7x |    10.6x |    10.3x |        87.1x |            20.9x |  33.8x |    162x |
-| Human transcripts | 254,070 | 459 MiB |        1.00x |        14.8x |    131x |     547x |     534x |         367x |           1,083x |   736x |  2,119x |
-| Human proteome    |  20,652 |  13 MiB |        1.00x |        1.64x |   10.8x |    20.6x |    21.9x |        15.9x |            63.8x |  66.3x |    273x |
-| Swiss-Prot        | 575,748 | 275 MiB |        1.00x |        15.9x |    241x |     886x |     844x |         280x |           2,691x | 1,591x |  5,603x |
+| Human genome      |     194 | 2.9 GiB |        1.00x |        1.03x |   14.1x |    11.7x |    12.5x |         102x |            25.9x |  39.0x |    205x |
+| Human transcripts | 254,070 | 459 MiB |        1.00x |        9.91x |    123x |     481x |     468x |         313x |             972x |   724x |  1,928x |
+| Human proteome    |  20,652 |  13 MiB |        1.00x |        1.39x |   9.89x |    18.3x |    20.4x |        15.5x |            57.2x |  59.9x |    241x |
+| Swiss-Prot        | 575,748 | 275 MiB |        1.00x |        10.8x |    221x |     865x |     717x |         246x |           2,305x | 1,525x |  5,260x |
 
 Peak memory as a multiple of z-fasta's:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | fastahack (part) | SeqKit | pyfaidx |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | ---------------: | -----: | ------: |
-| Human genome      |     194 | 2.9 GiB |        1.00x |        1.00x |    289x |     289x |     290x |         290x |             588x |   894x |    605x |
-| Human transcripts | 254,070 | 459 MiB |        1.00x |        1.00x |   57.3x |     116x |    73.7x |        4.07x |             166x |   161x |    212x |
-| Human proteome    |  20,652 |  13 MiB |        1.00x |        1.00x |   6.45x |    9.56x |    9.44x |        4.99x |            15.5x |  41.2x |   49.6x |
-| Swiss-Prot        | 575,748 | 275 MiB |        1.00x |        1.00x |   87.3x |     180x |     127x |        4.98x |             256x |   334x |    535x |
+| Human genome      |     194 | 2.9 GiB |        1.00x |        1.00x |    236x |     236x |     237x |         237x |             479x |   727x |    494x |
+| Human transcripts | 254,070 | 459 MiB |        1.00x |        1.00x |   46.7x |    94.3x |    60.0x |        3.32x |             136x |   131x |    173x |
+| Human proteome    |  20,652 |  13 MiB |        1.00x |        1.00x |   4.84x |    7.23x |    7.13x |        3.77x |            11.7x |  29.7x |   37.4x |
+| Swiss-Prot        | 575,748 | 275 MiB |        1.00x |        1.00x |   65.9x |     136x |    95.9x |        3.77x |             193x |   244x |    404x |
 
 Page faults:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | fastahack (part) |  SeqKit | pyfaidx |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | ---------------: | ------: | ------: |
-| Human genome      |     194 | 2.9 GiB |           98 |          100 |  60,934 |   60,943 |   60,927 |       61,042 |          123,740 | 186,716 | 187,615 |
-| Human transcripts | 254,070 | 459 MiB |           98 |          115 |  11,736 |   28,138 |   14,958 |          345 |           36,444 |  32,065 |  46,075 |
-| Human proteome    |  20,652 |  13 MiB |           51 |           68 |     543 |    1,212 |      735 |          208 |            1,655 |   3,217 |   5,755 |
-| Swiss-Prot        | 575,748 | 275 MiB |           51 |           68 |  12,477 |   33,863 |   18,140 |          208 |           44,382 |  48,069 |  83,155 |
+| Human genome      |     194 | 2.9 GiB |          105 |          106 |  60,935 |   60,943 |   60,929 |       61,043 |          123,742 | 186,654 | 187,614 |
+| Human transcripts | 254,070 | 459 MiB |          105 |          121 |  11,738 |   28,137 |   14,960 |          345 |           36,444 |  32,226 |  46,077 |
+| Human proteome    |  20,652 |  13 MiB |           58 |           74 |     544 |    1,213 |      736 |          208 |            1,655 |   3,186 |   5,755 |
+| Swiss-Prot        | 575,748 | 275 MiB |           58 |           74 |  12,477 |   33,863 |   18,140 |          208 |           44,381 |  46,663 |  83,155 |
 
 Spread between runs, half the distance between the quartiles of the time as a share of the median:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | fastahack (part) | SeqKit | pyfaidx |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | ---------------: | -----: | ------: |
-| Human genome      |     194 | 2.9 GiB |         5.5% |         4.2% |   14.0% |     0.3% |     5.0% |         1.0% |             5.0% |   1.4% |    2.3% |
-| Human transcripts | 254,070 | 459 MiB |         0.8% |         3.8% |    1.4% |     2.4% |     3.7% |         1.8% |             3.5% |   2.0% |    2.4% |
-| Human proteome    |  20,652 |  13 MiB |         1.6% |         0.8% |    0.1% |     1.1% |     1.4% |         1.3% |             1.7% |   2.1% |    2.3% |
-| Swiss-Prot        | 575,748 | 275 MiB |         2.4% |        21.3% |    7.6% |     2.9% |    13.6% |         8.5% |             5.3% |   0.8% |    2.6% |
+| Human genome      |     194 | 2.9 GiB |         7.8% |         5.6% |   11.8% |     9.6% |     5.9% |         4.4% |            10.3% |   1.6% |    8.6% |
+| Human transcripts | 254,070 | 459 MiB |         1.6% |         2.8% |    0.5% |     1.8% |     3.6% |         0.7% |             2.5% |   3.7% |    1.8% |
+| Human proteome    |  20,652 |  13 MiB |         1.3% |         1.9% |    1.7% |     0.5% |     2.0% |         1.6% |             1.1% |   1.4% |    0.9% |
+| Swiss-Prot        | 575,748 | 275 MiB |         0.9% |         2.0% |    0.6% |     1.9% |     5.9% |         1.2% |             1.9% |   3.0% |    1.8% |
 
 </details>
 
@@ -445,9 +446,9 @@ The longest record is chromosome 1 in the genome and titin in the proteome. z-fa
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) |  SeqKit |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | ------: |
-| Human transcripts | 254,070 | 459 MiB |       3.6 ms |      12.5 ms |  515 ms |   321 ms |   317 ms |       239 ms |  489 ms |
-| Human proteome    |  20,652 |  13 MiB |       2.2 ms |       2.4 ms | 50.6 ms |  12.5 ms |  17.6 ms |      10.0 ms | 39.8 ms |
-| Swiss-Prot        | 575,748 | 275 MiB |       3.6 ms |      10.2 ms |  1.61 s |   460 ms |   414 ms |       159 ms |  834 ms |
+| Human transcripts | 254,070 | 459 MiB |       2.5 ms |       7.7 ms |  389 ms |   285 ms |   261 ms |       190 ms |  395 ms |
+| Human proteome    |  20,652 |  13 MiB |       1.9 ms |       2.1 ms | 40.5 ms |  10.3 ms |  15.5 ms |       8.8 ms | 34.0 ms |
+| Swiss-Prot        | 575,748 | 275 MiB |       2.7 ms |       7.7 ms |  1.43 s |   420 ms |   373 ms |       125 ms |  761 ms |
 
 <details><summary>Memory, multiples of z-fasta's, page faults, and spread</summary>
 
@@ -455,43 +456,119 @@ Peak memory:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai |  noodles | rust-bio | samtools | seqtk (part) |   SeqKit |
 | ----------------- | ------: | ------: | -----------: | -----------: | -------: | -------: | -------: | -----------: | -------: |
-| Human transcripts | 254,070 | 459 MiB |      1.1 MiB |      1.1 MiB | 46.9 MiB | 95.8 MiB | 60.7 MiB |      3.6 MiB |  135 MiB |
-| Human proteome    |  20,652 |  13 MiB |      1.1 MiB |      0.8 MiB |  3.7 MiB |  5.5 MiB |  5.5 MiB |      2.9 MiB | 24.1 MiB |
-| Swiss-Prot        | 575,748 | 275 MiB |      0.8 MiB |      0.8 MiB | 50.5 MiB |  104 MiB | 73.5 MiB |      2.9 MiB |  194 MiB |
+| Human transcripts | 254,070 | 459 MiB |      1.3 MiB |      1.3 MiB | 46.9 MiB | 95.8 MiB | 60.6 MiB |      3.6 MiB |  137 MiB |
+| Human proteome    |  20,652 |  13 MiB |      1.3 MiB |      1.0 MiB |  3.7 MiB |  5.5 MiB |  5.5 MiB |      2.9 MiB | 24.2 MiB |
+| Swiss-Prot        | 575,748 | 275 MiB |      1.0 MiB |      1.0 MiB | 50.4 MiB |  104 MiB | 73.4 MiB |      2.9 MiB |  196 MiB |
 
 Time as a multiple of z-fasta's:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | SeqKit |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -----: |
-| Human transcripts | 254,070 | 459 MiB |        1.00x |        3.45x |    142x |    88.3x |    87.1x |        65.8x |   134x |
-| Human proteome    |  20,652 |  13 MiB |        1.00x |        1.05x |   22.6x |    5.58x |    7.89x |        4.49x |  17.8x |
-| Swiss-Prot        | 575,748 | 275 MiB |        1.00x |        2.83x |    446x |     127x |     114x |        44.0x |   231x |
+| Human transcripts | 254,070 | 459 MiB |        1.00x |        3.13x |    158x |     116x |     106x |        77.0x |   160x |
+| Human proteome    |  20,652 |  13 MiB |        1.00x |        1.13x |   21.4x |    5.43x |    8.20x |        4.63x |  18.0x |
+| Swiss-Prot        | 575,748 | 275 MiB |        1.00x |        2.89x |    537x |     157x |     140x |        47.0x |   285x |
 
 Peak memory as a multiple of z-fasta's:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | SeqKit |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -----: |
-| Human transcripts | 254,070 | 459 MiB |        1.00x |        1.00x |   43.5x |    88.8x |    56.3x |        3.37x |   125x |
-| Human proteome    |  20,652 |  13 MiB |        1.00x |        0.78x |   3.45x |    5.13x |    5.06x |        2.67x |  22.3x |
-| Swiss-Prot        | 575,748 | 275 MiB |        1.00x |        1.02x |   60.9x |     126x |    88.7x |        3.48x |   234x |
+| Human transcripts | 254,070 | 459 MiB |        1.00x |        1.00x |   37.1x |    75.7x |    47.9x |        2.87x |   108x |
+| Human proteome    |  20,652 |  13 MiB |        1.00x |        0.80x |   2.90x |    4.37x |    4.31x |        2.28x |  19.2x |
+| Swiss-Prot        | 575,748 | 275 MiB |        1.00x |        1.00x |   49.7x |     103x |    72.3x |        2.84x |   193x |
 
 Page faults:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | SeqKit |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -----: |
-| Human transcripts | 254,070 | 459 MiB |          188 |          233 |  11,606 |   28,059 |   14,874 |          471 | 32,154 |
-| Human proteome    |  20,652 |  13 MiB |          184 |          151 |     545 |    1,206 |      734 |          253 |  3,244 |
-| Swiss-Prot        | 575,748 | 275 MiB |          130 |          149 |  12,477 |   33,854 |   18,140 |          255 | 48,171 |
+| Human transcripts | 254,070 | 459 MiB |          182 |          205 |  11,608 |   28,059 |   14,874 |          471 | 33,302 |
+| Human proteome    |  20,652 |  13 MiB |          178 |          145 |     547 |    1,208 |      736 |          255 |  3,502 |
+| Swiss-Prot        | 575,748 | 275 MiB |          123 |          142 |  12,478 |   33,854 |   18,139 |          255 | 49,803 |
 
 Spread between runs, half the distance between the quartiles of the time as a share of the median:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | SeqKit |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -----: |
-| Human transcripts | 254,070 | 459 MiB |         0.7% |         4.3% |    5.0% |     0.4% |     2.4% |         2.7% |   3.0% |
-| Human proteome    |  20,652 |  13 MiB |         4.3% |         3.3% |    1.1% |     8.0% |     3.7% |         6.5% |   4.7% |
-| Swiss-Prot        | 575,748 | 275 MiB |         1.1% |         2.7% |    1.3% |     0.9% |     1.3% |         0.6% |   1.8% |
+| Human transcripts | 254,070 | 459 MiB |         1.6% |         1.6% |    3.4% |     5.4% |     0.6% |         2.2% |   2.1% |
+| Human proteome    |  20,652 |  13 MiB |         3.1% |         1.8% |    1.0% |     2.5% |     1.3% |         1.2% |   2.9% |
+| Swiss-Prot        | 575,748 | 275 MiB |         0.8% |         2.8% |    1.4% |     1.8% |     2.6% |         3.1% |   2.0% |
 
 </details>
+
+SeqKit is asked with `faidx -l`, which keeps the order of the list.
+
+## Long lists of names
+
+Swiss-Prot has 575,748 records. Here 1,000 of them are asked for by name, then 100,000, then all, each time in the order of the file and shuffled:
+
+| File                               | Records |    Size | z-fasta .zfi | z-fasta .fai | rust-bio | samtools | seqtk (part) | SeqKit |
+| ---------------------------------- | ------: | ------: | -----------: | -----------: | -------: | -------: | -----------: | -----: |
+| Swiss-Prot, list = 1000            | 575,748 | 275 MiB |       2.7 ms |      10.6 ms |   472 ms |   409 ms |       133 ms | 242 ms |
+| Swiss-Prot, list = 1000-shuffled   | 575,748 | 275 MiB |       2.9 ms |       8.2 ms |   478 ms |   413 ms |       148 ms | 242 ms |
+| Swiss-Prot, list = 100000          | 575,748 | 275 MiB |      56.5 ms |      79.2 ms |   560 ms |   445 ms |       344 ms | 278 ms |
+| Swiss-Prot, list = 100000-shuffled | 575,748 | 275 MiB |       118 ms |       147 ms |   598 ms |   896 ms |       358 ms | 280 ms |
+| Swiss-Prot, list = all             | 575,748 | 275 MiB |       177 ms |       216 ms |   1.13 s |   763 ms |       1.27 s | 492 ms |
+| Swiss-Prot, list = all-shuffled    | 575,748 | 275 MiB |       668 ms |       839 ms |   1.57 s |   3.50 s |       1.42 s | 504 ms |
+
+<details><summary>Memory, multiples of z-fasta's, page faults, and spread</summary>
+
+Peak memory:
+
+| File                               | Records |    Size | z-fasta .zfi | z-fasta .fai | rust-bio | samtools | seqtk (part) |   SeqKit |
+| ---------------------------------- | ------: | ------: | -----------: | -----------: | -------: | -------: | -----------: | -------: |
+| Swiss-Prot, list = 1000            | 575,748 | 275 MiB |      1.0 MiB |      1.0 MiB |  104 MiB | 73.5 MiB |      2.9 MiB | 53.2 MiB |
+| Swiss-Prot, list = 1000-shuffled   | 575,748 | 275 MiB |      1.0 MiB |      1.0 MiB |  104 MiB | 73.5 MiB |      2.9 MiB | 53.5 MiB |
+| Swiss-Prot, list = 100000          | 575,748 | 275 MiB |      7.5 MiB |     12.0 MiB |  104 MiB | 73.5 MiB |     17.4 MiB | 62.7 MiB |
+| Swiss-Prot, list = 100000-shuffled | 575,748 | 275 MiB |      7.5 MiB |     12.0 MiB |  104 MiB | 73.5 MiB |     17.5 MiB | 62.7 MiB |
+| Swiss-Prot, list = all             | 575,748 | 275 MiB |      7.6 MiB |     38.9 MiB |  104 MiB | 73.5 MiB |     96.4 MiB | 80.5 MiB |
+| Swiss-Prot, list = all-shuffled    | 575,748 | 275 MiB |      7.6 MiB |     38.7 MiB |  104 MiB | 73.5 MiB |     96.6 MiB | 82.0 MiB |
+
+Time as a multiple of z-fasta's:
+
+| File                               | Records |    Size | z-fasta .zfi | z-fasta .fai | rust-bio | samtools | seqtk (part) | SeqKit |
+| ---------------------------------- | ------: | ------: | -----------: | -----------: | -------: | -------: | -----------: | -----: |
+| Swiss-Prot, list = 1000            | 575,748 | 275 MiB |        1.00x |        3.85x |     172x |     149x |        48.4x |  88.1x |
+| Swiss-Prot, list = 1000-shuffled   | 575,748 | 275 MiB |        1.00x |        2.81x |     163x |     141x |        50.3x |  82.4x |
+| Swiss-Prot, list = 100000          | 575,748 | 275 MiB |        1.00x |        1.40x |    9.91x |    7.87x |        6.09x |  4.93x |
+| Swiss-Prot, list = 100000-shuffled | 575,748 | 275 MiB |        1.00x |        1.24x |    5.05x |    7.58x |        3.02x |  2.37x |
+| Swiss-Prot, list = all             | 575,748 | 275 MiB |        1.00x |        1.22x |    6.38x |    4.31x |        7.19x |  2.78x |
+| Swiss-Prot, list = all-shuffled    | 575,748 | 275 MiB |        1.00x |        1.26x |    2.34x |    5.23x |        2.12x |  0.75x |
+
+Peak memory as a multiple of z-fasta's:
+
+| File                               | Records |    Size | z-fasta .zfi | z-fasta .fai | rust-bio | samtools | seqtk (part) | SeqKit |
+| ---------------------------------- | ------: | ------: | -----------: | -----------: | -------: | -------: | -----------: | -----: |
+| Swiss-Prot, list = 1000            | 575,748 | 275 MiB |        1.00x |        1.00x |     103x |    72.3x |        2.83x |  52.4x |
+| Swiss-Prot, list = 1000-shuffled   | 575,748 | 275 MiB |        1.00x |        1.00x |     103x |    72.3x |        2.84x |  52.7x |
+| Swiss-Prot, list = 100000          | 575,748 | 275 MiB |        1.00x |        1.60x |    13.9x |    9.80x |        2.32x |  8.37x |
+| Swiss-Prot, list = 100000-shuffled | 575,748 | 275 MiB |        1.00x |        1.61x |    13.9x |    9.81x |        2.34x |  8.38x |
+| Swiss-Prot, list = all             | 575,748 | 275 MiB |        1.00x |        5.15x |    13.8x |    9.71x |        12.7x |  10.6x |
+| Swiss-Prot, list = all-shuffled    | 575,748 | 275 MiB |        1.00x |        5.11x |    13.8x |    9.71x |        12.8x |  10.8x |
+
+Page faults:
+
+| File                               | Records |    Size | z-fasta .zfi | z-fasta .fai | rust-bio | samtools | seqtk (part) | SeqKit |
+| ---------------------------------- | ------: | ------: | -----------: | -----------: | -------: | -------: | -----------: | -----: |
+| Swiss-Prot, list = 1000            | 575,748 | 275 MiB |          124 |          143 |   33,856 |   18,140 |          254 | 10,892 |
+| Swiss-Prot, list = 1000-shuffled   | 575,748 | 275 MiB |          124 |          142 |   33,855 |   18,140 |          256 | 10,923 |
+| Swiss-Prot, list = 100000          | 575,748 | 275 MiB |        2,436 |        3,482 |   33,867 |   18,151 |        4,077 | 13,294 |
+| Swiss-Prot, list = 100000-shuffled | 575,748 | 275 MiB |        2,435 |        3,455 |   33,866 |   18,150 |        4,078 | 13,281 |
+| Swiss-Prot, list = all             | 575,748 | 275 MiB |        3,301 |       11,310 |   33,866 |   18,149 |       24,359 | 17,926 |
+| Swiss-Prot, list = all-shuffled    | 575,748 | 275 MiB |        3,299 |       11,253 |   33,866 |   18,149 |       24,359 | 18,269 |
+
+Spread between runs, half the distance between the quartiles of the time as a share of the median:
+
+| File                               | Records |    Size | z-fasta .zfi | z-fasta .fai | rust-bio | samtools | seqtk (part) | SeqKit |
+| ---------------------------------- | ------: | ------: | -----------: | -----------: | -------: | -------: | -----------: | -----: |
+| Swiss-Prot, list = 1000            | 575,748 | 275 MiB |         1.0% |         6.4% |     2.6% |     1.6% |         0.6% |   1.2% |
+| Swiss-Prot, list = 1000-shuffled   | 575,748 | 275 MiB |         8.8% |         6.2% |     3.2% |     4.5% |         3.1% |   1.1% |
+| Swiss-Prot, list = 100000          | 575,748 | 275 MiB |         1.5% |         2.2% |     2.2% |     5.9% |         4.0% |   1.1% |
+| Swiss-Prot, list = 100000-shuffled | 575,748 | 275 MiB |         1.3% |         3.1% |     0.8% |     0.8% |         1.5% |   2.4% |
+| Swiss-Prot, list = all             | 575,748 | 275 MiB |         0.7% |         1.1% |     1.6% |     1.8% |         1.7% |   0.2% |
+| Swiss-Prot, list = all-shuffled    | 575,748 | 275 MiB |         2.2% |         3.2% |     1.8% |     2.4% |         1.9% |   1.0% |
+
+</details>
+
+z-fasta, rust-bio, and samtools write the records in the order of the list, so a shuffled one sends them back and forth through the file. SeqKit, here with `grep -f`, and seqtk read the whole file and write in its order, whatever the list says. Where that order will do, a shuffled list costs them nothing. noodles is not timed: it searches its index from the start for every name, and 100,000 names take it more than a minute.
 
 ## Reverse complement
 
@@ -499,7 +576,7 @@ Spread between runs, half the distance between the quartiles of the time as a sh
 
 | File         | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools |  SeqKit | pyfaidx |
 | ------------ | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | ------: | ------: |
-| Human genome |     194 | 2.9 GiB |       0.9 ms |       0.9 ms |  3.4 ms |   3.1 ms |   2.9 ms |       1.43 s |  14.2 ms | 26.5 ms | 95.2 ms |
+| Human genome |     194 | 2.9 GiB |       0.8 ms |       0.9 ms |  2.9 ms |   2.8 ms |   2.5 ms |       1.26 s |  12.6 ms | 23.2 ms | 81.4 ms |
 
 <details><summary>Memory, multiples of z-fasta's, page faults, and spread</summary>
 
@@ -507,31 +584,31 @@ Peak memory:
 
 | File         | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools |   SeqKit |  pyfaidx |
 | ------------ | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | -------: | -------: |
-| Human genome |     194 | 2.9 GiB |      0.8 MiB |      0.8 MiB | 4.0 MiB |  3.9 MiB |  4.3 MiB |      241 MiB |  7.6 MiB | 21.3 MiB | 20.7 MiB |
+| Human genome |     194 | 2.9 GiB |      1.0 MiB |      1.0 MiB | 4.0 MiB |  3.9 MiB |  4.2 MiB |      241 MiB |  7.6 MiB | 20.7 MiB | 20.7 MiB |
 
 Time as a multiple of z-fasta's:
 
 | File         | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools | SeqKit | pyfaidx |
 | ------------ | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | -----: | ------: |
-| Human genome |     194 | 2.9 GiB |        1.00x |        0.98x |   3.75x |    3.48x |    3.19x |       1,588x |    15.8x |  29.5x |    106x |
+| Human genome |     194 | 2.9 GiB |        1.00x |        1.03x |   3.48x |    3.33x |    3.06x |       1,516x |    15.2x |  28.0x |   98.1x |
 
 Peak memory as a multiple of z-fasta's:
 
 | File         | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools | SeqKit | pyfaidx |
 | ------------ | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | -----: | ------: |
-| Human genome |     194 | 2.9 GiB |        1.00x |        1.00x |   4.77x |    4.77x |    5.16x |         292x |    9.18x |  25.7x |   25.0x |
+| Human genome |     194 | 2.9 GiB |        1.00x |        1.00x |   3.89x |    3.89x |    4.14x |         238x |    7.49x |  20.4x |   20.4x |
 
 Page faults:
 
 | File         | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools | SeqKit | pyfaidx |
 | ------------ | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | -----: | ------: |
-| Human genome |     194 | 2.9 GiB |           96 |           98 |     605 |      636 |      391 |       61,289 |      718 |  2,501 |   4,200 |
+| Human genome |     194 | 2.9 GiB |          102 |          104 |     605 |      638 |      393 |       61,289 |      718 |  2,743 |   4,201 |
 
 Spread between runs, half the distance between the quartiles of the time as a share of the median:
 
 | File         | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools | seqtk (part) | bedtools | SeqKit | pyfaidx |
 | ------------ | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: | -----------: | -------: | -----: | ------: |
-| Human genome |     194 | 2.9 GiB |         3.0% |         6.2% |    1.5% |     2.1% |     2.6% |         0.2% |     1.0% |   2.6% |    7.3% |
+| Human genome |     194 | 2.9 GiB |        11.3% |         4.3% |    3.2% |     6.0% |    11.8% |         2.8% |     2.2% |   2.4% |    7.8% |
 
 </details>
 
@@ -540,9 +617,9 @@ What turning costs z-fasta, on the same bases: as they are, with `--complement-o
 | File                           | Records |    Size | z-fasta .zfi | z-fasta .fai |
 | ------------------------------ | ------: | ------: | -----------: | -----------: |
 | Human genome, how = plain      |     194 | 2.9 GiB |       0.9 ms |       0.9 ms |
-| Human genome, how = complement |     194 | 2.9 GiB |       1.4 ms |       1.4 ms |
-| Human genome, how = reverse    |     194 | 2.9 GiB |       0.7 ms |       0.8 ms |
-| Human genome, how = rc         |     194 | 2.9 GiB |       1.0 ms |       0.9 ms |
+| Human genome, how = complement |     194 | 2.9 GiB |       1.8 ms |       1.8 ms |
+| Human genome, how = reverse    |     194 | 2.9 GiB |       0.9 ms |       0.9 ms |
+| Human genome, how = rc         |     194 | 2.9 GiB |       0.7 ms |       0.7 ms |
 
 ## With a `.fai` instead
 
@@ -550,15 +627,15 @@ The same region through each index. The bigger the index, the more a `.zfi` save
 
 | File              |   Records | `.zfi` time | `.fai` time | `.zfi` memory | `.fai` memory |
 | ----------------- | --------: | ----------: | ----------: | ------------: | ------------: |
-| Human genome      |       194 |      0.5 ms |      0.5 ms |       0.6 MiB |       0.6 MiB |
-| Human transcripts |   254,070 |      0.4 ms |      5.3 ms |       0.6 MiB |       0.6 MiB |
-| Human proteome    |    20,652 |      0.5 ms |      0.7 ms |       0.6 MiB |       0.6 MiB |
-| Swiss-Prot        |   575,748 |      0.5 ms |      5.2 ms |       0.6 MiB |       0.6 MiB |
-| 100 MiB           |       100 |      0.4 ms |      0.4 ms |       0.6 MiB |       0.6 MiB |
-| 1,000 records     |     1,000 |      0.4 ms |      0.5 ms |       0.6 MiB |       0.6 MiB |
-| 10,000 records    |    10,000 |      0.5 ms |      0.6 ms |       0.6 MiB |       0.6 MiB |
-| 100,000 records   |   100,000 |      0.5 ms |      1.4 ms |       0.6 MiB |       0.6 MiB |
-| 1,000,000 records | 1,000,000 |      0.5 ms |      9.0 ms |       0.6 MiB |       0.6 MiB |
+| Human genome      |       194 |      0.4 ms |      0.4 ms |       0.8 MiB |       0.8 MiB |
+| Human transcripts |   254,070 |      0.5 ms |      3.3 ms |       0.8 MiB |       0.8 MiB |
+| Human proteome    |    20,652 |      0.5 ms |      0.6 ms |       0.8 MiB |       0.8 MiB |
+| Swiss-Prot        |   575,748 |      0.4 ms |      3.1 ms |       0.8 MiB |       0.8 MiB |
+| 100 MiB           |       100 |      0.4 ms |      0.4 ms |       0.8 MiB |       0.8 MiB |
+| 1,000 records     |     1,000 |      0.4 ms |      0.5 ms |       0.8 MiB |       0.8 MiB |
+| 10,000 records    |    10,000 |      0.4 ms |      0.5 ms |       0.8 MiB |       0.8 MiB |
+| 100,000 records   |   100,000 |      0.5 ms |      1.0 ms |       0.8 MiB |       0.8 MiB |
+| 1,000,000 records | 1,000,000 |      0.4 ms |      5.2 ms |       0.8 MiB |       0.8 MiB |
 
 ## Uneven lines
 
@@ -567,9 +644,9 @@ A file whose lines differ in width has no `.fai` at all. A `.zfi` keeps the plac
 | File                                    | Records |    Size | z-fasta .zfi |
 | --------------------------------------- | ------: | ------: | -----------: |
 | 100,000 records, n = 1                  | 100,000 | 100 MiB |       0.4 ms |
-| 100,000 records, n = 1000               | 100,000 | 100 MiB |       3.1 ms |
-| 100,000 records, uneven lines, n = 1    | 100,000 | 100 MiB |       0.4 ms |
-| 100,000 records, uneven lines, n = 1000 | 100,000 | 100 MiB |       6.7 ms |
+| 100,000 records, n = 1000               | 100,000 | 100 MiB |       3.0 ms |
+| 100,000 records, uneven lines, n = 1    | 100,000 | 100 MiB |       0.6 ms |
+| 100,000 records, uneven lines, n = 1000 | 100,000 | 100 MiB |       6.9 ms |
 
 ## From Zig
 
@@ -577,16 +654,16 @@ The [Zig package](https://github.com/eneskemalergin/z-fasta/wiki/Library) reads 
 
 | File                         | Records |    Size | z-fasta .zfi | z-fasta package |
 | ---------------------------- | ------: | ------: | -----------: | --------------: |
-| Human genome, n = 1          |     194 | 2.9 GiB |       0.5 ms |          0.6 ms |
-| Human genome, n = 1000       |     194 | 2.9 GiB |       2.0 ms |          2.0 ms |
-| Human genome, n = 10000      |     194 | 2.9 GiB |      14.5 ms |         13.2 ms |
-| Human transcripts, n = 1     | 254,070 | 459 MiB |       0.6 ms |          0.9 ms |
-| Human transcripts, n = 1000  | 254,070 | 459 MiB |       3.8 ms |          4.7 ms |
-| Human transcripts, n = 10000 | 254,070 | 459 MiB |      24.1 ms |         22.6 ms |
+| Human genome, n = 1          |     194 | 2.9 GiB |       0.4 ms |          0.6 ms |
+| Human genome, n = 1000       |     194 | 2.9 GiB |       2.3 ms |          2.3 ms |
+| Human genome, n = 10000      |     194 | 2.9 GiB |      13.7 ms |         13.4 ms |
+| Human transcripts, n = 1     | 254,070 | 459 MiB |       0.5 ms |          0.7 ms |
+| Human transcripts, n = 1000  | 254,070 | 459 MiB |       2.8 ms |          3.1 ms |
+| Human transcripts, n = 10000 | 254,070 | 459 MiB |      19.4 ms |         22.0 ms |
 
 ## Where z-fasta is not ahead
 
-On none of the timed cases is another tool faster by more than 3%, or smaller by more than 0.5 MiB.
+- `lists, Swiss-Prot, list=all-shuffled`: *SeqKit takes 0.75x z-fasta's time, 504 ms against 668 ms*
 
 ## Reproduce
 
@@ -596,9 +673,9 @@ bench/get/run.sh release             # check, time, and write this page
 
 It needs the other tools and the files, which [the front page](../README.md#reproduce) says how to get. [How it is measured](../README.md#how-it-is-measured) is the same for every page. For this one:
 
-- `runs per case`: *5*
-- `spread of z-fasta between runs`: *1.9% in the middle case, 23% at most (lookup, 10,000 records)*
-- `load when batches started`: *7.24 to 24.21*
+- `runs per case`: *5, 7, 11*
+- `spread of z-fasta between runs`: *3.8% in the middle case, 15% at most (package, Human genome)*
+- `load when batches started`: *5.65 to 14.81*
 
 <details><summary>Commands</summary>
 
@@ -653,6 +730,13 @@ It needs the other tools and the files, which [the front page](../README.md#repr
   - `samtools`: *samtools faidx -r REGIONS FASTA*
   - `SeqKit`: *seqkit faidx -l REGIONS FASTA*
   - `seqtk`: *seqtk subseq FASTA REGIONS*
+- `lists`, 1,000 whole records by name, 100,000, or all, in the order of the file or shuffled:
+  - `z-fasta .zfi`: *z-fasta get FASTA.zfi --names REGIONS*
+  - `z-fasta .fai`: *z-fasta get FASTA --names REGIONS*
+  - `rust-bio`: *rust-bio-adapter get FASTA --names REGIONS*
+  - `samtools`: *samtools faidx -r REGIONS FASTA*
+  - `SeqKit`: *seqkit grep -f REGIONS FASTA*
+  - `seqtk`: *seqtk subseq FASTA REGIONS*
 - `rc`, the reverse complement of 1,000,000 bases:
   - `z-fasta .zfi`: *z-fasta get FASTA.zfi REGION --rc*
   - `z-fasta .fai`: *z-fasta get FASTA REGION --rc*
@@ -678,15 +762,15 @@ It needs the other tools and the files, which [the front page](../README.md#repr
 
 | Tool         | Instructions (M) | Per cycle | Cache misses (k) | Branch misses (k) | Page faults |
 | ------------ | ---------------: | --------: | ---------------: | ----------------: | ----------: |
-| z-fasta .zfi |              0.0 |      0.28 |              2.0 |               0.5 |          35 |
-| z-fasta .fai |              3.0 |      1.78 |              3.7 |               7.4 |          48 |
-| noodles      |             56.7 |      2.08 |             35.7 |             109.3 |       1,632 |
-| rust-bio     |            109.4 |      1.40 |            596.5 |             164.9 |       3,276 |
-| samtools     |            126.5 |      1.52 |            475.3 |             265.9 |       2,320 |
-| seqtk        |            944.4 |      2.38 |            842.5 |           1,415.4 |         980 |
-| bedtools     |            265.8 |      1.21 |          2,108.9 |             845.2 |       6,115 |
-| fastahack    |            291.7 |      1.12 |          2,008.6 |             677.0 |       4,475 |
-| SeqKit       |            460.7 |      1.36 |          2,765.4 |             600.7 |       9,977 |
-| pyfaidx      |          2,070.6 |      1.38 |         14,425.6 |           3,727.7 |      16,300 |
+| z-fasta .zfi |              0.0 |      0.28 |              2.2 |               0.6 |          43 |
+| z-fasta .fai |              2.5 |      1.92 |              4.2 |               2.9 |          54 |
+| noodles      |             56.7 |      2.23 |             35.1 |             109.1 |       1,633 |
+| rust-bio     |            109.4 |      1.60 |            591.2 |             163.6 |       3,283 |
+| samtools     |            126.5 |      1.63 |            464.0 |             265.6 |       2,328 |
+| seqtk        |            944.4 |      2.55 |            970.3 |           1,415.1 |         984 |
+| bedtools     |            265.8 |      1.29 |          2,011.9 |             843.0 |       6,122 |
+| fastahack    |            291.7 |      1.28 |          1,954.5 |             673.5 |       4,490 |
+| SeqKit       |            462.8 |      1.46 |          2,597.9 |             598.6 |       9,920 |
+| pyfaidx      |          2,069.8 |      1.52 |         14,425.8 |           3,608.9 |      16,302 |
 
 </details>

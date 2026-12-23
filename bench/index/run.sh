@@ -61,7 +61,6 @@ pipes	accept	UniProt name with `|`
 tabname	accept	tab after the name
 utf8	accept	UTF-8 letters in the name
 gtdesc	accept	`>` in the description
-gtseq	accept	`>` inside a sequence line
 blankend	accept	blank line between records
 blank	reject	blank line inside a record
 longer	reject	a line longer than the first
@@ -78,6 +77,7 @@ noname	policy	header with no name
 spname	policy	space between `>` and the name
 dup	policy	the same name twice
 trailsp	policy	spaces at line ends
+gtseq	policy	`>` inside a sequence line
 nul	policy	NUL byte in the sequence
 TABLE
 }
@@ -132,7 +132,8 @@ longer	index.nonuniform_fai
 shorter	index.nonuniform_fai
 mixedeol	index.nonuniform_fai
 trailsp	index.nonuniform_fai
-nul	index.nonuniform_fai
+nul	fasta.sequence_control_byte
+gtseq	fasta.sequence_header_marker
 nohead	index.initial_header_required
 spacehead	index.initial_header_required
 crline	index.no_indexable_records
@@ -144,7 +145,6 @@ z-fasta-zfi:longer
 z-fasta-zfi:shorter	
 z-fasta-zfi:mixedeol	
 z-fasta-zfi:trailsp	
-z-fasta-zfi:nul	
 CODES
 }
 edge_case() { # lane edge
@@ -188,6 +188,8 @@ feature_prepare() {
     for src in ${REAL_SOURCES//,/ }; do fasta_of "$src"; done | make_zfi
     make_edges
 }
+memory_jobs() { printf '%s\n' 'index|none|index' 'index --emit-fai|none|index --emit-fai'; }
+feature_check() { memory_stays_level; }
 feature_readme() {
     readme_head "Indexing" "\`z-fasta index\` against $((${#LANES[@]} - 2)) other tools that index a FASTA."
     cat <<MD
@@ -197,8 +199,8 @@ Indexing happens once per file, before any region can be read from it. There are
 
 - **A genome:** a \`.fai\` for 3.1 billion bases takes $(rep value fai human-genome z-fasta time). The fastest other tool is $(rep lead fai human-genome) that, and samtools takes $(rep value fai human-genome samtools time).
 - **Many records:** a \`.fai\` for Swiss-Prot, 575,748 proteins, takes $(rep value fai swissprot z-fasta time); the fastest other tool is $(rep lead fai swissprot).
-- **Memory:** writing a \`.fai\` takes $(rep range fai z-fasta memory), whatever the file. Writing a \`.zfi\` takes $(rep range fai z-fasta-zfi memory real) on the real files and $(rep value fai records-1m z-fasta-zfi memory) with 1,000,000 records, since its table of names is built in memory.
-- **A \`.zfi\` costs about the same:** $(rep value fai human-genome z-fasta-zfi time) for the genome and $(rep value fai swissprot z-fasta-zfi time) for Swiss-Prot.
+- **Memory:** writing a \`.fai\` takes $(rep range fai z-fasta memory), whatever the file. Writing a \`.zfi\` takes $(rep range fai z-fasta-zfi memory real) on the real files and $(rep value fai records-1m z-fasta-zfi memory) with 1,000,000 records, since its table of names is built one part at a time.
+- **A \`.zfi\`,** with every letter counted for \`stats\` on the way, takes $(rep value fai human-genome z-fasta-zfi time) for the genome and $(rep value fai swissprot z-fasta-zfi time) for Swiss-Prot.
 - **Files a \`.fai\` cannot describe:** z-fasta refuses them and points to the \`.zfi\`. No \`.fai\` for them can be right, but some still get one from $(rep answered), with exit status 0.
 
 $(picture isocost "Time and peak memory of each indexer relative to z-fasta")

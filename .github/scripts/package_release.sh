@@ -64,7 +64,7 @@ tar -xf "release-out/${archive}" -C "$smoke"
     printf '>seq1:1-4\nACGT\n' > expected.get
     cmp expected.get get.out
     "./${exe}" stats test.fasta > stats.out
-    grep -Fx '  indexed_records: 2' stats.out
+    grep -Fx '  records: 2' stats.out
     grep -Fx '  total_symbols: 8' stats.out
     grep -Fx '  n50: 4' stats.out
     grep -Fx '  gc: 75.00%' stats.out

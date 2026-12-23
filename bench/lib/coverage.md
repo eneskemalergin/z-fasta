@@ -3,6 +3,7 @@ Every option of the command line and every call of the package, with the Zig tes
 - **Every command**
   - `--help`, `--version`: `test_diagnostics.zig`. They print fixed text, so there is nothing to check on a file.
   - `--error-format=json`: `test_diagnostics.zig`, each command's own tests, and `consumer_json.sh`. On a real file: `validate`, for `--fix` onto its own input. The code of every refusal in the four matrices is checked in the text form.
+- **Memory of `index`, `stats`, and `validate`:** the peak on 1,000,000 records may be at most 2 MiB above that on 1,000, in files of the same size, for both formats of `index` and all three routes of `stats`. `validate` may add 8.3 MiB, most of it for a hash of every name, and 8.6 with `--index`.
 - **`index`**
   - The default `.zfi`: `test_index.zig`. Real files: each record and line is read back from its bytes by `bench/lib/zfi.py` and held against the FASTA.
   - `--emit-fai`: `test_index.zig`. Real files: every row equals one computed from the text, and samtools' own.
@@ -12,9 +13,11 @@ Every option of the command line and every call of the package, with the Zig tes
   - `--strand-aware`, `--honor-strand`, `--rc`, `--complement-only`, `--reverse-only`, and their combinations: `test_get.zig`. Real files: 1,000,000 bases turned each way. Random commands: all of them, on every line layout and both index formats.
   - `--annotate-rc`, `--summary`: `test_get.zig`. Random commands: half of them.
 - **`stats`**
-  - The report: `test_stats.zig`. Real files: every field, through a `.zfi` and a `.fai`, against `bench/lib/facts.py`.
+  - The report: `test_stats.zig`. Real files: every field, without an index and through a `.zfi`, against `bench/lib/facts.py`.
+  - `--genome-size`, `--assembly`: `test_stats.zig`. Real files: every value, from the file, its index, and a pipe, against `bench/lib/assembly.py`.
+  - `--table`, `--json`, several files: `test_stats.zig`. Real files: the table and the JSON hold the values of the text.
 - **`validate`**, all on the four real files by `bench/lib/findings.py`, except where a file is too large for a second pass
-  - The report, its codes, and the exit status: `test_validate.zig`. Copies with one defect each: 13 made for the exact set of codes, and 600 in the defect sweep.
+  - The report, its codes, and the exit status: `test_validate.zig`. Copies with one defect each: 14 made for the exact set of codes, and 600 in the defect sweep.
   - `--strict`, `--json`: `test_validate.zig`. One copy with a warning, which has to become an error, and every check reads the JSON.
   - `--type`, `--custom-alphabet`: `test_validate.zig`. The bytes outside each alphabet, counted with `grep` and `tr`.
   - `--schema`, `--max-header-len`: `test_validate.zig`. Names and headers counted with a regular expression.

@@ -26,7 +26,7 @@ I built z-fasta around the four FASTA jobs I use most. One CLI, also usable as a
 - `index`: Build the default `.zfi` index or emit a samtools-compatible `.fai` for representable FASTA.
 - `get`: Extract records, regions, names files, or BED intervals with optional strand and orientation transforms.
 - `validate`: Check structure, identifiers, alphabet, and layout in one streaming pass, compare with an index, or write a repaired copy.
-- `stats`: Report indexed length, Nx, DNA, RNA, or protein statistics through a bounded sequence scan.
+- `stats`: Report length, Nx, and DNA, RNA, or protein statistics at once from the index, or in one pass over a FASTA or a pipe, as text, a table, or JSON. Assemblies get gaps, contigs, and NG50 on request.
 - [Zig package](https://github.com/eneskemalergin/z-fasta/wiki/Library): `IndexedReader`, `RecordReader`, and `validation` give other Zig programs the same rules without the CLI.
 
 z-fasta accepts uncompressed FASTA and writes FASTA or reports. It does not handle gzip or BGZF; for FASTQ, see [z-fastq](https://github.com/eneskemalergin/z-fastq).
@@ -37,11 +37,11 @@ z-fasta accepts uncompressed FASTA and writes FASTA or reports. It does not hand
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="bench/summary/jobs-dark.png">
       <source media="(prefers-color-scheme: light)" srcset="bench/summary/jobs-light.png">
-      <img src="bench/summary/jobs-light.png" alt="Ten jobs, with every tool that does them placed at its multiple of z-fasta's time and peak memory" width="100%">
+      <img src="bench/summary/jobs-light.png" alt="Ten jobs, each with one bar for time and one for peak memory, from z-fasta to the closest other tool, which is named, and on to the costliest" width="100%">
     </picture>
   </a>
 </p>
-<p align="center"><sub>Ten jobs on real files. Each mark is another tool, at its multiple of z-fasta's time and peak memory, the median of several runs. <a href="bench/README.md">The benchmarks</a> have the numbers, the method, and every tool.</sub></p>
+<p align="center"><sub>Ten jobs on real files, as multiples of z-fasta's time and peak memory. Orange runs to the closest other tool, gray on to the costliest. <a href="bench/README.md">The benchmarks</a> have the numbers, the method, and every tool.</sub></p>
 <!-- end of figure -->
 
 ## A few honest tradeoffs
@@ -79,7 +79,7 @@ The Wiki holds the details that would otherwise bury this page:
 
 <!-- benchmarks: performance -->
 
-Medians of 3 to 5 runs on one CPU of a Ryzen 9 3950X, z-fasta 0.4.2, at 63749a8, with the file already in the page cache. Lower is better. Every answer was checked before it was timed. *(part)* marks a tool that does only part of the job.
+Medians of 3 to 21 runs on one CPU of a Ryzen 9 3950X, z-fasta 0.5.0, with the file already in the page cache. Lower is better. Every answer was checked before it was timed. *(part)* marks a tool that does only part of the job.
 
 ### Index
 
@@ -87,10 +87,10 @@ Writing a `.fai` as the other tools do, and z-fasta's own `.zfi`:
 
 | File              | Records |    Size | z-fasta .fai | z-fasta .zfi | noodles | samtools | SeqKit |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -----: |
-| Human genome      |     194 | 2.9 GiB |       302 ms |       296 ms |  1.14 s |   8.08 s | 1.04 s |
-| Human transcripts | 254,070 | 459 MiB |       127 ms |       178 ms |  330 ms |   1.62 s | 1.53 s |
-| Human proteome    |  20,652 |  13 MiB |       6.2 ms |       6.7 ms | 12.9 ms |  57.1 ms | 116 ms |
-| Swiss-Prot        | 575,748 | 275 MiB |       137 ms |       136 ms |  292 ms |   1.25 s | 2.82 s |
+| Human genome      |     194 | 2.9 GiB |       261 ms |       294 ms |  1.11 s |   7.27 s | 988 ms |
+| Human transcripts | 254,070 | 459 MiB |      93.5 ms |      79.0 ms |  297 ms |   1.51 s | 1.46 s |
+| Human proteome    |  20,652 |  13 MiB |       5.3 ms |       6.6 ms | 13.3 ms |  53.0 ms | 115 ms |
+| Swiss-Prot        | 575,748 | 275 MiB |      87.2 ms |       113 ms |  264 ms |   1.19 s | 2.68 s |
 
 [Everything about index](bench/index/README.md)
 
@@ -100,10 +100,10 @@ One region of 50 bases, through each tool's index:
 
 | File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | samtools |
 | ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | -------: |
-| Human genome      |     194 | 2.9 GiB |       0.5 ms |       0.5 ms |  1.3 ms |   1.3 ms |   1.6 ms |
-| Human transcripts | 254,070 | 459 MiB |       0.4 ms |       5.3 ms | 83.2 ms |   389 ms |   334 ms |
-| Human proteome    |  20,652 |  13 MiB |       0.5 ms |       0.7 ms |  5.3 ms |  10.3 ms |  11.1 ms |
-| Swiss-Prot        | 575,748 | 275 MiB |       0.5 ms |       5.2 ms |  115 ms |   489 ms |   413 ms |
+| Human genome      |     194 | 2.9 GiB |       0.4 ms |       0.4 ms |  0.9 ms |   0.9 ms |   1.1 ms |
+| Human transcripts | 254,070 | 459 MiB |       0.5 ms |       3.3 ms | 72.0 ms |   295 ms |   273 ms |
+| Human proteome    |  20,652 |  13 MiB |       0.5 ms |       0.6 ms |  4.7 ms |   8.9 ms |   9.6 ms |
+| Swiss-Prot        | 575,748 | 275 MiB |       0.4 ms |       3.1 ms |  103 ms |   434 ms |   375 ms |
 
 The gap grows with the number of records in the file. The other indexed tools read the whole `.fai` before they answer, z-fasta reads it up to the name it needs, and in a `.zfi` it goes straight there:
 
@@ -121,14 +121,14 @@ The gap grows with the number of records in the file. The other indexed tools re
 
 ### Stats
 
-The full report, lengths and composition:
+The full report, lengths and composition, from a file without an index, and from one with a `.zfi`:
 
-| File              | Records |    Size | z-fasta .zfi | z-fasta .fai | noodles | rust-bio | SeqKit (part) |
-| ----------------- | ------: | ------: | -----------: | -----------: | ------: | -------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |       451 ms |       423 ms |  9.02 s |   5.96 s |        8.18 s |
-| Human transcripts | 254,070 | 459 MiB |       103 ms |       116 ms |  1.03 s |   1.02 s |        1.11 s |
-| Human proteome    |  20,652 |  13 MiB |       9.2 ms |      10.1 ms | 30.3 ms |  33.0 ms |       42.9 ms |
-| Swiss-Prot        | 575,748 | 275 MiB |       174 ms |       207 ms |  899 ms |   851 ms |        481 ms |
+| File              | Records |    Size | z-fasta | z-fasta .zfi | noodles | rust-bio | SeqKit (part) |
+| ----------------- | ------: | ------: | ------: | -----------: | ------: | -------: | ------------: |
+| Human genome      |     194 | 2.9 GiB |  304 ms |       0.5 ms |  8.13 s |   5.69 s |        6.97 s |
+| Human transcripts | 254,070 | 459 MiB | 70.0 ms |       2.2 ms |  883 ms |   935 ms |        970 ms |
+| Human proteome    |  20,652 |  13 MiB |  4.8 ms |       0.7 ms | 25.4 ms |  26.7 ms |       40.5 ms |
+| Swiss-Prot        | 575,748 | 275 MiB | 78.9 ms |       2.7 ms |  671 ms |   675 ms |        377 ms |
 
 [Everything about stats](bench/stats/README.md)
 
@@ -138,10 +138,10 @@ No other tool here does this job whole: samtools checks line widths, and SeqKit 
 
 | File              | Records |    Size | z-fasta | samtools (part) | SeqKit (part) |
 | ----------------- | ------: | ------: | ------: | --------------: | ------------: |
-| Human genome      |     194 | 2.9 GiB |  362 ms |          8.09 s |        6.94 s |
-| Human transcripts | 254,070 | 459 MiB |  140 ms |          1.63 s |        724 ms |
-| Human proteome    |  20,652 |  13 MiB |  9.5 ms |         51.9 ms |       83.1 ms |
-| Swiss-Prot        | 575,748 | 275 MiB |  211 ms |          1.25 s |        472 ms |
+| Human genome      |     194 | 2.9 GiB |  276 ms |          7.03 s |        6.08 s |
+| Human transcripts | 254,070 | 459 MiB | 95.1 ms |          1.46 s |        645 ms |
+| Human proteome    |  20,652 |  13 MiB |  6.7 ms |         46.3 ms |       72.5 ms |
+| Swiss-Prot        | 575,748 | 275 MiB |  112 ms |          1.13 s |        411 ms |
 
 [Everything about validate](bench/validate/README.md), with what each tool notices in 600 broken files.
 
@@ -152,7 +152,7 @@ No other tool here does this job whole: samtools checks line widths, and SeqKit 
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="bench/summary/headline-dark.png">
       <source media="(prefers-color-scheme: light)" srcset="bench/summary/headline-light.png">
-      <img src="bench/summary/headline-light.png" alt="Bars of time, with peak memory beside them, for three jobs: indexing a human genome, getting one region from the human transcripts, and full statistics of a human genome. z-fasta has the shortest bars in each, with either index format." width="100%">
+      <img src="bench/summary/headline-light.png" alt="Bars of time to the right and of peak memory to the left for three jobs: indexing a human genome, getting one region from the human transcripts, and full statistics of a human genome. z-fasta has the shortest bars in each." width="100%">
     </picture>
   </a>
 </p>

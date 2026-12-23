@@ -170,6 +170,16 @@ pub fn build(b: *std.Build) void {
         }),
     }));
 
+    const run_test_platform_unit = b.addRunArtifact(b.addTest(.{
+        .filters = test_filters,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/platform.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "diagnostics", .module = diagnostics_module }},
+        }),
+    }));
+
     const run_test_index_format_unit = b.addRunArtifact(b.addTest(.{
         .filters = test_filters,
         .root_module = b.createModule(.{
@@ -337,6 +347,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_test_validate.step);
     test_step.dependOn(&run_test_validator_unit.step);
     test_step.dependOn(&run_test_fasta_unit.step);
+    test_step.dependOn(&run_test_platform_unit.step);
     test_step.dependOn(&run_test_index_format_unit.step);
     test_step.dependOn(&run_test_library.step);
 }

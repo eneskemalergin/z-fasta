@@ -14,7 +14,7 @@ for command in ("index", "get", "stats", "validate"):
     result = subprocess.run([binary, command, "--error-format=json"], capture_output=True, check=False)
     assert result.returncode == 1 and result.stdout == b""
     report = json.loads(result.stderr)
-    assert "schema_version" not in report and report["catalog_revision"] == "0.4.1-1"
+    assert "schema_version" not in report and report["catalog_revision"] == "0.5.0-1"
     assert report["operation"]["name"] == command
     assert report["operation"]["complete"] is False
     assert report["accepted"] is False
@@ -45,5 +45,12 @@ with tempfile.TemporaryDirectory(prefix="zfasta-diagnostic-consumer-") as direct
     assert report["kind"] == "summary" and report["failure"] is None
     assert report["validation"]["outcome"] == "warnings"
     assert report["validation"]["codes"][0]["code"] == "fasta.empty_record"
+
+    result = subprocess.run([binary, "stats", "--json", str(warning), str(reference), "--error-format=json"], capture_output=True, check=False)
+    assert result.returncode == 1
+    assert json.loads(result.stderr)["failure"]["primary"]["code"] == "index.no_indexable_records"
+    report = json.loads(result.stdout)
+    assert report["kind"] == "summary" and report["failure"] is None and report["accepted"] is True
+    assert report["stats"]["lengths"]["total_symbols"] == "4" and report["stats"]["file"]["index"] is None
 print("diagnostic consumer: passed")
 PY

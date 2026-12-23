@@ -25,7 +25,12 @@ ZEBRAC="$REPO/tools/bin/zebrac"
 ZFASTA_DEFAULT="$REPO/zig-out/bin/z-fasta"
 ZFASTA="${ZFASTA:-$ZFASTA_DEFAULT}"
 BENCH_CPU="${BENCH_CPU:-3}"
-BENCH_MEM="${BENCH_MEM:-4G}"
+# The kernel slows a writer down when its group has much that is not on the disk
+# yet, and how much is a share of this limit: with 4G, less than an index of 35 MB.
+BENCH_MEM="${BENCH_MEM:-8G}"
+# A timed tool goes before the other programs on its CPU. Behind one of them, a
+# run of half a millisecond takes three.
+BENCH_LIMITS=(-p CPUQuota=100% -p CPUWeight=10000 -p "MemoryMax=$BENCH_MEM")
 BENCH_JOBS="${BENCH_JOBS:-4}"
 
 # Every tool: name, path, its pin in tools/versions.sh, light and dark color,
@@ -41,7 +46,7 @@ while read -r name path pin light dark shape label; do
 done <<'TABLE'
 z-fasta zig-out/bin/z-fasta - #f7a41d #f7a41d circle z-fasta
 z-fasta-fai zig-out/bin/z-fasta - #f7a41d #f7a41d hexagon z-fasta .fai
-z-fasta-zfi zig-out/bin/z-fasta - #f7a41d #f7a41d hexagon z-fasta .zfi
+z-fasta-zfi zig-out/bin/z-fasta - #f7a41d #f7a41d triangle-right z-fasta .zfi
 z-fasta-package zig-out/bin/z-fasta-library - #f7a41d #f7a41d hexagon z-fasta package
 noodles bench/cache/adapters/noodles-adapter NOODLES_VERSION #e74d0a #fa5654 diamond noodles
 rust-bio bench/cache/adapters/rust-bio-adapter RUSTBIO_VERSION #8d2b00 #aa4e00 triangle rust-bio
@@ -119,13 +124,14 @@ zfasta_id() {
         binid "$ZFASTA"
     fi
 }
-# What a reader is told was measured: the release, or the commit after it.
+# What a reader is told was measured: the release, or the commit after it. A
+# version without a tag is the release being made.
 zfasta_label() {
     local version
     version="$("$ZFASTA" --version | awk '{ print $2 }')"
     if [[ "$ZFASTA" != "$ZFASTA_DEFAULT" ]]; then echo "$version, a separate build"
     elif [[ -n "$(git -C "$REPO" status --porcelain -- src build.zig)" ]]; then echo "$version, with uncommitted changes"
-    elif git -C "$REPO" diff --quiet "v$version" HEAD -- src build.zig 2>/dev/null; then echo "$version"
+    elif ! git -C "$REPO" rev-parse -q --verify "refs/tags/v$version" >/dev/null || git -C "$REPO" diff --quiet "v$version" HEAD -- src build.zig; then echo "$version"
     else echo "$version, at $(git -C "$REPO" log -1 --format=%h -- src build.zig)"; fi
 }
 version_of() { # lane
@@ -189,6 +195,7 @@ expand() { # family lane paths params
 }
 
 # --- builds -----------------------------------------------------------------------
+build_subject() { [[ "$ZFASTA" != "$ZFASTA_DEFAULT" ]] || (cd "$REPO" && zig build -Doptimize=ReleaseFast -Dcpu=x86_64_v3); }
 prepare() {
     STAGE=build
     local c name p
@@ -197,7 +204,7 @@ prepare() {
     read -r p </proc/sys/kernel/perf_event_paranoid
     ((p <= 2)) || die "perf_event_paranoid is $p; zebrac needs 2 or lower"
     mkdir -p -- "$CACHE/adapters" "$RESULTS"
-    if [[ "$ZFASTA" == "$ZFASTA_DEFAULT" ]]; then (cd "$REPO" && zig build -Doptimize=ReleaseFast -Dcpu=x86_64_v3); fi
+    build_subject
     [[ -x "$ZEXEC" && ! "$BENCH/lib/zexec.zig" -nt "$ZEXEC" ]] ||
         zig build-exe "$BENCH/lib/zexec.zig" -OReleaseSmall -fstrip -fsingle-threaded -target x86_64-linux-none -femit-bin="$ZEXEC"
     if [[ ! -x "$CACHE/adapters/noodles-adapter" || -n "$(find "$REPO"/tools/wrappers/{src,Cargo.toml,Cargo.lock} -newer "$CACHE/adapters/noodles-adapter" -print -quit)" ]]; then
@@ -292,6 +299,32 @@ cached_step() { # name key jobs function
     printf '%s\n' "$2" >"$RESULTS/$1.key"
     log "$1" DONE "$(wc -l <"$out") results in $(duration $((SECONDS - t0)))"
 }
+# Memory that does not follow the number of records: a command of z-fasta may peak at most
+# MORE KiB (2 MiB) higher on 1,000,000 records than on 1,000, in files of the same 100 MiB.
+# INDEX is what lies beside the FASTA: none, zfi, or fai. Prints "NAME accept: ..." or
+# "NAME wrong: ...".
+level_memory() { # "NAME|INDEX|ARGS|MORE"
+    local name index args more src fasta dir peaks=()
+    IFS='|' read -r name index args more <<<"$1"
+    for src in records-1k records-1m; do
+        fasta="$(fasta_of "$src")" dir="$(mktemp -d /var/tmp/bench-memory.XXXXXX)"
+        ln -s -- "$fasta" "$dir/input.fa"
+        case "$index" in
+            zfi) ln -s -- "$(zfi_link "$fasta").zfi" "$dir/input.fa.zfi" ;;
+            fai) ln -s -- "$fasta.fai" "$dir/input.fa.fai" ;;
+        esac
+        for _ in 1 2 3; do "$ZEXEC" -r "$dir/runs" -- "$ZFASTA" $args "$dir/input.fa" >/dev/null 2>&1 || { rm -f -- "$dir"/*; rmdir -- "$dir"; return 1; }; done
+        peaks+=("$(median "$dir/runs" 1 1)")
+        rm -f -- "$dir"/*
+        rmdir -- "$dir"
+    done
+    if ((peaks[1] <= peaks[0] + ${more:-2048})); then echo "$name accept: ${peaks[0]} and ${peaks[1]} KiB"
+    else echo "$name wrong: ${peaks[0]} KiB with 1,000 records, ${peaks[1]} with 1,000,000"; fi
+}
+memory_stays_level() { # needs the function memory_jobs, one job on a line
+    cached_step memory "$(zfasta_id; { declare -f level_memory memory_jobs; } | cksum)" memory_jobs level_memory
+    ! grep ' wrong: ' "$RESULTS/memory.tsv" >&2 || die 'z-fasta takes more memory for more records'
+}
 # checks.tsv: key, pass or fail, exit, verdict. A key is the lane and its
 # command, the input files, the parameters, and the checking code.
 CHECKS="$RESULTS/checks.tsv"
@@ -377,10 +410,11 @@ subject_right() {
 
 # --- timing ---------------------------------------------------------------------------
 # A batch is one case timed for all its right lanes at once. Its identity: input
-# files, parameters, runs, CPU, zexec, and one "lane NAME ID" line per lane.
+# files, parameters, runs, CPU, limits, zexec, and one "lane NAME ID" line per
+# lane.
 batch_meta() { # family input-id params runs lanes...
     local fam="$1" name
-    printf 'inputs %s\nparams %s\nruns %s\ncpu %s\nzexec %s\n' "$2" "$3" "$4" "$BENCH_CPU" "$(binid "$ZEXEC")"
+    printf 'inputs %s\nparams %s\nruns %s\ncpu %s\nlimits %s\nzexec %s\n' "$2" "$3" "$4" "$BENCH_CPU" "${BENCH_LIMITS[*]}" "$(binid "$ZEXEC")"
     for name in "${@:5}"; do printf 'lane %s %s\n' "$name" "${LANE_ID[$fam|$name]}"; done
 }
 # The newest stored batch that holds every line of META, or nothing. More lanes
@@ -424,7 +458,7 @@ time_batch() { # dir family paths params runs name=lane[=build]...
     # Read once, so every run finds the files in the page cache.
     cat -- $paths >/dev/null
     read -r load _ </proc/loadavg
-    systemd-run --user --scope -q -p CPUQuota=100% -p "MemoryMax=$BENCH_MEM" taskset -c "$BENCH_CPU" \
+    systemd-run --user --scope -q "${BENCH_LIMITS[@]}" taskset -c "$BENCH_CPU" \
         "$ZEBRAC" -q -w "$WARMUPS" -i "$runs" -a "$runs" -d 1 --json="$dir/zebrac.json" "${cmds[@]}" 2>"$dir/zebrac.err" || die "zebrac failed: $(head -c 400 "$dir/zebrac.err")"
     rmdir -- "$out" || die "a tool left files in $out"
     for name in "${names[@]}"; do
@@ -439,9 +473,7 @@ expand_with() { if [[ -n "$5" ]]; then local -A TOOL_PATH=([$2]="$5"); fi; expan
 # The value a quarter of the way through a column's sorted runs, two, or three.
 rank() { tail -n +"$((WARMUPS + 1))" "$1" | cut -f"$2" | sort -n | awk -v k="$3" -v q="$4" '{ v[NR] = $1 } END { at = NR * q / 4; printf "%.0f", v[int(at) + (at > int(at))] * k }'; } # file column scale quarter
 median() { rank "$1" "$2" "$3" 2; } # file column scale
-# What a batch was measured with: z-fasta's label, the runner, and the build.
-about_batch() {
-    printf '%s\t%s\t' "$(zfasta_label)" "$("$ZEBRAC" --version)"
+build_label() {
     [[ "$ZFASTA" != "$ZFASTA_DEFAULT" ]] || printf 'Zig %s, ReleaseFast, x86-64-v3, ' "$(zig version)"
     printf '%s bytes\n' "$(commas "$(stat -L -c%s -- "$ZFASTA")")"
 }
@@ -469,22 +501,25 @@ run_timing() {
         mkdir -p -- "$dir"
         specs=() && for lane in "${BATCH_LANES[@]}"; do specs+=("$lane=$lane"); done
         printf '%s\n' "$META" >"$dir/meta"
-        about_batch >"$dir/about"
+        "$ZEBRAC" --version >"$dir/about"
         time_batch "$dir" "$fam" "$paths" "$params" "$(runs_for "$fam" "$bytes")" "${specs[@]}"
         N_TIMED=$((N_TIMED + 1))
         log time DONE "$k/$n $fam $id, $(duration $((SECONDS - t0))): $(awk -F'\t' '{ ms = $2 / 1e6; printf "%s%s %s", (NR > 1 ? ", " : ""), $1, (ms >= 1000 ? sprintf("%.1f s", ms / 1000) : sprintf("%.1f ms", ms)) }' "$dir/summary.tsv")"
     done
 }
-# The stored batches of the declared cases, as one table, and the z-fasta they timed.
+# The stored batches of the declared cases, as one table, and what they were
+# measured with. A batch belongs to its source, whatever version number that
+# gets, so a page names the version it is written for.
 collect() {
-    local REPORTING=1 fam id paths bytes params dir
+    local REPORTING=1 fam id paths bytes params dir label build
+    label="$(zfasta_label)" build="$(build_label)"
     printf 'family\tcase\tlane\twall_ns\trss_kib\tfaults\tinstructions\tcycles\tcache_misses\tbranch_misses\truns\tload\twall_q1_ns\twall_q3_ns\n'
     : >"$REPORT_DIR/about"
     while IFS=$'\t' read -r fam id paths _ bytes _ _ params; do
         plan_batch "$fam" "$paths" "$bytes" "$params"
         ((${#BATCH_LANES[@]})) || continue
         dir="$(find_batch "$(stem_of "$fam" "$id")" "$META")" || { log report SKIP "$fam $id is not timed yet"; continue; }
-        cat -- "$dir/about" >>"$REPORT_DIR/about"
+        printf '%s\t%s\t%s\n' "$label" "$(<"$dir/about")" "$build" >>"$REPORT_DIR/about"
         awk -v l=" ${BATCH_LANES[*]} " -v OFS='\t' -v f="$fam" -v c="$id" 'index(l, " " $1 " ") { print f, c, $0 }' "$dir/summary.tsv"
     done < <(cases)
 }
@@ -560,7 +595,7 @@ bench_main() {
     esac
     [[ "$mode" != list ]] || { cases; return 0; }
     mkdir -p -- "$CACHE" "$RESULTS"
-    if [[ "$mode" != report ]]; then
+    if [[ "$mode" == report ]]; then build_subject; else
         # One run at a time: they share a CPU, and would slow each other.
         exec 9>"$CACHE/timing.lock"
         flock -n 9 || die "another benchmark is running"

@@ -26,9 +26,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
         try std.testing.expectError(error.Io, commands.getter.runGet(allocator, io, path, get_options, &failure));
         try expectOpenFailure(&failure, .get, path);
-        try std.testing.expectError(error.Io, commands.stats.runStats(allocator, io, path, &failure));
+        try std.testing.expectError(error.Io, commands.stats.runStats(allocator, io, path, .{}, &failure));
         try expectOpenFailure(&failure, .stats, path);
-        try std.testing.expectError(error.Io, commands.validator.runValidate(allocator, io, path, .{}, &failure));
+        try std.testing.expectError(error.Io, commands.validator.runValidate(allocator, io, .empty, path, .{}, &failure));
         try expectOpenFailure(&failure, .validate, path);
     }
 
@@ -40,10 +40,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try std.testing.expectEqual(@as(u64, 4), extracted.total_bases);
     try expectComplete(&failure);
 
-    try commands.stats.runStats(allocator, io, valid, &failure);
+    try commands.stats.runStats(allocator, io, valid, .{}, &failure);
     try expectComplete(&failure);
 
-    const validated = try commands.validator.runValidate(allocator, io, valid, .{}, &failure);
+    const validated = try commands.validator.runValidate(allocator, io, .empty, valid, .{}, &failure);
     try std.testing.expectEqual(@as(u8, 0), validated.status);
     try expectComplete(&failure);
 }

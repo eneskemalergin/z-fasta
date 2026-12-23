@@ -51,12 +51,16 @@ To turn a BED row into a region, add one to the start and leave the end alone. T
 
 ## Open and overlong ends
 
-A region without an end runs to the end of the record, and the header shows where that is:
+A region without an end runs to the end of the record, with or without the dash, and one without a start begins at base 1. The header shows where that is:
 
 ```console
-$ z-fasta get example.fa chr1:20-
+$ z-fasta get example.fa chr1:20- chr1:20 chr1:-6
 >chr1:20-25
 GTTGCA
+>chr1:20-25
+GTTGCA
+>chr1:1-6
+ACGTAC
 ```
 
 An end past the record is cut to the record's length, but the header keeps the number you wrote, as samtools does. Compare the header with the bases when an exact length matters:
@@ -72,7 +76,7 @@ A start past the record is an error, not an empty answer:
 ```console
 $ z-fasta get example.fa chr1:30-40
 error [request.start_after_sequence] get: "positional requests" request=1: Request start exceeds the indexed sequence length. start=30 sequence_length=25
-hint: Correct the reported request or select the intended index.
+hint: Choose a start inside the record.
 $ echo $?
 1
 ```
@@ -81,16 +85,16 @@ samtools prints an empty record for the last one and exits 0. A script moved fro
 
 ## Names with colons
 
-Ensembl names are full of colons and numbers, so `get` looks only at what follows the last colon. If that is a number, a dash, and optionally another number, it is a region; otherwise the whole word is the name.
+Ensembl names are full of colons and numbers, so `get` looks only at what follows the last colon. If that is a number, a dash, and optionally another number, it is a region. A number alone, or a dash and a number, is a region unless a record has the whole word as its name. Anything else is part of the name, and so is a region when no record has the name in front of it.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/region-parse-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/region-parse-light.png">
-    <img alt="The word chromosome:GRCh38:1:1:12:1:3-6 has 3-6 highlighted after its last colon, because a number and a dash make a region. In chromosome:GRCh38:1:1:12:1, the last colon is followed by 1 with no dash, so all of it is the name." src="assets/region-parse-light.png" width="760">
+    <img alt="The word chromosome:GRCh38:1:1:12:1:3-6 has 3-6 highlighted after its last colon, because a number and a dash make a region. In chromosome:GRCh38:1:1:12:1:6, the 6 is highlighted, because no record has the whole word as its name. In chromosome:GRCh38:1:1:12:1, nothing is highlighted: a record has this name, so all of it is the name." src="assets/region-parse-light.png" width="760">
   </picture>
 </p>
-<p align="center"><sub><b>Figure 2.</b> Only the part after the last colon can be a region, so the colons and numbers inside an Ensembl name are safe.</sub></p>
+<p align="center"><sub><b>Figure 2.</b> Only the part after the last colon can be a region, and a number alone is one only when no record has the whole word as its name. The colons and numbers inside an Ensembl name are safe.</sub></p>
 
 <!-- file: ensembl.fa -->
 ```text
@@ -100,45 +104,58 @@ ACGTACGTACGT
 
 ```console
 $ z-fasta index ensembl.fa
-wrote ensembl.fa.zfi (1 sequences)
+wrote ensembl.fa.zfi (1 sequence)
 $ z-fasta get ensembl.fa chromosome:GRCh38:1:1:12:1
 >chromosome:GRCh38:1:1:12:1
 ACGTACGTACGT
-$ z-fasta get ensembl.fa chromosome:GRCh38:1:1:12:1:3-6
+$ z-fasta get ensembl.fa chromosome:GRCh38:1:1:12:1:3-6 chromosome:GRCh38:1:1:12:1:6
 >chromosome:GRCh38:1:1:12:1:3-6
 GTAC
+>chromosome:GRCh38:1:1:12:1:6-12
+CGTACGT
 ```
 
-The numbers must be plain digits. `chr1:1,000-2,000` and `chr1:+5-9` are not regions, so z-fasta searches for a record with that name, and says it found none:
+The numbers must be plain digits. samtools accepts commas in them, and z-fasta says to leave them out:
 
 ```console
 $ z-fasta get example.fa chr1:1,0-2,0
-error [request.sequence_not_found] get: "positional requests" request=1: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier="chr1:1,0-2,0"
-hint: Correct the reported request or select the intended index.
+error [request.commas_in_region] get: "positional requests" request=1: Region has commas in its numbers. region="chr1:1,0-2,0"
+hint: Write the numbers without commas, as in chr1:1000-2000.
 ```
+
+Anything else after the colon, as in `chr1:+5-9`, makes the whole word a name, and `get` says that it found no such record.
 
 ## Names that end like a region
 
-A name can itself end in something like `:3-6`, often because the file came out of an earlier extraction. On the command line it is read as a region, even when a record has exactly that name:
+A name can itself end in something like `:3-6`, often because the file came out of an earlier extraction. `get` finds such a record when no other has the name in front of the colon:
 
 <!-- file: pieces.fa -->
 ```text
 >chr1:3-6
 GTAC
+>chr2:3-6
+CCCC
+>chr2
+GATTACA
 ```
 
 ```console
 $ z-fasta index pieces.fa
-wrote pieces.fa.zfi (1 sequences)
-$ z-fasta get pieces.fa chr1:3-6
-error [request.sequence_not_found] get: "positional requests" request=1: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier="chr1"
-hint: Correct the reported request or select the intended index.
-$ echo chr1:3-6 | z-fasta get pieces.fa --names -
+wrote pieces.fa.zfi (3 sequences)
+$ z-fasta get pieces.fa chr1:3-6 chr2:3-6
 >chr1:3-6
 GTAC
+>chr2:3-6
+TTAC
 ```
 
-`--names` never looks for coordinates. Every line is a name, so it is the way to ask for such a record.
+The second answer is a region. There is a `chr2`, so `chr2:3-6` means its bases 3 to 6, even though a record has exactly that name. `--names` never looks for coordinates. Every line is a name, so it is the way to ask for that record:
+
+```console
+$ echo chr2:3-6 | z-fasta get pieces.fa --names -
+>chr2:3-6
+CCCC
+```
 
 A record with an empty name can only be asked for with an empty argument, `z-fasta get file.fa ''`, since a blank line in a names file is skipped and a BED row needs a name.
 

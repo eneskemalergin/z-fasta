@@ -84,6 +84,17 @@ command seqkit "{bin} faidx -l {regions} {in}"
 command seqtk "{bin} subseq {in} {regions}"
 input human-transcripts,human-proteome,swissprot
 
+family lists "1,000 whole records by name, 100,000, or all, in the order of the file or shuffled"
+repeat 5
+vary list 1000,1000-shuffled,100000,100000-shuffled,all,all-shuffled
+command z-fasta "{bin} get {zfi} --names {regions}"
+command z-fasta-fai "{bin} get {in} --names {regions}"
+command rust-bio "{bin} get {in} --names {regions}"
+command samtools "{bin} faidx -r {regions} {in}"
+command seqkit "{bin} grep -f {regions} {in}"
+command seqtk "{bin} subseq {in} {regions}"
+input swissprot
+
 family rc "the reverse complement of 1,000,000 bases"
 repeat 11
 command z-fasta "{bin} get {zfi} {region} --rc"
@@ -122,6 +133,7 @@ request() { # family source value -> stem
     case "$1" in
         requests | package | uneven) printf '%s/requests/%s/many-%s\n' "$DATA" "$2" "$3" ;;
         length) printf '%s/requests/%s/span-%s\n' "$DATA" "$2" "$3" ;;
+        lists) printf '%s/requests/%s/list-%s\n' "$DATA" "$2" "$3" ;;
         turn) printf '%s/requests/%s/%s\n' "$DATA" "$2" "$3" ;;
         record | names | rc) printf '%s/requests/%s/%s\n' "$DATA" "$2" "$1" ;;
         *) printf '%s/requests/%s/one\n' "$DATA" "$2" ;;
@@ -132,7 +144,7 @@ case_params() { # family source value
     stem="$(request "$1" "$2" "$3")"
     case "$1" in
         requests | package | uneven) printf 'bed=%s.bed;regions=%s.regions\n' "$stem" "$stem" ;;
-        names) printf 'regions=%s.regions\n' "$stem" ;;
+        names | lists) printf 'regions=%s.regions\n' "$stem" ;;
         *)
             region="$(head -1 "$stem.regions" 2>/dev/null)" || region=missing
             case "$1:$3" in turn:rc) flag=--rc ;; turn:complement | turn:reverse) flag="--$3-only" ;; esac
@@ -148,11 +160,12 @@ case_paths() { # family fasta source value
 }
 feature_prepare() {
     [[ "$ZFASTA" != "$ZFASTA_DEFAULT" ]] || (cd "$REPO" && zig build bench-library -Doptimize=ReleaseFast -Dcpu=x86_64_v3)
-    local src key dir
+    local src key dir more
     for src in $(tr ' ' '\n' <<<"${FAM_INPUTS[*]}" | sort -u); do
-        dir="$DATA/requests/$src" key="$(fileid "$(fasta_of "$src")") $(cksum <"$BENCH/lib/requests.py")"
+        more="$([[ " ${FAM_INPUTS[lists]}" != *" $src "* ]] || echo lists)"
+        dir="$DATA/requests/$src" key="$(fileid "$(fasta_of "$src")") $(cksum <"$BENCH/lib/requests.py") $more"
         if [[ "$(cat "$dir/requests.key" 2>/dev/null)" != "$key" ]]; then
-            python3 -I "$BENCH/lib/requests.py" "$(fasta_of "$src")" "$dir"
+            python3 -I "$BENCH/lib/requests.py" "$(fasta_of "$src")" "$dir" $more
             printf '%s\n' "$key" >"$dir/requests.key"
         fi
         fasta_of "$src"
@@ -172,8 +185,9 @@ fact() {
         return
     fi
     # fastahack prints bases with no header line. z-fasta must print what samtools prints, byte for byte.
+    # seqtk always writes in the order of the file, and SeqKit does where it picks records by a list.
     local how=""
-    case "$LANE" in seqtk) how=any-order ;; z-fasta*) how=exact ;; esac
+    case "$LANE:$FAMILY" in seqtk:* | seqkit:lists) how=any-order ;; z-fasta*) how=exact ;; esac
     { [[ "$LANE" != fastahack ]] || printf '>fastahack\n'; cat; } |
         python3 -I "$BENCH/lib/requests.py" --check "$sum" ${how:+"$how"} |
         sed "$([[ "$EXPECTED" != reject ]] || echo 's/^accept$/right anyway/')"
@@ -197,7 +211,7 @@ beyond	reject	plain	r1	40	50	a range past the end of the record
 unknown	reject	plain	nope	0	5	an unknown name
 oneunknown	reject	plain	badlist	-	-	an unknown name in a list of known ones
 cutindex	reject	cutindex	r2	0	5	an index cut short
-offindex	reject	offindex	r2	0	5	an index that points past the end of the file
+offindex	reject	offindex	r2	0	5	an index whose place for the record is damaged
 stale	reject	stale	r2	0	5	an index older than the FASTA
 clipped	policy	plain	r1	20	40	a range that runs 15 bases past the end
 dupname	policy	dupname	d	0	12	a name used by two records, 4 and 12 bases
@@ -211,7 +225,8 @@ unknown	request.sequence_not_found
 oneunknown	request.sequence_not_found
 cutindex	index.truncated
 z-fasta-fai:cutindex	index.fai.field_missing
-offindex	index.sequence_offset_out_of_bounds
+offindex	index.checksum_mismatch
+z-fasta-fai:offindex	index.sequence_offset_out_of_bounds
 stale	index.source_size_mismatch
 z-fasta-fai:stale	index.older_than_source
 CODES
@@ -249,12 +264,14 @@ make_get_edges() {
     for f in across:TACGGT last:A colon:CCCG crlf:TACGGT lower:gtnnGT 'symbols:MKV*-LLA' 'listed:TTACAGA CCCC CGG' cutindex:GATTA offindex:GATTA stale:GATTA; do
         python3 -I "$BENCH/lib/requests.py" --sum ${f#*:} >"$e/${f%%:*}.sum"
     done
-    # The .zfi of each file, then the same damage: cut in half, and a record
-    # that points past the end (byte 64 starts the third record's offset).
+    # The .zfi of each file, then the same damage: cut in half, and a wrong
+    # place for the third record. Byte 24 holds the number of sections, and the
+    # records, 16 bytes each, follow the list of sections and its check.
     for f in $files; do rm -f -- "$(zfi_link "$e/z-fasta/$f.fa").key"; printf '%s\n' "$e/z-fasta/$f.fa"; done | make_zfi 2>/dev/null
     zfi="$(zfi_link "$e/z-fasta/cutindex.fa").zfi"
     truncate -s "$(($(stat -c%s -- "$zfi") / 2))" -- "$zfi"
-    printf '\377\377\377' | dd of="$(zfi_link "$e/z-fasta/offindex.fa").zfi" bs=1 seek=64 conv=notrunc status=none
+    zfi="$(zfi_link "$e/z-fasta/offindex.fa").zfi"
+    printf '\377\377\377' | dd of="$zfi" bs=1 seek="$((40 + 16 * $(od -An -tu4 -j24 -N4 -- "$zfi") + 32))" conv=notrunc status=none
     # The FASTA of the stale case gained a line after its indexes were made.
     for lane in "${LANES[@]}"; do
         touch -d '1 hour ago' -- "$e/$lane/stale.fa.fai"
@@ -336,6 +353,7 @@ An index is built once and then used for every lookup, so what a lookup costs is
 - **With a \`.fai\`:** z-fasta reads it only as far as the name it needs, so its time depends on the file: $(rep range lookup z-fasta-fai time).
 - **Many regions:** 10,000 regions of the human transcripts take $(rep value requests human-transcripts:n=10000 z-fasta time) in one call; the fastest other tool is $(rep lead requests human-transcripts:n=10000). After the start, a region costs the same with either index.
 - **A whole chromosome:** chromosome 1, 249 million bases, takes $(rep value record human-genome z-fasta time) and $(rep value record human-genome z-fasta memory) of memory. samtools takes $(rep value record human-genome samtools time) and $(rep value record human-genome samtools memory).
+- **Long lists:** all 575,748 records of Swiss-Prot by name take $(rep value lists swissprot:list=all z-fasta time) in the order of the file and $(rep value lists swissprot:list=all-shuffled z-fasta time) shuffled. SeqKit takes $(rep value lists swissprot:list=all-shuffled seqkit time) for the shuffled list, because it writes in the order of the file.
 - **Memory:** $(rep range lookup z-fasta memory) for one region, on every file and with either index.
 - **Bad requests:** z-fasta refuses every request it cannot answer. Several tools print something and exit 0; the [matrix below](#right-answers) shows which.
 
@@ -397,6 +415,18 @@ $(rep times names)
 
 $(more names)
 
+SeqKit is asked with \`faidx -l\`, which keeps the order of the list.
+
+## Long lists of names
+
+Swiss-Prot has 575,748 records. Here 1,000 of them are asked for by name, then 100,000, then all, each time in the order of the file and shuffled:
+
+$(rep times lists)
+
+$(more lists)
+
+z-fasta, rust-bio, and samtools write the records in the order of the list, so a shuffled one sends them back and forth through the file. SeqKit, here with \`grep -f\`, and seqtk read the whole file and write in its order, whatever the list says. Where that order will do, a shuffled list costs them nothing. noodles is not timed: it searches its index from the start for every name, and 100,000 names take it more than a minute.
+
 ## Reverse complement
 
 1,000,000 bases from the middle of chromosome 1:
@@ -429,7 +459,7 @@ $(rep times package)
 
 ## Where z-fasta is not ahead
 
-$(rep behind lookup requests length record names rc)
+$(rep behind lookup requests length record names lists rc)
 
 MD
     readme_repro

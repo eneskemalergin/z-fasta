@@ -81,7 +81,7 @@ File:
   size_bytes: 71
 
 Lengths:
-  indexed_records: 2
+  records: 2
   total_symbols: 39
   shortest_length: 14
   shortest_name: chr2
@@ -110,6 +110,8 @@ Composition:
   u: 0 0.00%
   n: 0 0.00%
   iupac_ambiguous: 0 0.00%
+  gap: 0 0.00%
+  stop: 0 0.00%
   invalid: 0 0.00%
   gc: 43.59%
   gc_skew: 0.059
@@ -125,7 +127,7 @@ Ask for a record that does not exist:
 ```console
 $ z-fasta get example.fa chr3
 error [request.sequence_not_found] get: "positional requests" request=1: Sequence was not found in the selected lookup. lookup_scope=complete_catalog index_source=zfi identifier="chr3"
-hint: Correct the reported request or select the intended index.
+hint: Names are compared exactly, up to the first space. See some with: grep -m 3 '^>' example.fa
 $ echo $?
 1
 ```

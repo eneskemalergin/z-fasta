@@ -8,7 +8,7 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 bench="$(dirname -- "$here")"
 work="$(mktemp -d /var/tmp/bench-core-check.XXXXXX)"
 cleanup() {
-    rm -f -- "$work"/feat/results/batches/*/* "$work"/data/*/*/* "$work"/feat/results/edges.tsv "$work"/feat/run.sh "$work"/bin/* "$work"/list "$work"/err "$work"/out "$work"/lib
+    rm -f -- "$work"/feat/results/batches/*/* "$work"/data/*/*/* "$work"/feat/results/{edges.tsv,about} "$work"/feat/run.sh "$work"/bin/* "$work"/list "$work"/err "$work"/out "$work"/lib
     rmdir -- "$work"/feat/results/batches/* "$work"/data/*/* "$work"/data/* "$work/data" "$work/cache" "$work/feat/results/batches" "$work/feat/results" "$work/feat" "$work/bin" "$work" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -91,20 +91,42 @@ input small'
     read_ids
     [[ "${LANE_ID[count|samtools]}" != "$first" ]] || fail 'changing the program kept the lane identity'
 
-    # A stored batch stands for a planned one when its inputs, values, CPU, and
-    # zexec match, it has at least as many runs, and every lane is in it.
+    # A stored batch stands for a planned one when its inputs, values, CPU, limits,
+    # and zexec match, it has at least as many runs, and every lane is in it.
     ZEXEC=/usr/bin/true stem="$work/feat/results/batches/c-"
     mkdir -p -- "${stem}1"
     batch_meta count IN - 11 z-fasta samtools >"${stem}1/meta"
     : >"${stem}1/summary.tsv"
     if find_batch "$stem" "$(batch_meta count IN - 11 z-fasta)" >/dev/null; then fail 'a batch that does not say what timed it was reused'; fi
-    : >"${stem}1/about"
+    echo 'zebrac 0' >"${stem}1/about"
     stands() { find_batch "$stem" "$(batch_meta "$@")" >/dev/null; }
     stands count IN - 11 z-fasta || fail 'a batch with one lane more was not reused'
     stands count IN - 3 z-fasta || fail 'a full batch did not stand for a quick look'
     if stands count IN - 21 z-fasta; then fail 'a batch with fewer runs was reused'; fi
     if stands count OTHER - 11 z-fasta; then fail 'a batch of another input was reused'; fi
     if stands count IN n=1 11 z-fasta; then fail 'a batch of another value was reused'; fi
+    limits=("${BENCH_LIMITS[@]}") BENCH_LIMITS=()
+    if REPORTING=1 stands count IN - 11 z-fasta; then fail 'a report took a batch with other limits'; fi
+    BENCH_LIMITS=("${limits[@]}")
+
+    # A page names the version alone for a release, tagged or being made, and with
+    # the commit when the source has moved on since the tag. It names the version it
+    # is written for, not the one its batches were timed under.
+    stub() { echo 'z-fasta 0.2.0'; }
+    git() { case " $* " in *' rev-parse '*) "$tagged" ;; *' diff '*) "$same" ;; *' log '*) echo abc1234 ;; esac; }
+    ZFASTA=stub ZFASTA_DEFAULT=stub
+    named() { tagged="$1" same="$2" zfasta_label; }
+    [[ "$(named false false); $(named true true); $(named true false)" == '0.2.0; 0.2.0; 0.2.0, at abc1234' ]] || fail "labels: $(named false false); $(named true true); $(named true false)"
+    (
+        tagged=false REPORT_DIR="$RESULTS"
+        cases() { printf 'count\tc\tIN\t1\t1\tsmall\treal\t-\n'; }
+        plan_batch() { BATCH_LANES=(z-fasta) META="$(batch_meta count IN - 11 z-fasta)"; }
+        stem_of() { echo "$stem"; }
+        build_label() { echo build; }
+        collect >/dev/null
+        [[ "$(<"$REPORT_DIR/about")" == $'0.2.0\tzebrac 0\tbuild' ]] || fail "a report names $(<"$REPORT_DIR/about")"
+    ) || exit 1
+
     LANE_ID["count|z-fasta"]=other
     if stands count IN - 11 z-fasta; then fail 'a batch of another build was reused'; fi
 
@@ -167,13 +189,18 @@ line=ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT
 [[ "$(printf '>r\n%s%s\n' "$line" "$line" | req --check "$work/bin/lists/record.sum" exact)" == 'wrong: headers or line width' ]] || fail 'requests: another line width'
 [[ "$(printf '>r\n%s%s\n' "$line" "$line" | req --check "$work/bin/lists/record.sum")" == accept ]] || fail 'requests: line width counted without exact'
 [[ "$(sed 1d "$work/bin/lists/one.bed" | wc -l) $(cat "$work/bin/lists/one.regions")" == '0 r:36-85' ]] || fail 'requests: the middle region'
+printf '>c 1\n%s\n>a\n%s\n>b\n%s\n' "$line" "$line" "$line" >"$work/bin/x.fa"
+req "$work/bin/x.fa" "$work/bin/lists" lists
+[[ "$(paste -sd' ' "$work/bin/lists/list-all.regions") $(sort "$work/bin/lists/list-all-shuffled.regions" | paste -sd' ')" == 'c a b a b c' ]] || fail 'requests: a list of every record'
+[[ "$(printf '>c\n%s\n>a\n%s\n>b\n%s\n' "$line" "$line" "$line" | req --check "$work/bin/lists/list-all.sum" exact)" == accept ]] || fail 'requests: the answer to such a list'
 rm -- "$work"/bin/lists/*
 rmdir -- "$work/bin/lists"
 # Statistics worked out by hand: five records of 5, 4, 3, 2, and 1 bases, two
-# of them lowercase, then a protein of ten residues that is 90% base letters.
+# of them lowercase, then a protein that is 9 of 11 base letters without its gap
+# and its stop, and has one byte that is no code.
 printf '>e\nACGTA\n>d\nCCNN\n>c\nggg\n>b\nTA\n>a\nr\n' >"$work/out"
 facts() { python3 -I "$bench/lib/facts.py" "$work/out" | tr '\n' ';'; }
-want='indexed_records 5;total_symbols 15;shortest_length 1;shortest_name a;longest_length 5;longest_name e;mean 3;mean_exact 3.000000;q1 1;q1_exact 1.5;median 3;median_exact 3.0;q3 4;q3_exact 4.5;range 4;n50 4;l50 2;n90 2;l90 4;aun 3.67;type nucleotide;a 3;c 3;g 4;t 2;u 0;n 2;iupac_ambiguous 1;gc 58.33;gc_of_all 46.67;gc_skew 0.143;lowercase 4;'
+want='records 5;total_symbols 15;shortest_length 1;shortest_name a;longest_length 5;longest_name e;mean 3;mean_exact 3.000000;q1 1;q1_exact 1.5;median 3;median_exact 3.0;q3 4;q3_exact 4.5;range 4;n50 4;l50 2;n90 2;l90 4;aun 3.67;gap 0;stop 0;invalid 0;type nucleotide;a 3;c 3;g 4;t 2;u 0;n 2;iupac_ambiguous 1;gc 58.33;gc_of_all 46.67;gc_skew 0.143;lowercase 4;'
 [[ "$(facts)" == "$want" ]] || fail "facts: $(facts)"
 OUT="$work/out.fai" awk -f "$bench/lib/corpus/fai.awk" <"$work/out" >/dev/null
 [[ "$(facts)" == "$want" ]] || fail "facts, by way of a .fai: $(facts)"
@@ -183,20 +210,27 @@ python3 -I "$bench/lib/facts.py" "$work/out" >"$work/bin/facts"
 seqkit_row() { printf 'num_seqs\tsum_len\tmin_len\tavg_len\tmax_len\tQ1\tQ2\tQ3\tN50\tN50_num\tGC(%%)\tsum_n\n5\t15\t1\t3.0\t5\t%s\t3\t5\t4\t2\t46.67\t2\n' "$1" | python3 -I "$bench/lib/facts.py" --check "$work/bin/facts" seqkit | head -1; }
 [[ "$(seqkit_row 1) $(seqkit_row 2) $(seqkit_row 3)" == 'accept accept wrong: q1_exact' ]] || fail "facts: a rounded quartile: $(seqkit_row 1) $(seqkit_row 2) $(seqkit_row 3)"
 rm -- "$work/bin/facts"
-printf '>p\nACGTACGTAL\n' >"$work/out"
-[[ "$(facts)" == *';type protein;a_alanine 3;'*';l_leucine 1;'* ]] || fail "facts of a protein: $(facts)"
+printf '>p\nACGTACGTAL-*?\n' >"$work/out"
+[[ "$(facts)" == *';gap 1;stop 1;type protein;a_alanine 3;'*';l_leucine 1;'*';invalid 1;'* ]] || fail "facts of a protein: $(facts)"
 if [[ -x "$bench/../zig-out/bin/z-fasta" ]]; then
     ln -s -- "$fa" "$work/bin/l.fa"
     "$bench/../zig-out/bin/z-fasta" index "$work/bin/l.fa" >/dev/null 2>&1
     [[ "$(python3 -I "$bench/lib/zfi.py" "$work/bin/l.fa.zfi" "$fa")" == accept ]] || fail 'zfi: a right index'
-    printf '\007' | dd of="$work/bin/l.fa.zfi" bs=1 seek=24 conv=notrunc status=none
+    # A length changed in two bytes, which keeps the record's check right.
+    python3 -I -c 'import sys; d = bytearray(open(sys.argv[1], "rb").read()); at = 48 + 16 * d[24]; d[at] ^= 1; d[at + 1] ^= 1; open(sys.argv[1], "wb").write(d)' "$work/bin/l.fa.zfi"
     [[ "$(python3 -I "$bench/lib/zfi.py" "$work/bin/l.fa.zfi" "$fa")" == 'wrong: record 1' ]] || fail 'zfi: a changed length'
+    # A repeated name has the slot of its first record, and an empty slot in its place is a fault.
+    printf '>b\nAC\n>a\nG\n>b\nT\n' >"$work/bin/r.fa"
+    "$bench/../zig-out/bin/z-fasta" index "$work/bin/r.fa" >/dev/null 2>&1
+    [[ "$(python3 -I "$bench/lib/zfi.py" "$work/bin/r.fa.zfi" "$work/bin/r.fa")" == accept ]] || fail 'zfi: a repeated name'
+    python3 -I -c 'import sys; d = bytearray(open(sys.argv[1], "rb").read()); at = 32 + 16 * d[24] + 8 + 48 + 8; d[at : at + 16] = bytes(16); open(sys.argv[1], "wb").write(d)' "$work/bin/r.fa.zfi"
+    [[ "$(python3 -I "$bench/lib/zfi.py" "$work/bin/r.fa.zfi" "$work/bin/r.fa")" == 'wrong: the name table' ]] || fail 'zfi: a missing name'
     # Every option of validate on eighty proteins, and with a tool that drops --strict.
     awk 'BEGIN { srand(1); for (i = 0; i < 80; i++) { printf ">sp|P%d|X_HUMAN protein %d\n", i, i; for (l = 0; l < 4; l++) { s = ""; for (j = 0; j < 60; j++) s = s substr("ACDEFGHIKLMNPQRSTVWY", 1 + int(rand() * 20), 1); print s } } }' >"$work/bin/p.fa"
     OUT="$work/bin/p.fa.fai" awk -f "$bench/lib/corpus/fai.awk" <"$work/bin/p.fa" >/dev/null
     tool="$(cd "$bench/.." && pwd)/zig-out/bin/z-fasta"
     python3 -I "$bench/lib/findings.py" "$tool" "$work/bin/p.fa" protein "$work/bin" >"$work/out" || fail "findings: $(grep wrong "$work/out")"
-    [[ "$(grep -c accept "$work/out")" == 28 ]] || fail "findings: $(wc -l <"$work/out") checks"
+    [[ "$(grep -c accept "$work/out")" == 29 ]] || fail "findings: $(wc -l <"$work/out") checks"
     printf '#!/bin/bash\nfor a; do shift; [[ "$a" == --strict ]] || set -- "$@" "$a"; done\nexec %q "$@"\n' "$tool" >"$work/bin/lax"
     chmod 755 "$work/bin/lax"
     if python3 -I "$bench/lib/findings.py" "$work/bin/lax" "$work/bin/p.fa" protein "$work/bin" >"$work/out"; then fail 'findings: a dropped option went unnoticed'; fi

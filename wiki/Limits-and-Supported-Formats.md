@@ -11,7 +11,8 @@ z-fasta has a deliberately narrow input contract. Check this page before you bui
 | `.zfi` and `.fai` indexes                                          | `.gzi`, and indexes of compressed files                     |
 | BED intervals and strand                                           | GFF, VCF, and the blocks of a BED12 row                     |
 | Linux and macOS, x86-64 and arm64                                  | Windows, except through WSL                                 |
-| local files; standard input for `validate`, `--names`, and `--bed` | URLs, and a pipe as the FASTA of `index`, `get`, or `stats` |
+| local files                                                        | URLs                                                        |
+| standard input for `validate`, `stats`, `--names`, and `--bed`     | a pipe as the FASTA of `index` or `get`                     |
 
 A gzip or BGZF file is refused with `input.unsupported_format`, even when samtools has put a `.fai` beside it: the offsets in that index are for the uncompressed text.
 
@@ -26,9 +27,11 @@ z-fasta never changes a file it reads, and never builds an index you did not ask
 | names or regions on the command line         |           1,024 | use `--names` or `--bed`                 |
 | rows in a names file or BED table            |            none |                                          |
 | one line of a names file or BED table        |    69,631 bytes | the run stops at that line               |
-| a FASTA indexed to `.zfi`                    |         256 TiB | `index` stops                            |
+| a FASTA indexed to `.zfi`                    |          16 TiB | `index` stops                            |
+| a sequence in a `.zfi`                       |           1 TiB | `index` stops                            |
+| bases on one sequence line                   |   4,294,967,295 | `index` stops; wrap the line first       |
 
-A names file is answered 65,536 names at a time and a BED table 4,096 rows at a time. Those are batches, not limits. They matter only when a later request fails, because earlier batches may already have been written ([Extracting sequences](Extracting-Sequences#when-a-request-fails)).
+Names are answered up to 65,536 at a time and BED rows up to 7,168. Those are batches, not limits. They matter only for a list from a pipe with a wrong line in it, because earlier batches may already have been written ([Extracting sequences](Extracting-Sequences#when-a-request-fails)).
 
 ## Samples
 
@@ -42,21 +45,24 @@ Three decisions rest on a sample of the sequence, not on all of it:
 
 ## Memory
 
-Sequence passes through buffers of a fixed size, so the length of a chromosome does not matter: every command handles one record of 30 million bases in under 1 MiB. Memory follows the number of records instead. These peaks were measured on Linux, on files whose records have four bases each, so that names outweigh sequence:
+Sequence passes through buffers of a fixed size, so the length of a chromosome does not matter: every command handles one record of 30 million bases in 1 MiB or less. Some commands have to remember something about each record, though, and those grow with the number of records. These peaks were measured on Linux, on files whose records have four bases each, so that names outweigh sequence:
 
 | Command                        | 1 million records, 14 MB | 4 million records, 59 MB |
 | ------------------------------ | -----------------------: | -----------------------: |
-| `get`, one record              |                  0.6 MiB |                  0.6 MiB |
+| `get`, one record              |                  0.8 MiB |                  0.8 MiB |
+| `get`, long piped list, `.fai` |                   40 MiB |                  150 MiB |
 | `index --emit-fai`             |                  0.9 MiB |                  0.9 MiB |
-| `stats`                        |                    5 MiB |                   16 MiB |
-| `validate`                     |                   19 MiB |                   72 MiB |
+| `stats`, `stats --assembly`    |                  0.8 MiB |                  0.8 MiB |
+| `validate`                     |                  8.4 MiB |                  8.9 MiB |
 | `validate`, from a pipe        |                   33 MiB |                  133 MiB |
-| `validate --index`             |                   28 MiB |                  110 MiB |
-| `index`                        |                   50 MiB |                   20 MiB |
+| `validate --index`             |                  8.8 MiB |                   10 MiB |
+| `index`                        |                    2 MiB |                  2.3 MiB |
 
-- `validate` remembers every name to find repeats, at about 18 bytes each. From a pipe it keeps the names themselves too. `--max-name-memory` sets a cap ([Validation and repair](Validation-and-Repair#memory)).
-- `index` builds the index of a FASTA up to 32 MiB in memory, and works through temporary files above that, which is why the larger file needs less.
-- **An uneven record** costs memory for its lines. With 30 million bases on 500,000 lines of different widths, `index` peaks at 24 MiB, and `get` at 12 MiB when it reads from that record.
+- `validate` keeps a hash of 8 bytes for each name to find repeats. More than about a million of them go to a temporary file, so 16 million records take no more memory than 4 million. From a pipe it keeps the names themselves. `--max-name-memory` sets a cap. [Validation and repair](Validation-and-Repair#memory) has the details, and what `--index` adds.
+- `index` builds its table of names in parts, from a temporary file with 10 bytes per record, so 16 million records take 2.5 MiB. The list of the runs of N adds 16 bytes for each, and at most 4 MiB. Temporary files are on disk unless you say otherwise ([where they go](Indexing#safe-to-run-again)), and the table above does not count them.
+- `get` with a `.fai` keeps the names it was asked for, about 50 bytes each, so 1,000 names take 1 MiB whatever the file. A pipe cannot be read twice, so the text of the list is kept as well. If that is more than 1/16 of the size of the `.fai`, about 100,000 names for each million records, `get` makes a table of every name in the index instead, 13 bytes each, and maps the `.fai` itself; the two are most of the figure above. With a `.zfi` it needs none of this.
+- `stats` counts how often each length occurs instead of keeping one per record. A file with millions of records has a few thousand different lengths, so on every file I measured it stays near 1 MiB.
+- **An uneven record** costs memory for its lines. With 30 million bases on 500,000 lines of different widths, `index` peaks at 13 MiB, and `get` at 12 MiB when it reads from that record.
 
 ## If you need more
 
